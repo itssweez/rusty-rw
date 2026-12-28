@@ -1,0 +1,304 @@
+//! The keys behind a ClientHello's `key_share` extension.
+//!
+//! The vendored fingerprint tables carry a real client's key share so every
+//! other byte of the hello matches, but a captured key is useless to us: the
+//! server picks a group and we have to finish the exchange with it. So the
+//! *group list* comes from the capture and the share data comes from keys
+//! generated here.
+//!
+//! The hybrid layout is the one the reference client actually sends, measured
+//! from its captures and confirmed against refraction-networking/utls
+//! `key_schedule.go`: for `X25519MLKEM768` the client share is the ML-KEM-768
+//! **encapsulation key** (1184 bytes) followed by the X25519 share (32), and
+//! the server answers with the ML-KEM-768 **ciphertext** (1088) followed by its
+//! X25519 share (32). The shared secret is the ML-KEM secret then the X25519
+//! one, in that order.
+//!
+//! Chrome/Safari use independent plain X25519 keys. Firefox 148 reuses the
+//! hybrid's X25519 half; the relationship in the captured keys is preserved.
+
+use std::io;
+
+use ml_kem::kem::{Decapsulate, DecapsulationKey, EncapsulationKey};
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use rand_core::{OsRng, RngCore};
+
+pub const X25519MLKEM768: u16 = 0x11ec;
+pub const X25519: u16 = 0x001d;
+pub const SECP256R1: u16 = 0x0017;
+
+/// ML-KEM-768 encapsulation key / ciphertext, the two sizes a share can hold.
+pub const MLKEM768_EK_LEN: usize = 1184;
+pub const MLKEM768_CT_LEN: usize = 1088;
+const X_LEN: usize = 32;
+
+fn err(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// A GREASE value (RFC 8701): reserved, and a fresh one per handshake.
+pub fn is_grease(value: u16) -> bool {
+    (value & 0x0f) == 0x0a && (value >> 8) as u8 == (value & 0xff) as u8
+}
+
+/// A fresh GREASE value the way BoringSSL picks one: a random byte repeated,
+/// with the low nibble set.
+///
+/// `used` collects the values already written into this hello, because Chrome
+/// sends *two* GREASE extensions and a repeated id is a duplicate extension,
+/// which every server rejects. A failure to read entropy would leave every
+/// handshake with the same GREASE, which is legal, so it is not worth failing a
+/// connection over; the 16 reserved values cannot all be taken by one hello, so
+/// neither can the retries run out.
+pub fn unique_grease(used: &mut Vec<u16>) -> u16 {
+    for _ in 0..16 {
+        let mut byte = [0u8; 1];
+        let _ = RngCore::try_fill_bytes(&mut OsRng, &mut byte);
+        // the byte's *high* nibble, repeated, with the low one set to 0xa
+        let v = (byte[0] & 0xf0) as u16;
+        let value = (v << 8 | v) | 0x0a0a;
+        if !used.contains(&value) {
+            used.push(value);
+            return value;
+        }
+    }
+    0x0a0a
+}
+
+/// The `(group, key_exchange)` entries of a `key_share` extension body.
+pub fn entries(body: &[u8]) -> io::Result<Vec<(u16, &[u8])>> {
+    let list_len = body
+        .get(..2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+        .ok_or_else(|| err("short key_share"))?;
+    let end = 2 + list_len;
+    if body.len() < end {
+        return Err(err("short key_share list"));
+    }
+    let mut out = Vec::new();
+    let mut off = 2;
+    while off + 4 <= end {
+        let group = u16::from_be_bytes([body[off], body[off + 1]]);
+        let key_len = u16::from_be_bytes([body[off + 2], body[off + 3]]) as usize;
+        off += 4;
+        let key = body
+            .get(off..off + key_len)
+            .ok_or_else(|| err("short key"))?;
+        off += key_len;
+        out.push((group, key));
+    }
+    Ok(out)
+}
+
+struct Hybrid {
+    /// kept so the test can play the server's side; a client never needs it
+    #[allow(dead_code)]
+    ek: EncapsulationKey<MlKem768Params>,
+    dk: DecapsulationKey<MlKem768Params>,
+    x: x25519_dalek::StaticSecret,
+}
+
+/// One key per group a template's `key_share` lists, ready to be written into a
+/// hello and to finish the exchange the server picks.
+pub struct Shares {
+    /// group -> our public share, in the order the template lists them
+    entries: Vec<(u16, Vec<u8>)>,
+    hybrid: Option<Hybrid>,
+    x25519: Option<x25519_dalek::StaticSecret>,
+    p256: Option<p256::ecdh::EphemeralSecret>,
+}
+
+impl Shares {
+    /// Generate a share for every non-GREASE group in a captured `key_share`
+    /// body. A group we have no key for is an error rather than a silent
+    /// fallback: offering a share we cannot complete would fail the handshake
+    /// later, further from the cause.
+    pub fn for_body(body: &[u8]) -> io::Result<Self> {
+        let captured = entries(body)?;
+        // Firefox 148 reuses the hybrid's X25519 half for its classical share.
+        // Preserve that relationship when replacing captured keys with fresh
+        // keys; Chrome/Safari retain their independent classical keys.
+        let reuse_x25519 = captured.iter().any(|(group, hybrid)| {
+            *group == X25519MLKEM768
+                && hybrid.len() == MLKEM768_EK_LEN + X_LEN
+                && captured.iter().any(|(group, plain)| {
+                    *group == X25519
+                        && plain.iter().any(|byte| *byte != 0)
+                        && *plain == &hybrid[MLKEM768_EK_LEN..]
+                })
+        });
+        let mut shares = Shares {
+            entries: Vec::new(),
+            hybrid: None,
+            x25519: None,
+            p256: None,
+        };
+        for (group, _) in entries(body)? {
+            if is_grease(group) {
+                continue;
+            }
+            let share = match group {
+                X25519MLKEM768 => {
+                    let (dk, ek) = <MlKem768 as KemCore>::generate(&mut OsRng);
+                    let x = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+                    let mut share = Vec::with_capacity(MLKEM768_EK_LEN + X_LEN);
+                    share.extend_from_slice(ek.as_bytes().as_slice());
+                    share.extend_from_slice(x25519_dalek::PublicKey::from(&x).as_bytes());
+                    shares.hybrid = Some(Hybrid { ek, dk, x });
+                    share
+                }
+                X25519 => {
+                    let x = if reuse_x25519 {
+                        shares
+                            .hybrid
+                            .as_ref()
+                            .ok_or_else(|| err("reused X25519 share must follow the hybrid share"))?
+                            .x
+                            .clone()
+                    } else {
+                        x25519_dalek::StaticSecret::random_from_rng(OsRng)
+                    };
+                    let share = *x25519_dalek::PublicKey::from(&x).as_bytes();
+                    shares.x25519 = Some(x);
+                    share.to_vec()
+                }
+                SECP256R1 => {
+                    let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+                    let share = secret
+                        .public_key()
+                        .to_encoded_point(false)
+                        .as_bytes()
+                        .to_vec();
+                    shares.p256 = Some(secret);
+                    share
+                }
+                other => return Err(err(format!("no key for key share group 0x{other:04x}"))),
+            };
+            shares.entries.push((group, share));
+        }
+        Ok(shares)
+    }
+
+    /// The `key_share` body to write: the template's group list in the
+    /// template's order, with our data in place of the captured data. A GREASE
+    /// group keeps its captured data *and* its captured id: real clients send
+    /// one GREASE value for both `supported_groups` and `key_share`, and
+    /// OpenSSL rejects a hello whose two GREASE ids differ.
+    pub fn body(&self, template: &[u8]) -> io::Result<Vec<u8>> {
+        let mut list = Vec::new();
+        for (group, data) in entries(template)? {
+            let grease = is_grease(group);
+            let share: &[u8] = if grease {
+                data
+            } else {
+                self.entries
+                    .iter()
+                    .find(|(g, _)| *g == group)
+                    .map(|(_, s)| s.as_slice())
+                    .ok_or_else(|| err(format!("no key for key share group 0x{group:04x}")))?
+            };
+            list.extend_from_slice(&group.to_be_bytes());
+            list.extend_from_slice(&(share.len() as u16).to_be_bytes());
+            list.extend_from_slice(share);
+        }
+        if list.len() > u16::MAX as usize {
+            return Err(err("key share list too long"));
+        }
+        let mut body = Vec::with_capacity(list.len() + 2);
+        body.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        body.extend_from_slice(&list);
+        Ok(body)
+    }
+
+    /// The REALITY shared secret with a server's X25519 key: the X25519 half of
+    /// the exchange, not the ML-KEM one. A REALITY server proves itself with an
+    /// ed25519 key that has nothing to do with ML-KEM, so the classical half is
+    /// the one both sides have to agree on.
+    ///
+    /// *Which* X25519 half is the part that has to match the server. It scans
+    /// our key shares and takes the first plain X25519, falling back to the tail
+    /// of the hybrid -- so with a browser-shaped hello, where the two are
+    /// deliberately different keys, the hybrid's half is the one the server will
+    /// not use. Picking the hybrid first would produce an auth key the server
+    /// cannot derive, and it would say so by quietly proxying us to its decoy
+    /// site instead of failing.
+    pub fn reality_secret(&self, server_key: &[u8; 32]) -> io::Result<[u8; 32]> {
+        let peer = x25519_dalek::PublicKey::from(*server_key);
+        let secret = match self.reality_ecdhe() {
+            Some(x) => x.diffie_hellman(&peer),
+            None => return Err(err("no X25519 key was offered")),
+        };
+        if !secret.was_contributory() {
+            return Err(err("the REALITY server key is a low-order point"));
+        }
+        Ok(secret.to_bytes())
+    }
+
+    /// The key the server will use for REALITY: the plain share when the hello
+    /// offers one, the hybrid's X25519 half otherwise.
+    fn reality_ecdhe(&self) -> Option<&x25519_dalek::StaticSecret> {
+        self.x25519
+            .as_ref()
+            .or_else(|| self.hybrid.as_ref().map(|h| &h.x))
+    }
+
+    /// The public share we wrote for `group`, if we offered it.
+    pub fn public(&self, group: u16) -> Option<&[u8]> {
+        self.entries
+            .iter()
+            .find(|(g, _)| *g == group)
+            .map(|(_, share)| share.as_slice())
+    }
+
+    /// The shared secret for the group the server chose, in the order RFC 8446
+    /// and draft-ietf-tls-ecdhe-mlkem require: ML-KEM first, then X25519.
+    pub fn complete(&self, group: u16, peer: &[u8]) -> io::Result<Vec<u8>> {
+        match group {
+            X25519MLKEM768 => {
+                let hybrid = self
+                    .hybrid
+                    .as_ref()
+                    .ok_or_else(|| err("the hybrid group was never offered"))?;
+                if peer.len() != MLKEM768_CT_LEN + X_LEN {
+                    return Err(err("server hybrid share is not 1120 bytes"));
+                }
+                let ciphertext: [u8; MLKEM768_CT_LEN] = peer[..MLKEM768_CT_LEN]
+                    .try_into()
+                    .expect("length checked above");
+                let pq = hybrid
+                    .dk
+                    .decapsulate(&ciphertext.into())
+                    .map_err(|()| err("ml-kem decapsulation rejected"))?;
+                let x = x25519_secret(&hybrid.x, &peer[MLKEM768_CT_LEN..])?;
+                Ok([pq.as_slice(), &x].concat())
+            }
+            X25519 => {
+                let secret = self
+                    .x25519
+                    .as_ref()
+                    .ok_or_else(|| err("the X25519 group was never offered"))?;
+                x25519_secret(secret, peer)
+            }
+            SECP256R1 => {
+                let secret = self
+                    .p256
+                    .as_ref()
+                    .ok_or_else(|| err("the secp256r1 group was never offered"))?;
+                let peer = p256::PublicKey::from_sec1_bytes(peer)
+                    .map_err(|_| err("bad secp256r1 point"))?;
+                Ok(secret.diffie_hellman(&peer).raw_secret_bytes().to_vec())
+            }
+            other => Err(err(format!("no key for group 0x{other:04x}"))),
+        }
+    }
+}
+
+fn x25519_secret(secret: &x25519_dalek::StaticSecret, peer: &[u8]) -> io::Result<Vec<u8>> {
+    let peer: [u8; X_LEN] = peer.try_into().map_err(|_| err("bad X25519 share"))?;
+    let shared = secret.diffie_hellman(&peer.into());
+    if !shared.was_contributory() {
+        return Err(err("X25519 share is a low-order point"));
+    }
+    Ok(shared.as_bytes().to_vec())
+}

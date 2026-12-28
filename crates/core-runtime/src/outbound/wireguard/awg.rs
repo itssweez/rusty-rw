@@ -1,0 +1,694 @@
+//! AmneziaWG obfuscation parameters: the AWG 2.0 surface (junk packets
+//! jc/jmin/jmax, message paddings s1–s4, magic-header ranges h1–h4, CPS junk
+//! chains i1–i5) and the AWG 3.x surface (header protection key,
+//! content-padding addition, random trailers, disabled cookies, ranged
+//! timing overrides). Wire semantics ported from the reference device layer
+//! (Leadaxe/wireguard-go branch `lx-awg2-v005`, port of amneziawg-go v3.1;
+//! options per sing-box-lx `option/wireguard_awg.go` + SPEC 080).
+//!
+//! Masquerade sugar (`id`/`ip`/`ib` — declarative I1 generators) is detected
+//! and rejected explicitly: it must never silently degrade to plain junk.
+
+use std::sync::Arc;
+
+use anyhow::anyhow;
+use chacha20::ChaCha20;
+use chacha20::cipher::{KeyIvInit, StreamCipher};
+use serde_json::{Map, Value};
+
+use super::noise::HeaderRange;
+
+pub const AWG_FIELDS: &[&str] = &[
+    "jc",
+    "jmin",
+    "jmax",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "i1",
+    "i2",
+    "i3",
+    "i4",
+    "i5",
+    "id",
+    "ip",
+    "ib",
+    "header_protection_key",
+    "content_padding_addition",
+    "rekey_after_time",
+    "rekey_timeout",
+    "reject_after_time",
+    "keepalive_timeout",
+    "max_handshake_attempts",
+    "random_trailers",
+    "disable_cookies",
+];
+
+pub const INIT: usize = 0;
+pub const RESPONSE: usize = 1;
+pub const COOKIE: usize = 2;
+pub const TRANSPORT: usize = 3;
+
+pub const STD_HEADERS: [HeaderRange; 4] = [(1, 1), (2, 2), (3, 3), (4, 4)];
+
+/// `DefaultUdpWindow` (reference constants.go): the size of the largest
+/// datagram seen on a peer starts at this and only grows.
+pub const DEFAULT_UDP_WINDOW: u32 = 500;
+
+const CHARS52: &[u8; 52] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const DIGITS10: &[u8; 10] = b"0123456789";
+const MAX_CHAIN_VALUE: u64 = 1 << 20;
+const MAX_JUNK_COUNT: u64 = 65_535;
+const HEADER_NONCE_LEN: usize = 12;
+
+/// One obfuscation primitive from a CPS spec (`<b 0x…>`, `<t>`, `<r N>`,
+/// `<rc N>`, `<rd N>`, `<d>`, `<ds>`, `<dz N>`).
+#[derive(Debug, Clone)]
+pub enum Obf {
+    Bytes(Vec<u8>),
+    Timestamp,
+    Rand(usize),
+    RandChar(usize),
+    RandDigit(usize),
+    Data,
+    DataString,
+    DataSize(usize),
+}
+
+impl Obf {
+    fn obfuscated_len(&self, src_len: usize) -> usize {
+        match self {
+            Obf::Bytes(b) => b.len(),
+            Obf::Timestamp => 4,
+            Obf::Rand(n) | Obf::RandChar(n) | Obf::RandDigit(n) | Obf::DataSize(n) => *n,
+            Obf::Data => src_len,
+            // base64.RawStdEncoding.EncodedLen
+            Obf::DataString => src_len.div_ceil(3) * 4 - (3 - src_len % 3) % 3,
+        }
+    }
+
+    fn obfuscate(&self, dst: &mut [u8], src: &[u8]) {
+        match self {
+            Obf::Bytes(b) => dst[..b.len()].copy_from_slice(b),
+            Obf::Timestamp => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                dst[..4].copy_from_slice(&secs.to_be_bytes());
+            }
+            Obf::Rand(n) | Obf::RandChar(n) | Obf::RandDigit(n) => {
+                fill_random(&mut dst[..*n]);
+                if let Obf::RandChar(_) = self {
+                    for b in &mut dst[..*n] {
+                        *b = CHARS52[*b as usize % 52];
+                    }
+                } else if let Obf::RandDigit(_) = self {
+                    for b in &mut dst[..*n] {
+                        *b = DIGITS10[*b as usize % 10];
+                    }
+                }
+            }
+            Obf::Data => dst[..src.len()].copy_from_slice(src),
+            Obf::DataString => {
+                // Raw std base64 of the (empty) source — len 0 for CPS junk.
+                let enc = base64_raw_std(src);
+                dst[..enc.len()].copy_from_slice(&enc);
+            }
+            Obf::DataSize(n) => {
+                let mut l = src.len() as u64;
+                for i in (0..*n).rev() {
+                    dst[i] = l as u8;
+                    l >>= 8;
+                }
+            }
+        }
+    }
+}
+
+/// A compiled i1–i5 chain; each tag contributes a sequential chunk.
+pub type JunkChain = Vec<Obf>;
+
+pub fn compile_chain(spec: &str, at: &str) -> anyhow::Result<JunkChain> {
+    let mut out = Vec::new();
+    let mut errs: Vec<String> = Vec::new();
+    let mut remaining = spec;
+    while let Some(start) = remaining.find('<') {
+        let Some(end_rel) = remaining[start..].find('>') else {
+            errs.push("missing enclosing >".to_string());
+            break;
+        };
+        let end = start + end_rel;
+        let tag = &remaining[start + 1..end];
+        let mut parts = tag.split_ascii_whitespace();
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("");
+        let built: Result<Obf, String> = match key {
+            "b" => decode_hex(val).map(Obf::Bytes),
+            "t" => Ok(Obf::Timestamp),
+            "r" => parse_len(val).map(Obf::Rand),
+            "rc" => parse_len(val).map(Obf::RandChar),
+            "rd" => parse_len(val).map(Obf::RandDigit),
+            "d" => Ok(Obf::Data),
+            "ds" => Ok(Obf::DataString),
+            "dz" => parse_len(val).map(Obf::DataSize),
+            "" => Err("empty tag".to_string()),
+            other => Err(format!("unknown tag <{other}>")),
+        };
+        match built {
+            Ok(o) => out.push(o),
+            Err(e) => {
+                errs.push(format!("failed to build <{key}>: {e}"));
+            }
+        }
+        remaining = &remaining[end + 1..];
+    }
+    if !errs.is_empty() {
+        return Err(anyhow!("{at}: CPS chain {spec:?}: {}", errs.join("; ")));
+    }
+    Ok(out)
+}
+
+pub fn chain_len(chain: &[Obf]) -> usize {
+    chain.iter().map(|o| o.obfuscated_len(0)).sum()
+}
+
+pub fn render_chain(chain: &[Obf]) -> Vec<u8> {
+    let mut out = vec![0u8; chain_len(chain)];
+    let mut written = 0;
+    for o in chain {
+        let l = o.obfuscated_len(0);
+        o.obfuscate(&mut out[written..written + l], &[]);
+        written += l;
+    }
+    out
+}
+
+/// AmneziaWG endpoint parameters; `None` when no AWG field is set (plain
+/// WireGuard).
+#[derive(Debug, Clone)]
+pub struct AwgParams {
+    pub junk_count: u32,
+    pub junk_min: u32,
+    pub junk_max: u32,
+    /// s1..s4: random junk prepended to init/response/cookie/transport.
+    pub paddings: [usize; 4],
+    /// h1..h4 magic-header ranges for init/response/cookie/transport.
+    pub headers: [HeaderRange; 4],
+    /// i1..i5 CPS junk datagrams sent before the handshake initiation.
+    pub ipackets: [Option<JunkChain>; 5],
+    /// AWG 3.x header-protection key (`awg genkey`); masks the whole
+    /// handshake message / the 16-byte transport header with a ChaCha20
+    /// keystream salted by the first 12 bytes of the datagram.
+    pub header_protection: Option<[u8; 32]>,
+    /// AWG 3.x: extra zero padding inside the AEAD payload of every data
+    /// packet, picked from the range per packet.
+    pub content_padding: Option<HeaderRange>,
+    /// AWG 3.x timing overrides (seconds), picked per use.
+    pub rekey_after_time: Option<HeaderRange>,
+    pub rekey_timeout: Option<HeaderRange>,
+    pub reject_after_time: Option<HeaderRange>,
+    pub keepalive_timeout: Option<HeaderRange>,
+    pub max_handshake_attempts: Option<HeaderRange>,
+    /// AWG 3.1: random tail on handshake datagrams (and the data-packet
+    /// padding when content padding is unset).
+    pub random_trailers: bool,
+    /// AWG 3.1: never send or honor cookie replies.
+    pub disable_cookies: bool,
+}
+
+impl AwgParams {
+    pub fn header(&self, kind: usize) -> HeaderRange {
+        self.headers[kind]
+    }
+
+    pub fn padding(&self, kind: usize) -> usize {
+        self.paddings[kind]
+    }
+
+    pub fn from_obj(obj: &Map<String, Value>, at: &str) -> anyhow::Result<Option<Self>> {
+        if !AWG_FIELDS.iter().any(|f| awg_field_present(obj.get(*f))) {
+            return Ok(None);
+        }
+        let junk_count = uint_field(obj, "jc", 0, at)?;
+        let junk_min = uint_field(obj, "jmin", 0, at)?;
+        let junk_max = uint_field(obj, "jmax", 0, at)?;
+        if junk_count > MAX_JUNK_COUNT {
+            return Err(anyhow!("{at}: jc must be <= {MAX_JUNK_COUNT}"));
+        }
+        if junk_max < junk_min {
+            return Err(anyhow!(
+                "{at}: amneziawg: jmin ({junk_min}) must be <= jmax ({junk_max})"
+            ));
+        }
+        let mut paddings = [0usize; 4];
+        for (i, slot) in paddings.iter_mut().enumerate() {
+            let v = uint_field(obj, &format!("s{}", i + 1), 0, at)?;
+            if v > MAX_CHAIN_VALUE {
+                return Err(anyhow!("{at}: s{} must be <= {MAX_CHAIN_VALUE}", i + 1));
+            }
+            *slot = v as usize;
+        }
+        let header_protection = match obj.get("header_protection_key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => {
+                let key = parse_header_key(s.trim(), at)?;
+                for (i, pad) in paddings.iter().enumerate() {
+                    if *pad < HEADER_NONCE_LEN {
+                        return Err(anyhow!(
+                            "{at}: amneziawg: s{}={} is too short for header_protection_key: \
+                             each of s1-s4 must be at least 12 bytes (the padding carries the \
+                             header cipher nonce)",
+                            i + 1,
+                            pad
+                        ));
+                    }
+                }
+                Some(key)
+            }
+            Some(_) => {
+                return Err(anyhow!(
+                    "{at}: header_protection_key must be a base64 string"
+                ));
+            }
+        };
+        let mut headers = STD_HEADERS;
+        for (i, slot) in headers.iter_mut().enumerate() {
+            *slot = header_range(obj, &format!("h{}", i + 1), (i + 1) as u32, at)?;
+        }
+        let mut ipackets: [Option<JunkChain>; 5] = [None, None, None, None, None];
+        for (i, slot) in ipackets.iter_mut().enumerate() {
+            match obj.get(&format!("i{}", i + 1)) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s.trim().is_empty() => {}
+                Some(Value::String(s)) => *slot = Some(compile_chain(s, at)?),
+                Some(_) => return Err(anyhow!("{at}: i{} must be a string", i + 1)),
+            }
+        }
+        // Masquerade sugar (id/ip/ib) compiles into i1 (+i2 for ip=sip) and
+        // conflicts with explicitly configured slots (reference `masqueI1I2`).
+        let masque_str = |key: &str| -> String {
+            match obj.get(key) {
+                Some(Value::String(s)) => s.trim().to_string(),
+                _ => String::new(),
+            }
+        };
+        if let Some((c1, c2)) = super::awg_masque::masque_i1_i2(
+            &masque_str("id"),
+            &masque_str("ip"),
+            &masque_str("ib"),
+            ipackets[0].is_some(),
+            ipackets[1].is_some(),
+            at,
+        )? {
+            ipackets[0] = Some(c1);
+            ipackets[1] = Some(c2);
+        }
+        let bool_field = |key: &str| -> anyhow::Result<bool> {
+            match obj.get(key) {
+                None | Some(Value::Null) => Ok(false),
+                Some(Value::Bool(b)) => Ok(*b),
+                Some(_) => Err(anyhow!("{at}.{key}: must be a boolean")),
+            }
+        };
+        Ok(Some(Self {
+            junk_count: junk_count as u32,
+            junk_min: junk_min as u32,
+            junk_max: junk_max as u32,
+            paddings,
+            headers,
+            ipackets,
+            header_protection,
+            content_padding: opt_range(obj, "content_padding_addition", at)?,
+            rekey_after_time: opt_range(obj, "rekey_after_time", at)?,
+            rekey_timeout: opt_range(obj, "rekey_timeout", at)?,
+            reject_after_time: opt_range(obj, "reject_after_time", at)?,
+            keepalive_timeout: opt_range(obj, "keepalive_timeout", at)?,
+            max_handshake_attempts: opt_range(obj, "max_handshake_attempts", at)?,
+            random_trailers: bool_field("random_trailers")?,
+            disable_cookies: bool_field("disable_cookies")?,
+        }))
+    }
+}
+
+pub fn awg_field_present(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(_) => true,
+    }
+}
+
+/// `normalizeAWGRange` from sing-box-lx `option/wireguard_awg.go`: `"N"`,
+/// `"N-M"`, JSON number, or unset (0 / "" / null → default).
+fn header_range(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: u32,
+    at: &str,
+) -> anyhow::Result<HeaderRange> {
+    let Some(v) = obj.get(key) else {
+        return Ok((default, default));
+    };
+    let spec: Option<String> = match v {
+        Value::Null => None,
+        Value::Number(n) => match n.as_u64() {
+            Some(x) if x <= u32::MAX as u64 => {
+                if x == 0 {
+                    None
+                } else {
+                    Some(x.to_string())
+                }
+            }
+            _ => return Err(anyhow!("{at}.{key}: invalid range {n}: expected uint32")),
+        },
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "{at}.{key}: invalid range {other}: expected uint32 or \"min-max\" string"
+            ));
+        }
+    };
+    let Some(spec) = spec else {
+        return Ok((default, default));
+    };
+    let parts: Vec<&str> = spec.split('-').collect();
+    if parts.len() > 2 {
+        return Err(anyhow!(
+            "{at}.{key}: invalid range {spec:?}: expected uint32 or \"min-max\""
+        ));
+    }
+    let start = parse_u32(parts[0].trim())
+        .ok_or_else(|| anyhow!("{at}.{key}: invalid range {spec:?}: parse {:?}", parts[0]))?;
+    let end = if parts.len() == 2 {
+        parse_u32(parts[1].trim())
+            .ok_or_else(|| anyhow!("{at}.{key}: invalid range {spec:?}: parse {:?}", parts[1]))?
+    } else {
+        start
+    };
+    if end < start {
+        return Err(anyhow!(
+            "{at}.{key}: invalid range {spec:?}: range start > end"
+        ));
+    }
+    if end == 0 {
+        return Ok((default, default));
+    }
+    Ok((start, end))
+}
+
+/// Optional ranged knob (`AWGRange`): unset means `None` (the caller keeps
+/// its WireGuard default).
+fn opt_range(obj: &Map<String, Value>, key: &str, at: &str) -> anyhow::Result<Option<HeaderRange>> {
+    if !awg_field_present(obj.get(key)) {
+        return Ok(None);
+    }
+    // A range that normalizes to unset ("0" / "") means "not configured".
+    let probe = header_range(obj, key, u32::MAX, at)?;
+    if probe == (u32::MAX, u32::MAX) {
+        return Ok(None);
+    }
+    Ok(Some(probe))
+}
+
+fn uint_field(obj: &Map<String, Value>, key: &str, default: u64, at: &str) -> anyhow::Result<u64> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v.min(u32::MAX as u64))
+            .ok_or_else(|| anyhow!("{at}.{key}: must be a non-negative integer <= {}", u32::MAX)),
+        Some(_) => Err(anyhow!("{at}.{key}: must be a non-negative integer")),
+    }
+}
+
+fn parse_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_len(val: &str) -> Result<usize, String> {
+    if val.is_empty() {
+        return Err("empty argument".to_string());
+    }
+    let n: u64 = val
+        .parse()
+        .map_err(|_| format!("failed to parse {val:?}"))?;
+    if n > MAX_CHAIN_VALUE {
+        return Err(format!("{n} exceeds the supported size"));
+    }
+    Ok(n as usize)
+}
+
+fn parse_header_key(spec: &str, at: &str) -> anyhow::Result<[u8; 32]> {
+    let decoded = super::super::shadowsocks::crypto::decode_base64_std(spec).map_err(|e| {
+        anyhow!(
+            "{at}: amneziawg: decode header_protection_key \
+                 (expected base64, as printed by `awg genkey`): {e}"
+        )
+    })?;
+    let key: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+        anyhow!(
+            "{at}: amneziawg: header_protection_key must decode to 32 bytes, got {}",
+            v.len()
+        )
+    })?;
+    if key == [0u8; 32] {
+        return Err(anyhow!(
+            "{at}: amneziawg: header_protection_key is all zeros (the device treats that as \
+             \"off\"); omit the field instead"
+        ));
+    }
+    Ok(key)
+}
+
+fn decode_hex(val: &str) -> Result<Vec<u8>, String> {
+    let val = val.trim().trim_start_matches("0x");
+    if val.is_empty() {
+        return Err("empty argument".to_string());
+    }
+    if !val.len().is_multiple_of(2) {
+        return Err("odd amount of symbols".to_string());
+    }
+    let bytes = val.as_bytes();
+    let mut out = Vec::with_capacity(val.len() / 2);
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).ok_or("invalid hex")?;
+        let lo = (pair[1] as char).to_digit(16).ok_or("invalid hex")?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+pub(crate) fn fill_random(buf: &mut [u8]) {
+    let mut chunks = buf.chunks_exact_mut(8);
+    for c in &mut chunks {
+        c.copy_from_slice(&super::noise::fast_prng_u64().to_le_bytes());
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let r = super::noise::fast_prng_u64().to_le_bytes();
+        rem.copy_from_slice(&r[..rem.len()]);
+    }
+}
+
+/// Uniform pick in `lo..=hi` (`UintRange.PickOne` / `magicHeader.Generate`).
+pub fn pick_range(range: HeaderRange) -> u32 {
+    let (lo, hi) = range;
+    debug_assert!(lo <= hi);
+    if lo == hi {
+        return lo;
+    }
+    let span = hi as u64 - lo as u64 + 1;
+    lo + (super::noise::fast_prng_u64() % span) as u32
+}
+
+/// `PickOne` over an optional range; unset → the WireGuard default.
+pub fn pick_opt(range: Option<HeaderRange>, default: u32) -> u32 {
+    match range {
+        Some(r) => pick_range(r),
+        None => default,
+    }
+}
+
+/// Ranged timing override in seconds, picked per use.
+pub fn pick_secs(range: Option<HeaderRange>, default_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(pick_opt(range, default_secs as u32) as u64)
+}
+
+/// Junk size in `jmin..=jmax` (inclusive), mirroring `JunkPackets`.
+pub fn junk_size(min: u32, max: u32) -> usize {
+    if max <= min {
+        return min as usize;
+    }
+    pick_range((min, max)) as usize
+}
+
+/// `randomTrailer`: random tail length below the peer's UDP window budget.
+pub fn trailer_len(udp_window: u32, datagram_size: usize) -> usize {
+    let window = udp_window as usize;
+    if window <= datagram_size {
+        return 0;
+    }
+    (super::noise::fast_prng_u64() % (window - datagram_size) as u64) as usize
+}
+
+/// Transport plaintext padding for one data packet (`randomPaddingAddition`
+/// and friends): the AWG 3.x content-padding addition, else a random trailer
+/// when trailers are on, else the WireGuard multiple-of-16 pad. Clamped by
+/// the peer's UDP window exactly like the reference.
+pub fn transport_padding(a: &AwgParams, udp_window: u32, pkt_len: usize, s4: usize) -> usize {
+    let datagram_size = s4 + 16 + pkt_len;
+    let addition = match a.content_padding {
+        Some(r) => Some(pick_range(r) as usize),
+        None if a.random_trailers => Some(trailer_len(udp_window, datagram_size)),
+        None => None,
+    };
+    match addition {
+        Some(n) => {
+            let space = (udp_window as usize).saturating_sub(datagram_size);
+            n.min(space)
+        }
+        None => (16 - pkt_len % 16) % 16,
+    }
+}
+
+/// AWG 3.x header protection keystream (ChaCha20 keyed by the
+/// `header_protection_key`, nonce = the first 12 bytes of the datagram —
+/// the s-padding). XOR is symmetric: mask on TX, unmask on RX. Returns
+/// `false` when the key is unset.
+pub fn mask_header(key: &[u8; 32], nonce12: &[u8], data: &mut [u8]) -> bool {
+    if data.len() < HEADER_NONCE_LEN || nonce12.len() < HEADER_NONCE_LEN {
+        return false;
+    }
+    let nonce: [u8; HEADER_NONCE_LEN] = nonce12.try_into().expect("len checked");
+    let mut cipher = ChaCha20::new(key.into(), &nonce.into());
+    cipher.apply_keystream(data);
+    true
+}
+
+fn base64_raw_std(input: &[u8]) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let n = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(ALPHABET[(n >> 18) as usize & 63]);
+        out.push(ALPHABET[(n >> 12) as usize & 63]);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(n >> 6) as usize & 63]);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[n as usize & 63]);
+        }
+    }
+    out
+}
+
+/// Port of `Device.DeterminePacketTypeAndPadding` + `classifyTransportByIndex`
+/// (reference receive.go, SPEC 081): classify a datagram into
+/// `(kind, s-padding)`. The type word sits at the kind's padding offset and
+/// is unmasked with the AWG 3.x keystream (all-zero mask when the key is
+/// unset). Fixed-size messages match exactly — or exceed their size when
+/// random trailers are on (the caller trims). `known_index` recognizes live
+/// receiver indices so a data datagram can't be claimed by a handshake
+/// candidate's random type word.
+pub fn demux(
+    awg: Option<&AwgParams>,
+    buf: &[u8],
+    known_index: &dyn Fn(u32) -> bool,
+) -> Option<(u8, usize)> {
+    // 16 bytes: mask_header draws a full ChaCha20 block-sized prefix so the
+    // first 8 keystream bytes cover the transport type word + receiver index.
+    let mut ks = [0u8; 16];
+    if let Some(key) = awg.and_then(|a| a.header_protection.as_ref()) {
+        if buf.len() < HEADER_NONCE_LEN {
+            return None;
+        }
+        mask_header(key, &buf[..HEADER_NONCE_LEN], &mut ks);
+    }
+    // Unmasked word at a padding offset (keystream starts at the message).
+    let word_at = |pad: usize| -> Option<u32> {
+        let raw = buf.get(pad..pad + 4)?;
+        let m = u32::from_le_bytes(raw.try_into().expect("4 bytes"));
+        Some(m ^ u32::from_le_bytes(ks[..4].try_into().expect("4 bytes")))
+    };
+    let (s4, h4) = match awg {
+        Some(a) => (a.padding(TRANSPORT), a.header(TRANSPORT)),
+        None => (0, STD_HEADERS[TRANSPORT]),
+    };
+    let in_range = |w: u32, r: HeaderRange| w >= r.0 && w <= r.1;
+
+    // SPEC 081: a live receiver index behind a transport type word is a data
+    // datagram, whatever its total size.
+    if buf.len() >= s4 + 16
+        && let Some(w) = word_at(s4)
+        && in_range(w, h4)
+    {
+        let idx_raw = buf.get(s4 + 4..s4 + 8)?;
+        let masked = u32::from_le_bytes(idx_raw.try_into().expect("4 bytes"));
+        let idx = masked ^ u32::from_le_bytes(ks[4..8].try_into().expect("4 bytes"));
+        if known_index(idx) {
+            return Some((super::noise::MSG_TRANSPORT, s4));
+        }
+    }
+
+    let trailers = awg.is_some_and(|a| a.random_trailers);
+    for (kind, base, idx) in [
+        (
+            super::noise::MSG_INITIATION,
+            super::noise::INITIATION_LEN,
+            INIT,
+        ),
+        (
+            super::noise::MSG_RESPONSE,
+            super::noise::RESPONSE_LEN,
+            RESPONSE,
+        ),
+        (
+            super::noise::MSG_COOKIE_REPLY,
+            super::noise::COOKIE_REPLY_LEN,
+            COOKIE,
+        ),
+    ] {
+        let pad = awg.map(|a| a.padding(idx)).unwrap_or(0);
+        let range = awg.map(|a| a.header(idx)).unwrap_or(STD_HEADERS[idx]);
+        let expected = pad + base;
+        let size_ok = buf.len() == expected || (trailers && buf.len() > expected);
+        if size_ok
+            && let Some(w) = word_at(pad)
+            && in_range(w, range)
+        {
+            return Some((kind, pad));
+        }
+    }
+    if buf.len() >= s4 + 16
+        && let Some(w) = word_at(s4)
+        && in_range(w, h4)
+    {
+        return Some((super::noise::MSG_TRANSPORT, s4));
+    }
+    None
+}
+
+/// Shared AWG params across stack tasks.
+pub type SharedParams = Arc<AwgParams>;
