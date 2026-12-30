@@ -1,16 +1,15 @@
-//! WireGuard endpoint outbound — initiator-only datapath.
+//! WireGuard endpoint and managed inbound.
 //!
 //! One stack task per endpoint owns a `smoltcp` interface over a virtual
 //! device; TCP goes through smoltcp, UDP is wrapped into IPv4 packets
 //! directly. Handshake/crypto lives in [`noise`]; timers and the transport
-//! session follow <https://www.wireguard.com/protocol/> (initiator side).
+//! session follow <https://www.wireguard.com/protocol/>.
 
-pub mod awg;
-pub(crate) mod awg_masque;
-pub(crate) mod awg_quic;
+mod dns;
 pub mod kernel;
 pub mod noise;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -32,7 +31,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-use crate::inbound::udp::DEFAULT_UDP_TIMEOUT;
+use crate::clash_state::journal;
+use crate::finalmask::{DatagramMask, MaskTransport, Noise, UDP_SIZE, UdpHop};
+use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, StopHub, TunReply, UdpHub};
 use crate::inbound::{AnyStream, Target};
 use crate::logging;
 use crate::outbound::quic::udp_loopback_pair;
@@ -72,7 +73,6 @@ const IGNORED_FIELDS: &[&str] = &[
     "inet4_bind_address",
     "inet6_bind_address",
     "netns",
-    "protect_path",
 ];
 
 fn jitter() -> Duration {
@@ -89,73 +89,68 @@ fn b64_key(value: &str, at: &str) -> anyhow::Result<[u8; 32]> {
     Ok(arr)
 }
 
-/// Persistent keepalive as an inclusive seconds range (`N`, `N-M`); AWG 3.x
-/// re-picks from the range every time the timer arms.
-fn parse_keepalive(value: Option<&Value>, at: &str) -> anyhow::Result<Option<(u32, u32)>> {
-    let parse_part = |part: &str| -> anyhow::Result<u32> {
-        part.trim()
-            .parse::<u32>()
-            .map_err(|_| anyhow::anyhow!("{at}: invalid persistent_keepalive_interval {part:?}"))
-    };
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => {
-            let secs = n.as_u64().unwrap_or(0);
-            Ok((secs > 0).then_some((secs as u32, secs as u32)))
-        }
-        Some(Value::String(s)) => {
-            let s = s.trim();
-            if s.is_empty() {
-                return Ok(None);
-            }
-            let (lo, hi) = match s.split_once('-') {
-                Some((a, b)) => (parse_part(a)?, parse_part(b)?),
-                None => match parse_part(s) {
-                    Ok(v) => (v, v),
-                    // Go duration string ("45s"), accepted by the lx.8 option
-                    Err(_) => {
-                        let d = parse_duration(value, Duration::ZERO, at)?;
-                        let v = d.as_secs() as u32;
-                        (v, v)
-                    }
-                },
-            };
-            let (lo, hi) = (lo.min(hi), lo.max(hi));
-            Ok((lo > 0).then_some((lo, hi)))
-        }
-        Some(_) => anyhow::bail!("{at}: invalid persistent_keepalive_interval"),
-    }
-}
-
 #[derive(Clone, Debug)]
 struct PeerConfig {
+    email: Option<String>,
     host: String,
     port: u16,
     public_key: [u8; 32],
     pre_shared_key: Option<[u8; 32]>,
     allowed_ips_v4: Vec<(u32, u8)>,
     allowed_ips_v6: Vec<(u128, u8)>,
-    keepalive: Option<(u32, u32)>,
+    keepalive: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct WgConfig {
     tag: String,
+    count_outbound: bool,
     private_key: [u8; 32],
     public_key: [u8; 32],
     listen_port: u16,
+    reserved: [u8; 3],
+    mask: Option<Arc<DatagramMask>>,
     mtu: usize,
     local_cidrs: Vec<IpCidr>,
     local_addr_v4: Option<Ipv4Addr>,
     local_addr_v6: Option<Ipv6Addr>,
     peers: Vec<PeerConfig>,
     udp_timeout: Duration,
-    /// AmneziaWG obfuscation; `None` for a plain WireGuard endpoint.
-    awg: Option<awg::SharedParams>,
 }
 
 /// `UdpOpen` completion: local port + reply stream.
-type UdpReply = oneshot::Sender<Result<(u16, mpsc::Receiver<bytes::Bytes>), String>>;
+type UdpReply = oneshot::Sender<Result<(UdpTx, mpsc::Receiver<bytes::Bytes>), String>>;
+
+struct UdpTx {
+    port: u16,
+    cmd_tx: mpsc::Sender<Cmd>,
+}
+
+impl UdpTx {
+    async fn send(&self, bytes: bytes::Bytes) -> io::Result<()> {
+        self.cmd_tx
+            .send(Cmd::UdpSend {
+                port: self.port,
+                bytes,
+            })
+            .await
+            .map_err(|_| io::Error::other("wireguard: stack task stopped"))
+    }
+}
+
+impl Drop for UdpTx {
+    fn drop(&mut self) {
+        // A cancelled DNS lookup must release its port even if the command queue is full.
+        if let Err(mpsc::error::TrySendError::Full(close)) =
+            self.cmd_tx.try_send(Cmd::UdpClose { port: self.port })
+        {
+            let tx = self.cmd_tx.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(close).await;
+            });
+        }
+    }
+}
 
 enum Cmd {
     TcpConnect {
@@ -173,6 +168,7 @@ enum Cmd {
     },
     UdpOpen {
         target: SocketAddr,
+        cmd_tx: mpsc::Sender<Cmd>,
         resp: UdpReply,
     },
     UdpSend {
@@ -194,6 +190,9 @@ struct WgShared {
 /// WireGuard endpoint outbound (see module docs).
 pub struct WireGuard {
     cfg: WgConfig,
+    remote_dns: Option<dns::RemoteDns>,
+    source: Option<crate::dns::transport::IpPrefix>,
+    udp_hop: Option<Arc<UdpHop>>,
     system: bool,
     interface_name: Option<String>,
     #[allow(dead_code)]
@@ -220,7 +219,6 @@ impl WireGuard {
             .or_else(|| obj.get("name"))
             .and_then(Value::as_str)
             .map(String::from);
-        let awg = awg::AwgParams::from_obj(obj, at)?.map(Arc::new);
         for f in IGNORED_FIELDS {
             if obj.get(*f).is_some_and(|v| !v.is_null()) {
                 logging::warn(format_args!(
@@ -270,6 +268,10 @@ impl WireGuard {
         let mut local_addr_v4 = None;
         let mut local_addr_v6 = None;
         for c in &local_cidrs {
+            anyhow::ensure!(
+                c.address().is_unicast() || c.address().is_unspecified(),
+                "{at}: invalid WireGuard interface address"
+            );
             match c.address() {
                 IpAddress::Ipv4(ip) => {
                     if local_addr_v4.is_none() {
@@ -288,7 +290,7 @@ impl WireGuard {
         }
 
         let mut peers = Vec::new();
-        if let Some(value) = obj.get("peers")
+        if let Some(value) = obj.get("peers").or_else(|| obj.get("users"))
             && !matches!(value, Value::Null | Value::Object(_))
         {
             let list = value
@@ -365,15 +367,27 @@ impl WireGuard {
                             anyhow::bail!("{peer_at}.allowed_ips[{k}]: invalid prefix {raw:?}");
                         }
                     }
-                }
-                if allowed_ips_v4.is_empty() && allowed_ips_v6.is_empty() {
+                } else if !obj.contains_key("users") {
                     anyhow::bail!("{peer_at}: missing allowed ips");
                 }
-                let keepalive = parse_keepalive(
-                    peer.get("persistent_keepalive_interval"),
-                    &format!("{peer_at}.persistent_keepalive_interval"),
-                )?;
+                let keepalive = match peer.get("persistent_keepalive_interval") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => {
+                        let secs = value
+                            .as_u64()
+                            .filter(|n| *n <= u32::MAX as u64)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("{peer_at}.persistent_keepalive_interval")
+                            })?;
+                        (secs > 0).then(|| Duration::from_secs(secs))
+                    }
+                };
                 peers.push(PeerConfig {
+                    email: peer
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     host,
                     port,
                     public_key,
@@ -385,22 +399,64 @@ impl WireGuard {
             }
         }
 
+        if obj.contains_key("users") {
+            use std::collections::HashSet;
+            anyhow::ensure!(private_key != [0; 32], "{at}: missing WireGuard secret key");
+            let mut keys = HashSet::new();
+            let mut v4 = HashSet::new();
+            let mut v6 = HashSet::new();
+            let secret = x25519_dalek::StaticSecret::from(private_key);
+            for peer in peers.iter_mut().rev() {
+                anyhow::ensure!(
+                    peer.public_key != public_key
+                        && keys.insert(peer.public_key)
+                        && secret
+                            .diffie_hellman(&peer.public_key.into())
+                            .was_contributory(),
+                    "{at}: invalid or repeated WireGuard peer"
+                );
+                // WireGuard gives an exact prefix to the last peer that installs it.
+                // Use profile order for listeners, where Xray iterates an unordered map.
+                peer.allowed_ips_v4.retain(|ip| v4.insert(*ip));
+                peer.allowed_ips_v6.retain(|ip| v6.insert(*ip));
+            }
+        }
         let udp_timeout = parse_duration(obj.get("udp_timeout"), DEFAULT_UDP_TIMEOUT, at)?;
+        let mask = obj
+            .get("obfs")
+            .map(|layers| {
+                DatagramMask::parse(
+                    layers,
+                    obj.contains_key("users"),
+                    MaskTransport::Wireguard(mtu),
+                    at,
+                )
+            })
+            .transpose()?;
+        anyhow::ensure!(
+            !system || mask.as_ref().is_none_or(|m| m.realm.is_none()),
+            "{at}: Realm requires userspace WireGuard"
+        );
 
         Ok(Self {
             cfg: WgConfig {
                 tag: at.to_string(),
+                count_outbound: false,
                 private_key,
                 public_key,
                 listen_port,
+                reserved: [0; 3],
+                mask: mask.map(Arc::new),
                 mtu,
                 local_cidrs,
                 local_addr_v4,
                 local_addr_v6,
                 peers,
                 udp_timeout,
-                awg,
             },
+            udp_hop: None,
+            source: None,
+            remote_dns: None,
             system,
             interface_name,
             kernel_guard: AsyncMutex::new(None),
@@ -410,7 +466,52 @@ impl WireGuard {
     }
 
     pub fn attach_router(&self, router: Arc<crate::route::Router>) {
-        let _ = self.router.set(router);
+        if self.cfg.listen_port != 0 {
+            let _ = self.router.set(router);
+        }
+    }
+
+    pub(crate) fn set_outbound(
+        &mut self,
+        tag: &str,
+        reserved: [u8; 3],
+        source: Option<crate::dns::transport::IpPrefix>,
+        remote_dns: Vec<IpAddr>,
+    ) {
+        if !tag.is_empty() {
+            tag.clone_into(&mut self.cfg.tag);
+            self.cfg.count_outbound = true;
+        }
+        self.cfg.reserved = reserved;
+        self.source = source;
+        self.remote_dns = Some(dns::RemoteDns::new(remote_dns));
+    }
+
+    pub(crate) fn set_udp_hop(&mut self, hop: UdpHop) {
+        self.udp_hop = Some(Arc::new(hop));
+    }
+
+    pub(crate) async fn serve(self, socket: Arc<UdpSocket>, router: Arc<crate::route::Router>) {
+        if let Some(mask) = &self.cfg.mask {
+            mask.attach_router(&router);
+        }
+        set_wg_udp_socket_buffers(&socket);
+        // The listener has no outbound command producer. Its task owns the stack.
+        let (_tx, rx) = mpsc::channel(1);
+        let waker = Arc::new(tokio::sync::Notify::new());
+        if let Err(e) = run(
+            Arc::new(self.cfg),
+            (socket, None),
+            None,
+            None,
+            rx,
+            Some(router),
+            waker,
+        )
+        .await
+        {
+            logging::error(format_args!("wireguard listener exited: {e}"));
+        }
     }
 
     async fn shared(&self) -> io::Result<Arc<WgShared>> {
@@ -418,24 +519,51 @@ impl WireGuard {
         if let Some(shared) = guard.as_ref() {
             return Ok(Arc::clone(shared));
         }
-        let sock = UdpSocket::bind(("0.0.0.0", self.cfg.listen_port))
-            .await
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "wireguard[{}]: bind udp port {}: {e}",
-                        self.cfg.tag, self.cfg.listen_port
-                    ),
-                )
-            })?;
-        set_wg_udp_socket_buffers(&sock);
-        let sock_v6 = match UdpSocket::bind(("[::]", self.cfg.listen_port)).await {
-            Ok(s) => {
-                set_wg_udp_socket_buffers(&s);
-                Some(Arc::new(s))
+        let realm = self.cfg.mask.as_ref().and_then(|mask| mask.realm.as_ref());
+        // Xray dials one udphop for the whole device using the first peer as its base.
+        let hop = match &self.udp_hop {
+            Some(policy) => Some(Hop::new(policy.clone(), &self.cfg.peers[0]).await?),
+            None => None,
+        };
+        let source = self.source.map(|prefix| prefix.random_addr());
+        let (ip, dual) = match (&hop, realm) {
+            (Some(hop), _) => (
+                super::dial::udp_source(hop.target, source)?,
+                !hop.policy.local && hop.policy.mixed_ips(),
+            ),
+            (None, Some(realm)) => realm.bind_address(source)?,
+            (None, None) => (source.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), false),
+        };
+        let sock = match bind_socket(ip, self.cfg.listen_port, dual).await {
+            Err(err)
+                if dual
+                    && realm.is_some()
+                    && crate::finalmask::realm::Realm::ipv6_unavailable(&err) =>
+            {
+                bind_socket(Ipv4Addr::UNSPECIFIED.into(), self.cfg.listen_port, false).await
             }
-            Err(_) => None,
+            result => result,
+        }
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "wireguard[{}]: bind udp port {}: {e}",
+                    self.cfg.tag, self.cfg.listen_port
+                ),
+            )
+        })?;
+        // Finish negotiation before the stack starts reading this socket.
+        let realm_peer = match realm {
+            Some(realm) => Some(realm.connect(&sock).await?),
+            None => None,
+        };
+        let sock_v6 = if hop.is_none() && realm.is_none() && source.is_none() {
+            bind_socket(Ipv6Addr::UNSPECIFIED.into(), self.cfg.listen_port, false)
+                .await
+                .ok()
+        } else {
+            None
         };
         if self.cfg.listen_port > 0 {
             logging::info(format_args!(
@@ -452,6 +580,7 @@ impl WireGuard {
         });
         let cfg = Arc::new(self.cfg.clone());
         let router = self.router.get().cloned();
+        let stack = run(cfg, (sock, sock_v6), hop, realm_peer, rx, router, waker);
         let handle = tokio::runtime::Handle::current();
         if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
             let h = handle.clone();
@@ -459,14 +588,13 @@ impl WireGuard {
                 .name("tachyon-wg".into())
                 .spawn(move || {
                     let _enter = h.enter();
-                    if let Err(e) = h.block_on(run(cfg, Arc::new(sock), sock_v6, rx, router, waker))
-                    {
+                    if let Err(e) = h.block_on(stack) {
                         logging::error(format_args!("wireguard stack exited: {e}"));
                     }
                 });
         } else {
             tokio::spawn(async move {
-                if let Err(e) = run(cfg, Arc::new(sock), sock_v6, rx, router, waker).await {
+                if let Err(e) = stack.await {
                     logging::error(format_args!("wireguard stack exited: {e}"));
                 }
             });
@@ -518,7 +646,11 @@ impl WireGuard {
             let stream = crate::outbound::dial::connect_tcp(&host, port, &dial).await?;
             return Ok(Box::new(stream));
         }
-        let dst = resolve_target(target).await?;
+        self.dial_target(target, |dst| self.connect_tcp_ip(dst))
+            .await
+    }
+
+    async fn connect_tcp_ip(&self, dst: SocketAddr) -> io::Result<AnyStream> {
         let shared = self.shared().await?;
         let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
         let (to_caller_tx, to_caller_rx) = mpsc::channel(REPLY_QUEUE);
@@ -555,7 +687,7 @@ impl WireGuard {
         }
     }
 
-    pub async fn connect_udp(&self, target: &Target) -> io::Result<UdpSocket> {
+    pub async fn connect_udp(&self, target: &Target) -> io::Result<(UdpSocket, SocketAddr)> {
         if self.system {
             self.ensure_kernel().await?;
             let iface = self.interface_name.as_deref().unwrap_or("wg0");
@@ -567,35 +699,35 @@ impl WireGuard {
             };
             let dst = resolve_target(target).await?;
             let sock = crate::outbound::dial::connect_udp(dst, &dial).await?;
-            return Ok(sock);
+            return Ok((sock, dst));
         }
-        let dst = resolve_target(target).await?;
+        self.dial_target(target, |dst| self.connect_udp_ip(dst))
+            .await
+    }
+
+    async fn open_udp(&self, dst: SocketAddr) -> io::Result<(UdpTx, mpsc::Receiver<bytes::Bytes>)> {
         let shared = self.shared().await?;
-        let (local, peer) = udp_loopback_pair().await?;
         let (resp_tx, resp_rx) = oneshot::channel();
         shared
             .cmd_tx
             .send(Cmd::UdpOpen {
                 target: dst,
+                cmd_tx: shared.cmd_tx.clone(),
                 resp: resp_tx,
             })
             .await
             .map_err(|_| io::Error::other("wireguard: stack task stopped"))?;
-        let (port, mut replies) = match tokio::time::timeout(Duration::from_secs(10), resp_rx).await
-        {
-            Ok(Ok(Ok(v))) => v,
-            Ok(Ok(Err(e))) => return Err(io::Error::other(format!("wireguard: {e}"))),
-            Ok(Err(_)) => return Err(io::Error::other("wireguard: stack task stopped")),
-            Err(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "wireguard: udp session timeout",
-                ));
-            }
-        };
+        tokio::time::timeout(Duration::from_secs(10), resp_rx)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "wireguard: udp session timeout"))?
+            .map_err(|_| io::Error::other("wireguard: stack task stopped"))?
+            .map_err(|e| io::Error::other(format!("wireguard: {e}")))
+    }
 
+    async fn connect_udp_ip(&self, dst: SocketAddr) -> io::Result<(UdpSocket, SocketAddr)> {
+        let (tx, mut replies) = self.open_udp(dst).await?;
+        let (local, peer) = udp_loopback_pair().await?;
         let peer = Arc::new(peer);
-        let cmd_tx = shared.cmd_tx.clone();
         let udp_timeout = self.cfg.udp_timeout;
 
         // replies: stack → session channel → loopback peer socket.
@@ -614,22 +746,29 @@ impl WireGuard {
         tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_DATAGRAM];
             while let Ok(Ok(n)) = tokio::time::timeout(udp_timeout, peer.recv(&mut buf)).await {
-                if cmd_tx
-                    .send(Cmd::UdpSend {
-                        port,
-                        bytes: bytes::Bytes::copy_from_slice(&buf[..n]),
-                    })
+                if tx
+                    .send(bytes::Bytes::copy_from_slice(&buf[..n]))
                     .await
                     .is_err()
                 {
                     break;
                 }
             }
-            let _ = cmd_tx.send(Cmd::UdpClose { port }).await;
         });
 
-        Ok(local)
+        Ok((local, dst))
     }
+}
+
+async fn bind_socket(ip: IpAddr, port: u16, dual: bool) -> io::Result<Arc<UdpSocket>> {
+    let addr = SocketAddr::new(ip, port);
+    let sock = super::dial::udp_socket(addr, dual)?;
+    sock.bind(&addr.into())?;
+    sock.set_nonblocking(true)?;
+    let sock = UdpSocket::from_std(sock.into())?;
+    set_wg_udp_socket_buffers(&sock);
+    sock.writable().await?;
+    Ok(Arc::new(sock))
 }
 
 fn set_wg_udp_socket_buffers(sock: &UdpSocket) {
@@ -811,11 +950,56 @@ struct HsRuntime {
     retry_at: Instant,
 }
 
+struct Hop {
+    policy: Arc<UdpHop>,
+    target: SocketAddr,
+    next: Option<Instant>,
+    previous: Option<Arc<UdpSocket>>,
+}
+
+impl Hop {
+    // Keep the source port across address families when only the remote rotates.
+    fn wire_target(policy: &UdpHop, target: SocketAddr) -> SocketAddr {
+        if !policy.local
+            && let IpAddr::V4(ip) = target.ip()
+            && policy.mixed_ips()
+        {
+            return SocketAddr::new(ip.to_ipv6_mapped().into(), target.port());
+        }
+        target
+    }
+
+    async fn new(policy: Arc<UdpHop>, peer: &PeerConfig) -> io::Result<Self> {
+        let port = policy.initial_port(peer.port);
+        let target = match policy.initial_ip() {
+            Some(ip) => SocketAddr::new(ip, port),
+            None => resolve_host(&peer.host, port).await?,
+        };
+        Ok(Self {
+            next: policy.interval().map(|delay| Instant::now() + delay),
+            target: Self::wire_target(&policy, target),
+            policy,
+            previous: None,
+        })
+    }
+
+    async fn advance(&mut self, socket: &mut Arc<UdpSocket>, now: Instant) -> io::Result<()> {
+        self.next = self.policy.interval().map(|delay| now + delay);
+        let target = self.policy.next_target(self.target);
+        if self.policy.local {
+            let source = super::dial::udp_source(target, Some(socket.local_addr()?.ip()))?;
+            let next = bind_socket(source, 0, false).await?;
+            self.previous = Some(std::mem::replace(socket, next));
+        }
+        self.target = Self::wire_target(&self.policy, target);
+        Ok(())
+    }
+}
+
 struct PeerRt {
     endpoint: PeerConfig,
-    /// AWG 3.x UDP window: the largest datagram seen on this peer in either
-    /// direction; bounds content-padding additions and random trailers.
-    udp_window: u32,
+    last_initiation: Option<[u8; 12]>,
+    udp: Option<StopHub>,
     resolved: Option<SocketAddr>,
     resolve_at: Option<Instant>,
     session: Option<noise::Session>,
@@ -833,7 +1017,8 @@ impl PeerRt {
     fn new(endpoint: PeerConfig) -> Self {
         Self {
             endpoint,
-            udp_window: awg::DEFAULT_UDP_WINDOW,
+            last_initiation: None,
+            udp: None,
             resolved: None,
             resolve_at: None,
             session: None,
@@ -998,14 +1183,14 @@ impl Device for WgDevice {
     }
 }
 
-/// Longest-prefix match over the peer `allowed_ips_v4` tables.
+/// Xray installs outbound prefixes in order. The last peer owns an exact tie.
 fn lpm_v4(peers: &[PeerRt], ip: Ipv4Addr) -> Option<usize> {
     let addr = u32::from(ip);
     let mut best: Option<(u8, usize)> = None;
     for (i, peer) in peers.iter().enumerate() {
         for &(net, bits) in &peer.endpoint.allowed_ips_v4 {
             let hit = bits == 0 || (addr >> (32 - bits as u32)) == (net >> (32 - bits as u32));
-            if hit && best.is_none_or(|(b, _)| bits > b) {
+            if hit && best.is_none_or(|(b, _)| bits >= b) {
                 best = Some((bits, i));
             }
         }
@@ -1020,7 +1205,7 @@ fn lpm_v6(peers: &[PeerRt], ip: Ipv6Addr) -> Option<usize> {
     for (i, peer) in peers.iter().enumerate() {
         for &(net, bits) in &peer.endpoint.allowed_ips_v6 {
             let hit = bits == 0 || (addr >> (128 - bits as u32)) == (net >> (128 - bits as u32));
-            if hit && best.is_none_or(|(b, _)| bits > b) {
+            if hit && best.is_none_or(|(b, _)| bits >= b) {
                 best = Some((bits, i));
             }
         }
@@ -1035,10 +1220,94 @@ fn lpm_ip(peers: &[PeerRt], ip: IpAddr) -> Option<usize> {
     }
 }
 
+struct DelayedPacket {
+    at: Instant,
+    destination: SocketAddr,
+    data: Vec<u8>,
+    counted: usize,
+}
+
+// Keep timed preambles on the stack's timer, without sleeping in the peer loop.
+struct NoiseQueue {
+    counters: Arc<[AtomicU32]>,
+    deadlines: lru::LruCache<SocketAddr, Vec<Option<Instant>>>,
+    pending: VecDeque<DelayedPacket>,
+    pending_bytes: usize,
+}
+
+impl NoiseQueue {
+    fn new(mask: &DatagramMask) -> Self {
+        Self {
+            counters: mask.noise_counters(),
+            deadlines: lru::LruCache::new(4096.try_into().unwrap()),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+        }
+    }
+
+    fn send(
+        &mut self,
+        mask: &DatagramMask,
+        destination: SocketAddr,
+        bytes: &[u8],
+        scratch: &mut Vec<u8>,
+        mut send: impl FnMut(&[u8], usize),
+    ) -> io::Result<()> {
+        let now = Instant::now();
+        let mut at = self.pending.back().map_or(now, |packet| packet.at.max(now));
+        let deadlines = self
+            .deadlines
+            .get_or_insert_mut(destination, || vec![None; mask.noise.len()]);
+        let mut emit = |at, frame: &[u8], counted| {
+            if at == now && self.pending.is_empty() {
+                send(frame, counted);
+            } else if self.pending.len() < PENDING_MAX
+                && self.pending_bytes + frame.len() <= PENDING_MAX * UDP_SIZE
+            {
+                self.pending_bytes += frame.len();
+                self.pending.push_back(DelayedPacket {
+                    at,
+                    destination,
+                    data: frame.to_vec(),
+                    counted,
+                });
+            }
+        };
+        for ((noise, deadline), counter) in mask
+            .noise
+            .iter()
+            .zip(deadlines.iter())
+            .zip(self.counters.iter())
+        {
+            if noise.due(*deadline, at) {
+                for (item, delay) in &noise.packets {
+                    if let Some(frames) = noise.seal(mask, item, counter, Some(at), scratch)? {
+                        for frame in frames.iter_for(destination) {
+                            emit(at, frame, 0);
+                        }
+                    }
+                    at += Duration::from_millis(Noise::roll(*delay));
+                }
+            }
+        }
+        for (noise, deadline) in mask.noise.iter().zip(deadlines) {
+            *deadline = noise.deadline(at);
+        }
+        let mut counted = bytes.len();
+        for frame in mask.seal(bytes, scratch)?.iter() {
+            emit(at, frame, std::mem::take(&mut counted));
+        }
+        Ok(())
+    }
+}
+
 struct Stack {
     cfg: Arc<WgConfig>,
     sock: Arc<UdpSocket>,
     sock_v6: Option<Arc<UdpSocket>>,
+    hop: Option<Hop>,
+    realm_peer: Option<SocketAddr>,
+    realm_server: Option<crate::finalmask::realm::Server>,
     device: WgDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -1049,11 +1318,15 @@ struct Stack {
     next_port: u16,
     scratch: Vec<u8>,
     tx_scratch: Vec<u8>,
+    mask_scratch: Vec<u8>,
+    noise_queue: Option<RefCell<NoiseQueue>>,
+    packets: Option<journal::Writer>,
     #[cfg(target_os = "linux")]
     tx_batch: Vec<(std::net::SocketAddrV4, Vec<u8>)>,
     #[cfg(target_os = "linux")]
     tx_batch_free: Vec<Vec<u8>>,
     router: Option<Arc<crate::route::Router>>,
+    replies: mpsc::Sender<TunReply>,
     srv_tcp: HashMap<(SocketAddr, SocketAddr), crate::inbound::tun::TunTcpSession>,
     srv_waker: Arc<tokio::sync::Notify>,
 }
@@ -1074,154 +1347,102 @@ impl Stack {
     }
 
     fn send_raw(&self, pi: usize, bytes: &[u8]) {
+        self.send_frame(pi, bytes, &mut Vec::new());
+    }
+
+    fn send_frame(&self, pi: usize, bytes: &[u8], scratch: &mut Vec<u8>) {
         let Some(addr) = self.peers[pi].resolved else {
             return;
         };
-        let sock = match addr {
-            SocketAddr::V6(_) => match &self.sock_v6 {
-                Some(s) => s,
-                None => {
-                    logging::debug(format_args!(
-                        "wireguard[{}]: no ipv6 socket for {addr}",
-                        self.cfg.tag
-                    ));
-                    return;
+        if let Some(mask) = &self.cfg.mask {
+            if let Some(queue) = &self.noise_queue {
+                let _ = queue
+                    .borrow_mut()
+                    .send(mask, addr, bytes, scratch, |frame, counted| {
+                        self.send_datagram(addr, frame, counted);
+                    });
+                return;
+            }
+            if let Ok(packets) = mask.seal(bytes, scratch) {
+                let mut counted = bytes.len();
+                for frame in packets.iter() {
+                    self.send_datagram(addr, frame, std::mem::take(&mut counted));
                 }
-            },
-            SocketAddr::V4(_) => &self.sock,
-        };
-        if let Err(e) = sock.try_send_to(bytes, addr)
-            && e.kind() != io::ErrorKind::WouldBlock
-        {
-            logging::debug(format_args!("wireguard[{}]: udp send: {e}", self.cfg.tag));
+            }
+        } else {
+            self.send_datagram(addr, bytes, bytes.len());
         }
     }
 
-    /// Send a handshake initiation with AWG dressing: CPS junk datagrams
-    /// (i1–i5), junk packets (jc of jmin..=jmax bytes) and the s1 random
-    /// prefix, mirroring `SendHandshakeInitiation` in the reference device.
+    fn send_datagram(&self, addr: SocketAddr, frame: &[u8], counted: usize) {
+        // The outer wrapper owns the destination even when WireGuard learns a new source.
+        let addr = self
+            .hop
+            .as_ref()
+            .map_or(self.realm_peer.unwrap_or(addr), |hop| hop.target);
+        match self.socket_for(addr).try_send_to(frame, addr) {
+            Ok(_) => {
+                if counted != 0
+                    && let Some(writer) = &self.packets
+                {
+                    writer.add(self.router.is_some(), counted as u64);
+                }
+            }
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => {
+                logging::debug(format_args!("wireguard[{}]: udp send: {e}", self.cfg.tag));
+            }
+            _ => {}
+        }
+    }
+
     fn send_handshake_init(&self, pi: usize, init: &[u8]) {
-        let Some(params) = self.cfg.awg.as_ref() else {
+        if self.cfg.reserved != [0; 3] {
+            let mut packet = [0; noise::INITIATION_LEN];
+            packet.copy_from_slice(init);
+            packet[1..4].copy_from_slice(&self.cfg.reserved);
+            self.send_raw(pi, &packet);
+        } else {
             self.send_raw(pi, init);
-            return;
-        };
-        for chain in params.ipackets.iter().flatten() {
-            let pkt = awg::render_chain(chain);
-            if !pkt.is_empty() {
-                self.send_raw(pi, &pkt);
-            }
-        }
-        for _ in 0..params.junk_count {
-            let n = awg::junk_size(params.junk_min, params.junk_max);
-            if n == 0 {
-                continue;
-            }
-            let mut buf = vec![0u8; n];
-            awg::fill_random(&mut buf);
-            self.send_raw(pi, &buf);
-        }
-        let pad = params.padding(awg::INIT);
-        let window = self.peers[pi].udp_window;
-        let mut pkt = vec![0u8; pad + init.len()];
-        awg::fill_random(&mut pkt[..pad]);
-        pkt[pad..].copy_from_slice(init);
-        if params.random_trailers {
-            let at = pkt.len();
-            pkt.resize(at + awg::trailer_len(window, pad + init.len()), 0);
-            awg::fill_random(&mut pkt[at..]);
-        }
-        if let Some(key) = &params.header_protection {
-            // The keystream nonce is the first 12 bytes of the datagram —
-            // the s1 random prefix; only the message itself is masked.
-            let nonce = pkt[..12].to_vec();
-            awg::mask_header(key, &nonce, &mut pkt[pad..pad + init.len()]);
-        }
-        self.send_raw(pi, &pkt);
-    }
-
-    fn send_handshake_resp(&self, pi: usize, resp: &[u8], src: SocketAddr) {
-        let sock = match src {
-            SocketAddr::V6(_) => self.sock_v6.as_ref(),
-            SocketAddr::V4(_) => Some(&self.sock),
-        };
-        let Some(params) = self.cfg.awg.as_ref() else {
-            if let Some(s) = sock {
-                let _ = s.try_send_to(resp, src);
-            }
-            return;
-        };
-        let pad = params.padding(awg::RESPONSE);
-        let window = self.peers[pi].udp_window;
-        let mut pkt = vec![0u8; pad + resp.len()];
-        awg::fill_random(&mut pkt[..pad]);
-        pkt[pad..].copy_from_slice(resp);
-        if params.random_trailers {
-            let at = pkt.len();
-            pkt.resize(at + awg::trailer_len(window, pad + resp.len()), 0);
-            awg::fill_random(&mut pkt[at..]);
-        }
-        if let Some(key) = &params.header_protection {
-            let nonce = pkt[..12].to_vec();
-            awg::mask_header(key, &nonce, &mut pkt[pad..pad + resp.len()]);
-        }
-        if let Some(s) = sock {
-            let _ = s.try_send_to(&pkt, src);
         }
     }
 
-    /// Seal one transport datagram with AWG 3.x dressing directly into
-    /// `self.tx_scratch` (zero heap allocations per packet).
+    fn socket_for(&self, addr: SocketAddr) -> &UdpSocket {
+        if addr.is_ipv6() {
+            self.sock_v6.as_ref().unwrap_or(&self.sock)
+        } else {
+            &self.sock
+        }
+    }
+
+    fn secondary_receiver(&self) -> Option<Arc<UdpSocket>> {
+        // intervalLocal binds just the target family, leaving this slot for late replies.
+        self.sock_v6
+            .clone()
+            .or_else(|| self.hop.as_ref()?.previous.clone())
+    }
+
     fn seal_transport_into(&mut self, pi: usize, pkt: &[u8]) -> bool {
-        let (s4, padded_len, hp_key) = match self.cfg.awg.as_ref() {
-            None => (0, pkt.len() + ((16 - (pkt.len() % 16)) % 16), None),
-            Some(a) => {
-                let s4 = a.padding(awg::TRANSPORT);
-                let pad = awg::transport_padding(a, self.peers[pi].udp_window, pkt.len(), s4);
-                (s4, pkt.len() + pad, a.header_protection)
-            }
-        };
+        let padded_len = pkt
+            .len()
+            .next_multiple_of(16)
+            .min(self.cfg.mtu)
+            .max(pkt.len());
         let Some(session) = self.peers[pi].session.as_mut() else {
             return false;
         };
-        if !session.seal_raw_into(s4, pkt, padded_len, &mut self.tx_scratch) {
+        if !session.seal_raw_into(pkt, padded_len, &mut self.tx_scratch) {
             return false;
         }
-        if self.cfg.awg.is_some() {
-            if s4 > 0 {
-                awg::fill_random(&mut self.tx_scratch[..s4]);
-            }
-            if let Some(key) = &hp_key {
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&self.tx_scratch[..12]);
-                awg::mask_header(key, &nonce, &mut self.tx_scratch[s4..s4 + 16]);
-            }
-            self.peers[pi].udp_window = self.peers[pi].udp_window.max(self.tx_scratch.len() as u32);
+        if self.cfg.reserved != [0; 3] {
+            self.tx_scratch[1..4].copy_from_slice(&self.cfg.reserved);
         }
         true
     }
 
-    fn send_tx_scratch(&self, pi: usize) {
-        let Some(addr) = self.peers[pi].resolved else {
-            return;
-        };
-        let sock = match addr {
-            SocketAddr::V6(_) => match &self.sock_v6 {
-                Some(s) => s,
-                None => {
-                    logging::debug(format_args!(
-                        "wireguard[{}]: no ipv6 socket for {addr}",
-                        self.cfg.tag
-                    ));
-                    return;
-                }
-            },
-            SocketAddr::V4(_) => &self.sock,
-        };
-        if let Err(e) = sock.try_send_to(&self.tx_scratch, addr)
-            && e.kind() != io::ErrorKind::WouldBlock
-        {
-            logging::debug(format_args!("wireguard[{}]: udp send: {e}", self.cfg.tag));
-        }
+    fn send_tx_scratch(&mut self, pi: usize) {
+        let mut frame = std::mem::take(&mut self.mask_scratch);
+        self.send_frame(pi, &self.tx_scratch, &mut frame);
+        self.mask_scratch = frame;
     }
 
     /// Queue an IP packet to a peer: seal via the session or buffer until the
@@ -1284,20 +1505,12 @@ impl Stack {
             .filter(|(_, exp)| now < *exp)
             .map(|(c, _)| c);
         let peer_pub = self.peers[pi].endpoint.public_key;
-        let init_word = noise::gen_type(
-            self.cfg
-                .awg
-                .as_ref()
-                .map(|a| a.header(awg::INIT))
-                .unwrap_or(noise::HDR_INIT),
-        );
         let hs = noise::build_initiation(
             &self.cfg.private_key,
             &self.cfg.public_key,
             &peer_pub,
             cookie.as_ref(),
             &noise::tai64n_now(),
-            init_word,
         );
         self.send_handshake_init(pi, hs.initiation());
         logging::debug(format_args!(
@@ -1390,12 +1603,23 @@ impl Stack {
                     c.caller_eof = true;
                 }
             }
-            Cmd::UdpOpen { target, resp } => {
+            Cmd::UdpOpen {
+                target,
+                cmd_tx,
+                resp,
+            } => {
                 let Some(pi) = self.lpm(target.ip()) else {
                     let _ = resp.send(Err(format!("no wireguard peer for {target}")));
                     return;
                 };
-                let port = self.alloc_port();
+                // DNS lookups and live UDP sessions share ports. Never replace a live receiver.
+                let Some(port) = (EPHEMERAL_BASE..=u16::MAX).find_map(|_| {
+                    let port = self.alloc_port();
+                    (!self.udp.contains_key(&port)).then_some(port)
+                }) else {
+                    let _ = resp.send(Err("no free UDP ports".into()));
+                    return;
+                };
                 let (tx, rx) = mpsc::channel(REPLY_QUEUE);
                 self.udp.insert(
                     port,
@@ -1406,7 +1630,7 @@ impl Stack {
                     },
                 );
                 self.peers[pi].kick = true;
-                let _ = resp.send(Ok((port, rx)));
+                let _ = resp.send(Ok((UdpTx { port, cmd_tx }, rx)));
             }
             Cmd::UdpSend { port, bytes } => {
                 let Some(sess) = self.udp.get(&port) else {
@@ -1436,71 +1660,56 @@ impl Stack {
         }
     }
 
-    fn process_inbound(&mut self, buf: &[u8], src: SocketAddr) {
-        // AWG-aware classification: the message may carry an s-padding
-        // prefix, a masked magic-header type word and a random trailer.
-        let known_index = |idx: u32| self.index_peer.contains_key(&idx);
-        let Some((msg_type, padding)) = awg::demux(self.cfg.awg.as_deref(), buf, &known_index)
-        else {
-            return;
-        };
-        // Header protection unmasks the canonical header in place, so only
-        // that path takes an owned copy; plain wireguard classifies and
-        // decrypts straight out of the recv buffer.
-        let mut owned: Option<Vec<u8>> = None;
-        if let Some(a) = self.cfg.awg.as_ref()
-            && let Some(key) = &a.header_protection
+    fn process_inbound(&mut self, buf: &mut [u8], src: SocketAddr) {
+        if self
+            .realm_server
+            .as_ref()
+            .is_some_and(|server| server.input(buf, src))
         {
-            let mut msg = buf[padding..].to_vec();
-            let canon = match msg_type {
-                noise::MSG_INITIATION => noise::INITIATION_LEN,
-                noise::MSG_RESPONSE => noise::RESPONSE_LEN,
-                noise::MSG_COOKIE_REPLY => noise::COOKIE_REPLY_LEN,
-                _ => noise::TRANSPORT_HEADER_LEN,
-            };
-            let end = canon.min(msg.len());
-            awg::mask_header(key, &buf[..12], &mut msg[..end]);
-            owned = Some(msg);
+            return;
         }
-        let mut msg: &[u8] = owned.as_deref().unwrap_or(&buf[padding..]);
-        if msg_type != noise::MSG_TRANSPORT {
-            // Fixed-size handshake kinds: drop the AWG 3.x random trailer.
-            let canon = match msg_type {
-                noise::MSG_INITIATION => noise::INITIATION_LEN,
-                noise::MSG_RESPONSE => noise::RESPONSE_LEN,
-                _ => noise::COOKIE_REPLY_LEN,
+        let mut opened;
+        let msg = if let Some(mask) = &self.cfg.mask {
+            let Some(packet) = mask.open(buf, src) else {
+                return;
             };
-            msg = &msg[..canon.min(msg.len())];
+            opened = packet;
+            &mut opened.joined.as_deref_mut().unwrap_or(buf)[opened.range]
+        } else {
+            buf
+        };
+        // Xray counts packets inside FinalMask, before WireGuard authentication.
+        if let Some(writer) = &self.packets {
+            writer.add(self.router.is_none(), msg.len() as u64);
         }
+        // The Xray bind clears reserved bytes even if no value was configured.
         if msg.len() < 8 {
             return;
         }
+        msg[1..4].fill(0);
+        let msg_type = msg[0];
         let recv_idx = u32::from_le_bytes(msg[4..8].try_into().expect("4 bytes"));
-        if msg_type == noise::MSG_TRANSPORT
-            && let Some(&pi) = self.index_peer.get(&recv_idx)
-        {
-            self.peers[pi].udp_window = self.peers[pi].udp_window.max(buf.len() as u32);
-        }
         logging::debug(format_args!(
             "wireguard[{}]: recv type={msg_type} len={} idx={recv_idx} src={src}",
             self.cfg.tag,
             msg.len()
         ));
         match msg_type {
-            noise::MSG_INITIATION => {
+            noise::MSG_INITIATION if msg.len() == noise::INITIATION_LEN => {
                 self.on_initiation(msg, src);
             }
             // Handshake response layout: [4..8] = sender (responder),
             // [8..12] = receiver (our initiation sender index).
-            noise::MSG_RESPONSE => {
-                if msg.len() < 12 {
-                    return;
-                }
+            noise::MSG_RESPONSE if msg.len() == noise::RESPONSE_LEN => {
                 let receiver = u32::from_le_bytes(msg[8..12].try_into().expect("4 bytes"));
                 self.on_response(msg, receiver, src);
             }
-            noise::MSG_COOKIE_REPLY => self.on_cookie(msg, recv_idx),
-            noise::MSG_TRANSPORT => self.on_transport(msg, recv_idx, src),
+            noise::MSG_COOKIE_REPLY if msg.len() == noise::COOKIE_REPLY_LEN => {
+                self.on_cookie(msg, recv_idx)
+            }
+            noise::MSG_TRANSPORT if msg.len() >= noise::TRANSPORT_HEADER_LEN => {
+                self.on_transport(msg, recv_idx, src)
+            }
             _ => {}
         }
     }
@@ -1522,18 +1731,21 @@ impl Stack {
             ));
             return;
         };
+        if self.peers[pi]
+            .last_initiation
+            .is_some_and(|last| init_res.timestamp <= last)
+        {
+            return;
+        }
         let psk = self.peers[pi].endpoint.pre_shared_key;
-        let resp_word = noise::gen_type(
-            self.cfg
-                .awg
-                .as_ref()
-                .map(|a| a.header(awg::RESPONSE))
-                .unwrap_or(noise::HDR_RESPONSE),
-        );
-        let (resp_msg, mut session) =
-            noise::build_response(&init_res, &self.cfg.private_key, psk.as_ref(), resp_word);
-        if let Some(params) = self.cfg.awg.as_ref() {
-            session.set_awg_transport(params.header(awg::TRANSPORT));
+        let (mut resp_msg, session) =
+            noise::build_response(&init_res, &self.cfg.private_key, psk.as_ref());
+        if self.index_peer.contains_key(&session.local_index) {
+            return;
+        }
+        self.peers[pi].last_initiation = Some(init_res.timestamp);
+        if self.cfg.reserved != [0; 3] {
+            resp_msg[1..4].copy_from_slice(&self.cfg.reserved);
         }
         logging::debug(format_args!(
             "wireguard[{}]: handshake initiation accepted (peer {pi}) from {src}",
@@ -1549,9 +1761,10 @@ impl Stack {
         if let Some(old_hs) = self.peers[pi].hs.take() {
             self.index_peer.remove(&old_hs.hs.sender_index);
         }
-        self.send_handshake_resp(pi, &resp_msg, src);
+        self.send_raw(pi, &resp_msg);
         self.peers[pi].last_sent = Some(Instant::now());
-        self.peers[pi].flush = true;
+        // The initiator confirms the new session, not the listener.
+        self.peers[pi].flush = !self.peers[pi].pending.is_empty();
     }
 
     fn on_response(&mut self, msg: &[u8], recv_idx: u32, src: SocketAddr) {
@@ -1568,10 +1781,7 @@ impl Stack {
         };
         let psk = self.peers[pi].endpoint.pre_shared_key;
         match noise::process_response(&hsrt.hs, msg, &self.cfg.public_key, psk.as_ref()) {
-            Ok(mut session) => {
-                if let Some(params) = self.cfg.awg.as_ref() {
-                    session.set_awg_transport(params.header(awg::TRANSPORT));
-                }
+            Ok(session) => {
                 logging::debug(format_args!(
                     "wireguard[{}]: handshake complete (peer {pi})",
                     self.cfg.tag
@@ -1601,9 +1811,6 @@ impl Stack {
     }
 
     fn on_cookie(&mut self, msg: &[u8], recv_idx: u32) {
-        if self.cfg.awg.as_ref().is_some_and(|a| a.disable_cookies) {
-            return;
-        }
         let Some(&pi) = self.index_peer.get(&recv_idx) else {
             return;
         };
@@ -1659,39 +1866,21 @@ impl Stack {
         if plain.is_empty() {
             return; // keepalive
         }
+        // A transport is padded, while the UDP caller expects the exact datagram.
+        let len = noise::trim_ip_padding(&plain).len();
+        plain.truncate(len);
         let Some((src_ip, dst, proto, hdr_len)) = ip_info(&plain) else {
             self.recycle(plain);
             return;
         };
-        let allowed = match src_ip {
-            IpAddr::V4(v4) => {
-                let src_u32 = u32::from(v4);
-                self.peers[pi]
-                    .endpoint
-                    .allowed_ips_v4
-                    .iter()
-                    .any(|&(net, bits)| {
-                        bits == 0 || (src_u32 >> (32 - bits as u32)) == (net >> (32 - bits as u32))
-                    })
-            }
-            IpAddr::V6(v6) => {
-                let src_u128 = u128::from(v6);
-                self.peers[pi]
-                    .endpoint
-                    .allowed_ips_v6
-                    .iter()
-                    .any(|&(net, bits)| {
-                        bits == 0
-                            || (src_u128 >> (128 - bits as u32)) == (net >> (128 - bits as u32))
-                    })
-            }
-        };
-        if !allowed {
-            logging::debug(format_args!(
-                "wireguard[{}]: cryptokey routing dropped packet with src {src_ip} from peer {pi}",
-                self.cfg.tag
-            ));
+        // A more specific prefix belongs to its own peer, even if another peer
+        // was given a default route. Route replies through the same lookup.
+        if self.lpm(src_ip) != Some(pi) {
             self.recycle(plain);
+            return;
+        }
+        if self.router.is_some() {
+            self.inbound_packet(pi, plain, src_ip, dst, proto, hdr_len);
             return;
         }
         let is_local = match dst {
@@ -1705,58 +1894,8 @@ impl Stack {
                 let _ = self.xmit_to_peer(dest_pi, plain);
                 return;
             }
-            if proto == 6
-                && self.cfg.listen_port > 0
-                && let Some(router) = &self.router
-                && plain.len() >= hdr_len + 14
-            {
-                let sport = u16::from_be_bytes([plain[hdr_len], plain[hdr_len + 1]]);
-                let dport = u16::from_be_bytes([plain[hdr_len + 2], plain[hdr_len + 3]]);
-                let flags = plain[hdr_len + 13];
-                let is_syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
-                crate::inbound::tun::ensure_virtual_tcp_session(
-                    SocketAddr::new(src_ip, sport),
-                    SocketAddr::new(dst, dport),
-                    is_syn,
-                    &self.cfg.tag,
-                    router,
-                    &mut self.sockets,
-                    &mut self.srv_tcp,
-                    &self.srv_waker,
-                );
-                self.device.push_rx(plain);
-                return;
-            }
             self.recycle(plain);
             return;
-        }
-        if proto == 6
-            && self.cfg.listen_port > 0
-            && let Some(router) = &self.router
-            && plain.len() >= hdr_len + 14
-        {
-            let sport = u16::from_be_bytes([plain[hdr_len], plain[hdr_len + 1]]);
-            let dport = u16::from_be_bytes([plain[hdr_len + 2], plain[hdr_len + 3]]);
-            let flags = plain[hdr_len + 13];
-            let is_syn = (flags & 0x02) != 0 && (flags & 0x10) == 0;
-            if !self
-                .tcp
-                .values()
-                .any(|c| c.dst == SocketAddr::new(src_ip, sport))
-            {
-                crate::inbound::tun::ensure_virtual_tcp_session(
-                    SocketAddr::new(src_ip, sport),
-                    SocketAddr::new(dst, dport),
-                    is_syn,
-                    &self.cfg.tag,
-                    router,
-                    &mut self.sockets,
-                    &mut self.srv_tcp,
-                    &self.srv_waker,
-                );
-                self.device.push_rx(plain);
-                return;
-            }
         }
         if proto == 17 && plain.len() >= hdr_len + 8 {
             let sport = u16::from_be_bytes([plain[hdr_len], plain[hdr_len + 1]]);
@@ -1780,6 +1919,98 @@ impl Stack {
         self.device.push_rx(plain);
     }
 
+    fn inbound_packet(
+        &mut self,
+        pi: usize,
+        packet: Vec<u8>,
+        src: IpAddr,
+        dst: IpAddr,
+        protocol: u8,
+        offset: usize,
+    ) {
+        use smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
+        let router = self.router.as_ref().unwrap();
+        let valid = match src {
+            IpAddr::V4(_) => Ipv4Packet::new_checked(packet.as_slice())
+                .is_ok_and(|ip| ip.verify_checksum() && !ip.more_frags() && ip.frag_offset() == 0),
+            IpAddr::V6(_) => Ipv6Packet::new_checked(packet.as_slice()).is_ok(),
+        };
+        if !valid {
+            self.recycle(packet);
+            return;
+        }
+        let segment = &packet[offset..];
+        let peer = &mut self.peers[pi];
+        match protocol {
+            6 => {
+                let Ok(tcp) = TcpPacket::new_checked(segment) else {
+                    return;
+                };
+                let source = SocketAddr::new(src, tcp.src_port());
+                let dest = SocketAddr::new(dst, tcp.dst_port());
+                crate::inbound::tun::ensure_virtual_tcp_session(
+                    source,
+                    dest,
+                    tcp.syn() && !tcp.ack(),
+                    &self.cfg.tag,
+                    router,
+                    &mut self.sockets,
+                    &mut self.srv_tcp,
+                    &self.srv_waker,
+                    peer.endpoint.email.as_deref(),
+                );
+                self.device.push_rx(packet);
+                return;
+            }
+            17 => {
+                let Ok(udp) = UdpPacket::new_checked(segment) else {
+                    return;
+                };
+                if (src.is_ipv6() && udp.checksum() == 0)
+                    || !udp.verify_checksum(&src.into(), &dst.into())
+                {
+                    return;
+                }
+                let source = SocketAddr::new(src, udp.src_port());
+                let dest = SocketAddr::new(dst, udp.dst_port());
+                let hub = peer.udp.get_or_insert_with(|| {
+                    StopHub(UdpHub::authenticated(
+                        router.clone(),
+                        self.cfg.udp_timeout,
+                        DatagramFrame::Raw,
+                        peer.endpoint.email.clone(),
+                    ))
+                });
+                if !hub.0.try_existing(source, dest, udp.payload()) {
+                    let hub = hub.0.clone();
+                    let payload = udp.payload().to_vec();
+                    let reply = Reply::Tun {
+                        sender: self.replies.clone(),
+                    };
+                    let tag = self.cfg.tag.clone();
+                    tokio::spawn(async move {
+                        let _ = hub.handle(reply, source, dest, &payload, &tag).await;
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.recycle(packet);
+    }
+
+    fn udp_reply(&mut self, reply: TunReply) {
+        let packet = match (reply.src, reply.dest) {
+            (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
+                build_ipv4_udp(*src.ip(), *dst.ip(), src.port(), dst.port(), &reply.payload)
+            }
+            (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
+                build_ipv6_udp(*src.ip(), *dst.ip(), src.port(), dst.port(), &reply.payload)
+            }
+            _ => return,
+        };
+        self.device.tx.push_back(packet);
+    }
+
     /// Return a buffer to the pool, capped like the tx path's refill.
     fn recycle(&mut self, buf: Vec<u8>) {
         if self.device.rx_free.len() < 256 {
@@ -1795,7 +2026,11 @@ impl Stack {
         }
         if self.tx_batch.len() == 1 {
             let (v4, pkt) = self.tx_batch.pop().unwrap();
-            let _ = self.sock.try_send_to(&pkt, SocketAddr::V4(v4));
+            if let Ok(n) = self.sock.try_send_to(&pkt, SocketAddr::V4(v4))
+                && let Some(writer) = &self.packets
+            {
+                writer.add(self.router.is_some(), n as u64);
+            }
             if self.tx_batch_free.len() < 64 {
                 self.tx_batch_free.push(pkt);
             }
@@ -1819,7 +2054,7 @@ impl Stack {
             hdrs[i].msg_hdr.msg_iovlen = 1 as _;
         }
         let fd = self.sock.as_raw_fd();
-        let _ = self.sock.try_io(tokio::io::Interest::WRITABLE, || {
+        let sent = self.sock.try_io(tokio::io::Interest::WRITABLE, || {
             let n = unsafe {
                 libc::sendmmsg(
                     fd,
@@ -1834,6 +2069,14 @@ impl Stack {
                 Ok(n as usize)
             }
         });
+        if let Ok(n) = sent
+            && let Some(writer) = &self.packets
+        {
+            writer.add(
+                self.router.is_some(),
+                hdrs[..n].iter().map(|hdr| u64::from(hdr.msg_len)).sum(),
+            );
+        }
         for (_, pkt) in self.tx_batch.drain(..) {
             if self.tx_batch_free.len() < 64 {
                 self.tx_batch_free.push(pkt);
@@ -1843,7 +2086,7 @@ impl Stack {
 
     async fn flush_device_tx(&mut self) {
         #[cfg(target_os = "linux")]
-        let use_batch = self.device.tx.len() > 1;
+        let use_batch = self.device.tx.len() > 1 && self.cfg.mask.is_none() && self.hop.is_none();
         while let Some(pkt) = self.device.tx.pop_front() {
             let pkt = match ip_dst(&pkt).and_then(|dst| self.lpm(dst)) {
                 Some(pi) => {
@@ -2002,6 +2245,20 @@ impl Stack {
 
     async fn maintain_peers(&mut self) {
         let now = Instant::now();
+        if let Some(hop) = &mut self.hop
+            && hop.next.is_some_and(|next| next <= now)
+            && let Err(e) = hop.advance(&mut self.sock, now).await
+        {
+            logging::warn(format_args!("wireguard[{}]: udphop: {e}", self.cfg.tag));
+        }
+        if let Some(queue) = &self.noise_queue {
+            let mut queue = queue.borrow_mut();
+            while queue.pending.front().is_some_and(|p| p.at <= now) {
+                let packet = queue.pending.pop_front().unwrap();
+                queue.pending_bytes -= packet.data.len();
+                self.send_datagram(packet.destination, &packet.data, packet.counted);
+            }
+        }
         for pi in 0..self.peers.len() {
             let traffic = self.peers[pi].kick || !self.peers[pi].pending.is_empty();
             if self.peers[pi].resolved.is_none() && traffic {
@@ -2020,21 +2277,9 @@ impl Stack {
                 .filter(|h| now >= h.retry_at)
                 .map(|h| (h.attempt, h.started, h.hs.initiation().to_vec()));
             if let Some((attempt, started, initiation)) = retry {
-                // AWG 3.x: rekey_timeout / max_handshake_attempts ranges are
-                // re-picked per attempt cycle.
-                let rekey_timeout = self
-                    .cfg
-                    .awg
-                    .as_ref()
-                    .map(|a| awg::pick_secs(a.rekey_timeout, REKEY_TIMEOUT.as_secs()))
-                    .unwrap_or(REKEY_TIMEOUT);
-                let max_attempts = self
-                    .cfg
-                    .awg
-                    .as_ref()
-                    .map(|a| awg::pick_opt(a.max_handshake_attempts, REKEY_ATTEMPT_COUNT))
-                    .unwrap_or(REKEY_ATTEMPT_COUNT);
-                if attempt >= max_attempts || now.duration_since(started) >= REKEY_ATTEMPT_TIME {
+                if attempt >= REKEY_ATTEMPT_COUNT
+                    || now.duration_since(started) >= REKEY_ATTEMPT_TIME
+                {
                     if let Some(old_hs) = self.peers[pi].hs.take() {
                         self.index_peer.remove(&old_hs.hs.sender_index);
                     }
@@ -2043,26 +2288,15 @@ impl Stack {
                     self.send_handshake_init(pi, &initiation);
                     if let Some(hs) = &mut self.peers[pi].hs {
                         hs.attempt += 1;
-                        hs.retry_at = now + rekey_timeout + jitter();
+                        hs.retry_at = now + REKEY_TIMEOUT + jitter();
                     }
                 }
             }
 
-            // AWG 3.x: keychain expiry = reject_after_time.Hi. The lifetime
-            // runs from initiation, like the reference's REJECT_AFTER_TIME:
-            // binding it to last_recv let a fresh handshake inherit a stale
-            // timestamp and be killed on the very next tick, and let
-            // keepalives pin a session past its key lifetime forever.
-            let reject_after = self
-                .cfg
-                .awg
-                .as_ref()
-                .and_then(|a| a.reject_after_time)
-                .map(|(_, hi)| Duration::from_secs(hi as u64))
-                .unwrap_or(REJECT_AFTER_TIME);
+            // Keepalives must not extend the session key lifetime.
             if self.peers[pi].session.is_some()
                 && let Some(since) = self.peers[pi].session_since
-                && now.duration_since(since) >= reject_after
+                && now.duration_since(since) >= REJECT_AFTER_TIME
             {
                 if let Some(old) = self.peers[pi].session.take() {
                     self.index_peer.remove(&old.local_index);
@@ -2075,24 +2309,17 @@ impl Stack {
                 self.start_hs(pi);
             }
 
-            let rekey_after = self
-                .cfg
-                .awg
-                .as_ref()
-                .map(|a| awg::pick_secs(a.rekey_after_time, REKEY_AFTER_TIME.as_secs()))
-                .unwrap_or(REKEY_AFTER_TIME);
             if self.peers[pi].session.is_some()
                 && self.peers[pi].hs.is_none()
                 && let Some(since) = self.peers[pi].session_since
-                && now.duration_since(since) >= rekey_after
+                && now.duration_since(since) >= REKEY_AFTER_TIME
             {
                 self.start_hs(pi);
             }
 
-            if let Some(range) = self.peers[pi].endpoint.keepalive
+            if let Some(interval) = self.peers[pi].endpoint.keepalive
                 && self.peers[pi].session.is_some()
             {
-                let interval = Duration::from_secs(awg::pick_opt(Some(range), 0) as u64);
                 let due = self.peers[pi]
                     .last_sent
                     .is_none_or(|t| now.duration_since(t) >= interval);
@@ -2121,13 +2348,19 @@ impl Stack {
 
     fn next_deadline(&mut self) -> tokio::time::Instant {
         let now = Instant::now();
-        let mut best: Option<Instant> = None;
+        let mut best = self
+            .noise_queue
+            .as_mut()
+            .and_then(|queue| queue.get_mut().pending.front().map(|p| p.at));
         let mut consider = |t: Instant| {
             best = Some(match best {
                 Some(b) if b < t => b,
                 _ => t,
             });
         };
+        if let Some(next) = self.hop.as_ref().and_then(|hop| hop.next) {
+            consider(next);
+        }
         for peer in &self.peers {
             if let Some(hs) = &peer.hs {
                 consider(hs.retry_at);
@@ -2140,8 +2373,7 @@ impl Stack {
                     consider(since + REKEY_AFTER_TIME);
                     consider(since + REJECT_AFTER_TIME);
                 }
-                if let Some(range) = peer.endpoint.keepalive {
-                    let interval = Duration::from_secs(awg::pick_opt(Some(range), 0) as u64);
+                if let Some(interval) = peer.endpoint.keepalive {
                     if let Some(sent) = peer.last_sent {
                         consider(sent + interval);
                     } else {
@@ -2231,8 +2463,10 @@ impl Stack {
         };
         for i in 0..count {
             let len = hdrs[i].msg_len as usize;
-            if let Some(src) = sockaddr_to_std(&addrs[i], hdrs[i].msg_hdr.msg_namelen) {
-                self.process_inbound(&bufs[i][..len], src);
+            if hdrs[i].msg_hdr.msg_flags & libc::MSG_TRUNC == 0
+                && let Some(src) = sockaddr_to_std(&addrs[i], hdrs[i].msg_hdr.msg_namelen)
+            {
+                self.process_inbound(&mut bufs[i][..len], src);
             }
         }
         count
@@ -2267,8 +2501,9 @@ fn sockaddr_to_std(storage: &libc::sockaddr_storage, len: libc::socklen_t) -> Op
 
 async fn run(
     cfg: Arc<WgConfig>,
-    sock: Arc<UdpSocket>,
-    sock_v6: Option<Arc<UdpSocket>>,
+    (sock, sock_v6): (Arc<UdpSocket>, Option<Arc<UdpSocket>>),
+    hop: Option<Hop>,
+    realm_peer: Option<SocketAddr>,
     mut rx: mpsc::Receiver<Cmd>,
     router: Option<Arc<crate::route::Router>>,
     srv_waker: Arc<tokio::sync::Notify>,
@@ -2280,7 +2515,7 @@ async fn run(
     getrandom::fill(&mut seed).map_err(|e| io::Error::other(format!("getrandom: {e}")))?;
     iconfig.random_seed = u64::from_le_bytes(seed);
     let mut iface = Interface::new(iconfig, &mut device, SmolInstant::now());
-    if cfg.listen_port > 0 {
+    if cfg.listen_port > 0 || router.is_some() {
         iface.set_any_ip(true);
     }
     iface.update_ip_addrs(|list| {
@@ -2297,10 +2532,26 @@ async fn run(
         .routes_mut()
         .add_default_ipv6_route(Ipv6Address::UNSPECIFIED);
 
+    let (replies, mut udp_rx) = mpsc::channel(REPLY_QUEUE);
     let mut stack = Stack {
+        realm_peer,
+        realm_server: cfg
+            .mask
+            .as_ref()
+            .and_then(|mask| mask.realm.as_ref())
+            .filter(|_| realm_peer.is_none())
+            .map(|realm| realm.serve(sock.clone())),
+        noise_queue: cfg
+            .mask
+            .as_ref()
+            .filter(|mask| !mask.noise.is_empty())
+            .map(|mask| RefCell::new(NoiseQueue::new(mask))),
+        packets: (router.is_some() || cfg.count_outbound)
+            .then(|| journal::packets(&cfg.tag, router.is_some())),
         cfg,
         sock,
         sock_v6,
+        hop,
         device,
         iface,
         sockets: SocketSet::new(Vec::new()),
@@ -2311,25 +2562,40 @@ async fn run(
         next_port: EPHEMERAL_BASE,
         scratch: vec![0u8; SCRATCH_BUF],
         tx_scratch: Vec::with_capacity(2048),
+        mask_scratch: Vec::new(),
         #[cfg(target_os = "linux")]
         tx_batch: Vec::with_capacity(64),
         #[cfg(target_os = "linux")]
         tx_batch_free: Vec::with_capacity(64),
         router,
+        replies,
         srv_tcp: HashMap::new(),
         srv_waker,
     };
     // Peer configs live in cfg (Arc) — materialize runtime state.
     let peer_cfgs = stack.cfg.peers.clone();
     stack.peers = peer_cfgs.into_iter().map(PeerRt::new).collect();
+    if let Some(addr) = realm_peer {
+        for peer in &mut stack.peers {
+            peer.resolved = Some(addr);
+        }
+    }
+    // Inner noise tracks original peer addresses before udphop redirects the packet.
+    if let Some(hop) = &stack.hop
+        && stack.noise_queue.is_none()
+    {
+        stack.peers[0].resolved = Some(hop.target);
+    }
 
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut buf_v6 = vec![0u8; MAX_DATAGRAM];
     #[cfg(target_os = "linux")]
-    let mut rx_batch_bufs: Vec<Vec<u8>> =
-        (0..64).map(|_| vec![0u8; (mtu + 512).max(2048)]).collect();
-    let dedicated_thread = tokio::runtime::Handle::current().runtime_flavor()
-        == tokio::runtime::RuntimeFlavor::MultiThread;
+    let datagram = (mtu + 512).max(stack.cfg.mask.as_ref().map_or(2048, |m| m.wire_limit));
+    #[cfg(target_os = "linux")]
+    let mut rx_batch_bufs: Vec<Vec<u8>> = (0..64).map(|_| vec![0u8; datagram]).collect();
+    let dedicated_thread = stack.router.is_none()
+        && tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread;
     let mut idle_spins = 128u32;
     loop {
         let mut busy = false;
@@ -2342,7 +2608,7 @@ async fn run(
                 while c < 64 {
                     match stack.sock.try_recv_from(&mut buf) {
                         Ok((n, src)) => {
-                            stack.process_inbound(&buf[..n], src);
+                            stack.process_inbound(&mut buf[..n], src);
                             c += 1;
                         }
                         Err(_) => break,
@@ -2350,12 +2616,12 @@ async fn run(
                 }
                 c
             };
-            let s6_recv = stack.sock_v6.clone();
+            let s6_recv = stack.secondary_receiver();
             if let Some(s6) = &s6_recv {
                 while rx_count < 64 {
                     match s6.try_recv_from(&mut buf_v6) {
                         Ok((n, src)) => {
-                            stack.process_inbound(&buf_v6[..n], src);
+                            stack.process_inbound(&mut buf_v6[..n], src);
                             rx_count += 1;
                         }
                         Err(_) => break,
@@ -2363,6 +2629,12 @@ async fn run(
                 }
             }
             let mut cmd_count = 0usize;
+            while cmd_count < 64
+                && let Ok(reply) = udp_rx.try_recv()
+            {
+                stack.udp_reply(reply);
+                cmd_count += 1;
+            }
             while cmd_count < 64 {
                 match rx.try_recv() {
                     Ok(cmd) => {
@@ -2415,15 +2687,16 @@ async fn run(
         stack.maintain_peers().await;
         let deadline = stack.next_deadline();
         let sock = Arc::clone(&stack.sock);
-        let s6_opt = stack.sock_v6.as_ref().map(Arc::clone);
+        let s6_opt = stack.secondary_receiver();
         let srv_waker = Arc::clone(&stack.srv_waker);
         tokio::select! {
+            Some(reply) = udp_rx.recv(), if stack.router.is_some() => stack.udp_reply(reply),
             cmd = rx.recv() => match cmd {
                 Some(cmd) => stack.process_cmd(cmd),
                 None => return Ok(()),
             },
             res = sock.recv_from(&mut buf) => match res {
-                Ok((n, src)) => stack.process_inbound(&buf[..n], src),
+                Ok((n, src)) => stack.process_inbound(&mut buf[..n], src),
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             },
             res = async {
@@ -2432,7 +2705,7 @@ async fn run(
                     None => std::future::pending().await,
                 }
             } => match res {
-                Ok((n, src)) => stack.process_inbound(&buf_v6[..n], src),
+                Ok((n, src)) => stack.process_inbound(&mut buf_v6[..n], src),
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             },
             _ = srv_waker.notified() => {}

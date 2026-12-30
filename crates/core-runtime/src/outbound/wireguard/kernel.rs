@@ -1,12 +1,10 @@
-//! Linux Kernel Netlink driver for WireGuard and AmneziaWG (Feature #13).
+//! Linux Kernel Netlink driver for WireGuard (Feature #13).
 //!
-//! Provides kernel offload capabilities for WireGuard and AmneziaWG data planes:
+//! Provides kernel offload capabilities for WireGuard data planes:
 //! - Direct rtnetlink (`RTM_NEWLINK` / `RTM_DELLINK`) interface lifecycle management.
 //! - Generic Netlink (`genetlink`) family resolution via `GENL_ID_CTRL`.
 //! - Device and peer configuration via `WG_CMD_SET_DEVICE` with full key, endpoint,
 //!   keepalive, and allowed-IP attributes.
-//! - Native AmneziaWG obfuscation offload attributes (`jc`, `jmin`, `jmax`, `s1`, `s2`,
-//!   `h1`, `h2`, `h3`, `h4`) for `amneziawg.ko` kernel module.
 //! - Pure-Rust packet serialization with zero external C-dependencies.
 
 #![allow(dead_code, unused_imports)]
@@ -45,17 +43,6 @@ pub const WGDEVICE_A_FLAGS: u16 = 5;
 pub const WGDEVICE_A_LISTEN_PORT: u16 = 6;
 pub const WGDEVICE_A_PEERS: u16 = 8;
 pub const WGDEVICE_F_REPLACE_PEERS: u32 = 1;
-
-// AmneziaWG Netlink extension attributes (amneziawg.ko)
-pub const WGDEVICE_A_JC: u16 = 9;
-pub const WGDEVICE_A_JMIN: u16 = 10;
-pub const WGDEVICE_A_JMAX: u16 = 11;
-pub const WGDEVICE_A_S1: u16 = 12;
-pub const WGDEVICE_A_S2: u16 = 13;
-pub const WGDEVICE_A_H1: u16 = 14;
-pub const WGDEVICE_A_H2: u16 = 15;
-pub const WGDEVICE_A_H3: u16 = 16;
-pub const WGDEVICE_A_H4: u16 = 17;
 
 pub const WGPEER_A_PUBLIC_KEY: u16 = 1;
 pub const WGPEER_A_PRESHARED_KEY: u16 = 2;
@@ -183,8 +170,8 @@ impl NetlinkBuffer {
     }
 }
 
-/// Encodes `RTM_NEWLINK` message to create an interface of kind `kind` (`"amneziawg"` or `"wireguard"`).
-pub fn encode_rtnetlink_newlink(iface: &str, kind: &str, seq: u32) -> Vec<u8> {
+/// Encodes `RTM_NEWLINK` message to create an interface of kind `"wireguard"`.
+pub fn encode_rtnetlink_newlink(iface: &str, seq: u32) -> Vec<u8> {
     let mut buf = NetlinkBuffer::new();
     buf.push_nlmsghdr(
         RTM_NEWLINK,
@@ -196,7 +183,7 @@ pub fn encode_rtnetlink_newlink(iface: &str, kind: &str, seq: u32) -> Vec<u8> {
     buf.push_str(IFLA_IFNAME, iface);
 
     let linkinfo = buf.start_nested(IFLA_LINKINFO);
-    buf.push_str(IFLA_INFO_KIND, kind);
+    buf.push_str(IFLA_INFO_KIND, "wireguard");
     buf.end_nested(linkinfo);
 
     buf.finish()
@@ -263,7 +250,7 @@ pub fn format_endpoint_sockaddr(addr: SocketAddr) -> Vec<u8> {
     }
 }
 
-/// Encodes `WG_CMD_SET_DEVICE` for WireGuard / AmneziaWG kernel configuration.
+/// Encodes `WG_CMD_SET_DEVICE` for WireGuard kernel configuration.
 pub(crate) fn encode_wg_set_device(
     family_id: u16,
     seq: u32,
@@ -282,19 +269,6 @@ pub(crate) fn encode_wg_set_device(
         buf.push_u16(WGDEVICE_A_LISTEN_PORT, cfg.listen_port);
     }
 
-    // AmneziaWG obfuscation attributes if present
-    if let Some(awg) = &cfg.awg {
-        buf.push_u32(WGDEVICE_A_JC, awg.junk_count);
-        buf.push_u32(WGDEVICE_A_JMIN, awg.junk_min);
-        buf.push_u32(WGDEVICE_A_JMAX, awg.junk_max);
-        buf.push_u32(WGDEVICE_A_S1, awg.paddings[0] as u32);
-        buf.push_u32(WGDEVICE_A_S2, awg.paddings[1] as u32);
-        buf.push_u32(WGDEVICE_A_H1, awg.headers[0].0);
-        buf.push_u32(WGDEVICE_A_H2, awg.headers[1].0);
-        buf.push_u32(WGDEVICE_A_H3, awg.headers[2].0);
-        buf.push_u32(WGDEVICE_A_H4, awg.headers[3].0);
-    }
-
     // Peers
     let peers_attr = buf.start_nested(WGDEVICE_A_PEERS);
     for (i, peer) in cfg.peers.iter().enumerate() {
@@ -307,8 +281,8 @@ pub(crate) fn encode_wg_set_device(
         if let Some(Some(ep)) = resolved_peers.get(i) {
             buf.push_attr(WGPEER_A_ENDPOINT, &format_endpoint_sockaddr(*ep));
         }
-        if let Some((ka, _)) = peer.keepalive {
-            buf.push_u16(WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, ka as u16);
+        if let Some(ka) = peer.keepalive {
+            buf.push_u16(WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, ka.as_secs() as u16);
         }
 
         // Allowed IPs
@@ -339,7 +313,7 @@ pub(crate) fn encode_wg_set_device(
     buf.finish()
 }
 
-/// Represents an active kernel WireGuard / AmneziaWG interface.
+/// Represents an active kernel WireGuard interface.
 #[derive(Debug)]
 pub struct KernelWireGuard {
     pub iface: String,
@@ -368,7 +342,7 @@ pub(crate) async fn setup_kernel_wireguard(
     _cfg: &WgConfig,
     _iface: &str,
 ) -> anyhow::Result<KernelWireGuard> {
-    anyhow::bail!("system wireguard / amneziawg kernel offload is only supported on Linux");
+    anyhow::bail!("system wireguard kernel offload is only supported on Linux");
 }
 
 #[cfg(target_os = "linux")]
@@ -378,12 +352,9 @@ mod linux {
     use std::time::Duration;
 
     pub async fn setup(cfg: &WgConfig, iface: &str) -> anyhow::Result<KernelWireGuard> {
-        let is_awg = cfg.awg.is_some();
-        let primary_kind = if is_awg { "amneziawg" } else { "wireguard" };
-
-        // 1. Create network interface via rtnetlink or fallback
+        // 1. Create network interface via rtnetlink
         let mut created_link = false;
-        match create_interface(iface, primary_kind) {
+        match create_interface(iface) {
             Ok(()) => {
                 created_link = true;
             }
@@ -393,27 +364,6 @@ mod linux {
                     logging::debug(format_args!(
                         "kernel wireguard: interface {iface} already exists, reconfiguring"
                     ));
-                } else if is_awg {
-                    // Try fallback to standard "wireguard" if amneziawg kernel module is absent
-                    match create_interface(iface, "wireguard") {
-                        Ok(()) => {
-                            created_link = true;
-                            logging::warn(format_args!(
-                                "kernel wireguard: amneziawg.ko not present, falling back to wireguard.ko for {iface}"
-                            ));
-                        }
-                        Err(e2) => {
-                            if e2.raw_os_error() == Some(libc::EEXIST) {
-                                logging::debug(format_args!(
-                                    "kernel wireguard: interface {iface} already exists"
-                                ));
-                            } else {
-                                anyhow::bail!(
-                                    "failed to create kernel interface {iface}: {e} / {e2}"
-                                );
-                            }
-                        }
-                    }
                 } else {
                     anyhow::bail!("failed to create kernel interface {iface}: {e}");
                 }
@@ -442,13 +392,8 @@ mod linux {
         }
 
         // 3. Resolve Generic Netlink family ID
-        let family_name = if is_awg { "amneziawg" } else { "wireguard" };
-        let family_id = match resolve_genl_family(family_name) {
-            Ok(id) => id,
-            Err(_) if is_awg => resolve_genl_family("wireguard")
-                .map_err(|e| anyhow::anyhow!("generic netlink wireguard family not found: {e}"))?,
-            Err(e) => anyhow::bail!("generic netlink wireguard family not found: {e}"),
-        };
+        let family_id = resolve_genl_family("wireguard")
+            .map_err(|e| anyhow::anyhow!("generic netlink wireguard family not found: {e}"))?;
 
         // 4. Send WG_CMD_SET_DEVICE configuration
         let set_dev_msg = encode_wg_set_device(family_id, 1, iface, cfg, &resolved_peers);
@@ -463,8 +408,8 @@ mod linux {
         })
     }
 
-    pub fn create_interface(iface: &str, kind: &str) -> io::Result<()> {
-        let msg = encode_rtnetlink_newlink(iface, kind, 1);
+    pub fn create_interface(iface: &str) -> io::Result<()> {
+        let msg = encode_rtnetlink_newlink(iface, 1);
         send_netlink_request(libc::NETLINK_ROUTE, &msg)
     }
 

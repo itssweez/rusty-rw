@@ -1,8 +1,8 @@
-//! WireGuard initiator handshake (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`)
+//! WireGuard handshake (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`)
 //! and transport packets, verbatim from <https://www.wireguard.com/protocol/>.
 //!
 //! Pure crypto/state machine: no sockets, no timers — the driver lives in
-//! `mod.rs`. Initiator only; we never answer handshakes.
+//! `mod.rs`.
 
 use blake2::digest::typenum::U16;
 use blake2::digest::{KeyInit, Mac};
@@ -34,17 +34,8 @@ pub const MSG_RESPONSE: u8 = 2;
 pub const MSG_COOKIE_REPLY: u8 = 3;
 pub const MSG_TRANSPORT: u8 = 4;
 
-/// Inclusive `lo..=hi` range for an AWG magic-header type word. Plain
-/// WireGuard is the single-value range `N..=N` (types 1–4).
-pub type HeaderRange = (u32, u32);
-
-pub const HDR_INIT: HeaderRange = (MSG_INITIATION as u32, MSG_INITIATION as u32);
-pub const HDR_RESPONSE: HeaderRange = (MSG_RESPONSE as u32, MSG_RESPONSE as u32);
-pub const HDR_COOKIE: HeaderRange = (MSG_COOKIE_REPLY as u32, MSG_COOKIE_REPLY as u32);
-pub const HDR_TRANSPORT: HeaderRange = (MSG_TRANSPORT as u32, MSG_TRANSPORT as u32);
-
 /// Fast thread-local xorshift64* PRNG seeded once per thread from OS CSPRNG
-/// for non-cryptographic AWG header ranges and transport padding.
+/// for non-cryptographic sampling.
 #[inline]
 pub(crate) fn fast_prng_u64() -> u64 {
     thread_local! {
@@ -63,26 +54,6 @@ pub(crate) fn fast_prng_u64() -> u64 {
         cell.set(x);
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     })
-}
-
-/// `magicHeader.Generate()` (Leadaxe/wireguard-go device/magic-header.go):
-/// uniform pick inside the inclusive range.
-pub fn gen_type(range: HeaderRange) -> u32 {
-    let (lo, hi) = range;
-    debug_assert!(lo <= hi);
-    if lo == hi {
-        return lo;
-    }
-    let span = (hi - lo + 1) as u64;
-    lo + (fast_prng_u64() % span) as u32
-}
-
-/// First 4 bytes of a datagram as the LE type word the device layer checks.
-pub fn type_word(msg: &[u8]) -> Option<u32> {
-    if msg.len() < 4 {
-        return None;
-    }
-    Some(u32::from_le_bytes(msg[..4].try_into().expect("4 bytes")))
 }
 
 fn hash(data: &[u8]) -> [u8; 32] {
@@ -248,16 +219,13 @@ impl Handshake {
 }
 
 /// Build a handshake initiation. `tai64n` is fixed by the caller so
-/// retransmissions carry an identical timestamp. `type_word` is the AWG
-/// magic header for the initiation (pass 1 / `gen_type(HDR_INIT)` range
-/// value for plain WireGuard).
+/// retransmissions carry an identical timestamp.
 pub fn build_initiation(
     our_static_priv: &[u8; 32],
     our_static_pub: &[u8; 32],
     peer_static_pub: &[u8; 32],
     cookie: Option<&[u8; 16]>,
     tai64n: &[u8; 12],
-    type_word: u32,
 ) -> Handshake {
     let sender_index = random_u32_nonzero();
     let e_priv = random_32();
@@ -278,7 +246,7 @@ pub fn build_initiation(
     };
 
     let mut msg = Vec::with_capacity(INITIATION_LEN);
-    msg.extend_from_slice(&type_word.to_le_bytes());
+    msg.extend_from_slice(&[MSG_INITIATION, 0, 0, 0]);
     msg.extend_from_slice(&sender_index.to_le_bytes());
     msg.extend_from_slice(e_pub.as_bytes());
     h = hash_concat(&h, e_pub.as_bytes());
@@ -331,7 +299,6 @@ pub fn process_response(
     if msg.len() != RESPONSE_LEN {
         return Err("short handshake response");
     }
-    // The magic-header word was range-validated by the caller's demux.
     // Handshake response layout: [4..8] = responder's sender index,
     // [8..12] = receiver (our initiation sender index).
     let receiver_index = u32::from_le_bytes(msg[8..12].try_into().unwrap());
@@ -391,7 +358,6 @@ pub fn process_response(
         recv_max: 0,
         recv_any: false,
         recv_bitmap: [0u64; 32],
-        awg_transport: HDR_TRANSPORT,
     })
 }
 
@@ -481,7 +447,6 @@ pub fn build_response(
     init_res: &InitiationResult,
     _our_static_priv: &[u8; 32],
     psk: Option<&[u8; 32]>,
-    type_word: u32,
 ) -> (Vec<u8>, Session) {
     let r_sender_index = random_u32_nonzero();
     let e_priv = random_32();
@@ -514,7 +479,7 @@ pub fn build_response(
     let _ = h;
 
     let mut msg = Vec::with_capacity(RESPONSE_LEN);
-    msg.extend_from_slice(&type_word.to_le_bytes());
+    msg.extend_from_slice(&[MSG_RESPONSE, 0, 0, 0]);
     msg.extend_from_slice(&r_sender_index.to_le_bytes());
     msg.extend_from_slice(&init_res.sender_index.to_le_bytes());
     msg.extend_from_slice(e_pub.as_bytes());
@@ -547,7 +512,6 @@ pub fn build_response(
         recv_max: 0,
         recv_any: false,
         recv_bitmap: [0u64; 32],
-        awg_transport: HDR_TRANSPORT,
     };
 
     (msg, session)
@@ -567,60 +531,37 @@ pub struct Session {
     recv_max: u64,
     recv_any: bool,
     recv_bitmap: [u64; 32],
-    /// AWG magic-header range for transport type words (plain WG: `4..=4`).
-    awg_transport: HeaderRange,
 }
 
 impl Session {
-    /// Switch the transport header to an AWG magic-header range.
-    pub fn set_awg_transport(&mut self, range: HeaderRange) {
-        self.awg_transport = range;
-    }
-
     /// Seal one inner packet into a transport message (pads to 16 bytes).
     pub fn seal(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
-        let pad = (16 - (packet.len() % 16)) % 16;
-        self.seal_raw(packet, packet.len() + pad)
-    }
-
-    /// Seal with an explicit final plaintext length (AWG 3.x content
-    /// padding / trailers replace the multiple-of-16 alignment).
-    pub fn seal_raw(&mut self, packet: &[u8], padded_len: usize) -> Option<Vec<u8>> {
+        let padded_len = packet.len().next_multiple_of(16);
         let mut msg = Vec::with_capacity(TRANSPORT_HEADER_LEN + padded_len + 16);
-        self.seal_raw_into(0, packet, padded_len, &mut msg)
+        self.seal_raw_into(packet, padded_len, &mut msg)
             .then_some(msg)
     }
 
-    /// Seal into a caller-provided scratch buffer with `prefix_len` bytes
-    /// reserved in front (for AWG `s4` random prefix), avoiding per-packet
-    /// heap allocations on the outbound datapath.
-    pub fn seal_raw_into(
-        &mut self,
-        prefix_len: usize,
-        packet: &[u8],
-        padded_len: usize,
-        out: &mut Vec<u8>,
-    ) -> bool {
+    pub fn seal_raw_into(&mut self, packet: &[u8], padded_len: usize, out: &mut Vec<u8>) -> bool {
         if self.send_counter > REJECT_AFTER_MESSAGES {
             return false;
         }
         debug_assert!(padded_len >= packet.len());
         let counter = self.send_counter;
         self.send_counter += 1;
-        let total = prefix_len + TRANSPORT_HEADER_LEN + padded_len + 16;
+        let total = TRANSPORT_HEADER_LEN + padded_len + 16;
         out.clear();
         out.reserve(total);
-        out.resize(prefix_len, 0);
-        out.extend_from_slice(&gen_type(self.awg_transport).to_le_bytes());
+        out.extend_from_slice(&[MSG_TRANSPORT, 0, 0, 0]);
         out.extend_from_slice(&self.remote_index.to_le_bytes());
         out.extend_from_slice(&counter.to_le_bytes());
         out.extend_from_slice(packet);
-        out.resize(prefix_len + TRANSPORT_HEADER_LEN + padded_len, 0);
+        out.resize(TRANSPORT_HEADER_LEN + padded_len, 0);
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
         let tag = self
             .send_cipher
-            .seal(&nonce, &[], &mut out[prefix_len + TRANSPORT_HEADER_LEN..]);
+            .seal(&nonce, &[], &mut out[TRANSPORT_HEADER_LEN..]);
         out.extend_from_slice(&tag);
         true
     }
@@ -639,12 +580,7 @@ impl Session {
         if msg.len() < TRANSPORT_HEADER_LEN + 16 {
             return false;
         }
-        let word = match type_word(msg) {
-            Some(word) => word,
-            None => return false,
-        };
-        let (lo, hi) = self.awg_transport;
-        if word < lo || word > hi {
+        if msg[..4] != [MSG_TRANSPORT, 0, 0, 0] {
             return false;
         }
         let receiver = u32::from_le_bytes(msg[4..8].try_into().unwrap());
@@ -652,7 +588,7 @@ impl Session {
             return false;
         }
         let counter = u64::from_le_bytes(msg[8..16].try_into().unwrap());
-        if counter > REJECT_AFTER_MESSAGES || !self.accept_counter(counter) {
+        if counter > REJECT_AFTER_MESSAGES {
             return false;
         }
         let body = &msg[TRANSPORT_HEADER_LEN..];
@@ -664,7 +600,8 @@ impl Session {
         out.extend_from_slice(ciphertext);
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
-        self.recv_cipher.open(&nonce, &[], out, &tag_arr)
+        // Only authenticated transport packets may advance the replay window.
+        self.recv_cipher.open(&nonce, &[], out, &tag_arr) && self.accept_counter(counter)
     }
 
     fn accept_counter(&mut self, counter: u64) -> bool {
@@ -730,7 +667,6 @@ pub fn decrypt_cookie(
     if msg.len() != COOKIE_REPLY_LEN {
         return Err("short cookie reply");
     }
-    // The magic-header word was range-validated by the caller's demux.
     let receiver = u32::from_le_bytes(msg[4..8].try_into().unwrap());
     if receiver != expect_receiver {
         return Err("cookie reply receiver index mismatch");

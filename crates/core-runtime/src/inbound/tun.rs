@@ -6,7 +6,6 @@
 //! - Userspace TCP/IP stack based on `smoltcp` supporting transparent TCP proxying without drop.
 //! - Bidirectional UDP forwarding via `UdpHub` preserving original source and destination endpoints.
 //! - ICMP (v4) and ICMPv6 echo responders for ping connectivity.
-//! - Non-destructive policy routing (`auto_route`) using custom routing table (2022) and fwmark rules.
 //! - IPv4 netmask configuration via `SIOCSIFNETMASK` and IPv6 addressing support.
 //! - Strict compliance with the "None of them is silent" project convention.
 
@@ -45,14 +44,40 @@ use crate::logging;
 use crate::outbound::urltest::parse_duration;
 use crate::route::Router;
 
+#[cfg(target_os = "linux")]
+pub(crate) type TunFd = tokio::io::unix::AsyncFd<std::fs::File>;
+
+// Look up the current name through the active fd, not a possibly stale profile.
+#[cfg(target_os = "linux")]
+pub(crate) fn rename(fd: &TunFd, name: &str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.contains(['\0', '%']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid TUN name",
+        ));
+    }
+    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut new_name = [0; libc::IFNAMSIZ];
+    for (out, byte) in new_name.iter_mut().zip(name.bytes()) {
+        *out = byte as libc::c_char;
+    }
+    req.ifr_ifru.ifru_newname = new_name;
+    let control = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    if unsafe { libc::ioctl(control.as_raw_fd(), libc::SIOCSIFNAME as _, &req) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 const DEFAULT_MTU: usize = 9000;
 #[allow(dead_code)]
 const SOCKET_BUF: usize = 65_536;
 pub const VNET_HDR_LEN: usize = 10;
-const DEFAULT_TABLE_INDEX: u32 = 2022;
-const DEFAULT_RULE_INDEX: u32 = 9000;
-#[allow(dead_code)]
-const ROUTING_FWMARK: u32 = 0x2022;
 
 const WARN_IGNORED_FIELDS: &[&str] = &[
     "netns",
@@ -156,21 +181,15 @@ pub(crate) fn prefix_to_ipv4_netmask(prefix: u8) -> Ipv4Addr {
 #[allow(dead_code)]
 pub struct Tun {
     tag: String,
-    interface_name: String,
     mtu: usize,
-    gso: bool,
     vnet_hdr: bool,
-    auto_route: bool,
-    strict_route: bool,
-    table_index: u32,
-    rule_index: u32,
     ipv4_addrs: Vec<(Ipv4Addr, u8)>,
     ipv6_addrs: Vec<(Ipv6Addr, u8)>,
     router: Arc<Router>,
     udp_timeout: Duration,
     local_addr: SocketAddr,
     #[cfg(target_os = "linux")]
-    async_fd: Arc<tokio::io::unix::AsyncFd<std::os::unix::io::RawFd>>,
+    pub(crate) async_fd: Arc<TunFd>,
 }
 
 impl Tun {
@@ -193,8 +212,7 @@ impl Tun {
         let interface_name = obj
             .get("interface_name")
             .and_then(Value::as_str)
-            .unwrap_or("tun0")
-            .to_string();
+            .unwrap_or("tun0");
 
         let mtu = obj
             .get("mtu")
@@ -203,27 +221,6 @@ impl Tun {
             .unwrap_or(DEFAULT_MTU);
 
         let gso = obj.get("gso").and_then(Value::as_bool).unwrap_or(false);
-        let auto_route = obj
-            .get("auto_route")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let strict_route = obj
-            .get("strict_route")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let table_index = obj
-            .get("iproute2_table_index")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or(DEFAULT_TABLE_INDEX);
-
-        let rule_index = obj
-            .get("iproute2_rule_index")
-            .and_then(Value::as_u64)
-            .map(|v| v as u32)
-            .unwrap_or(DEFAULT_RULE_INDEX);
-
         let udp_timeout = parse_duration(
             obj.get("udp_timeout"),
             DEFAULT_UDP_TIMEOUT,
@@ -272,42 +269,24 @@ impl Tun {
 
         #[cfg(target_os = "linux")]
         {
-            let (raw_fd, vnet_hdr) =
-                linux::open_tun(&interface_name, mtu, &ipv4_addrs, &ipv6_addrs, gso)
+            let (device, vnet_hdr) =
+                linux::open_tun(interface_name, mtu, &ipv4_addrs, &ipv6_addrs, gso)
                     .map_err(|err| anyhow::anyhow!("{at}: open tun {interface_name}: {err}"))?;
-            let async_fd = Arc::new(tokio::io::unix::AsyncFd::new(raw_fd)?);
-
-            if auto_route
-                && let Err(e) = linux::setup_auto_route(
-                    &interface_name,
-                    strict_route,
-                    table_index,
-                    rule_index,
-                    !ipv6_addrs.is_empty(),
-                )
-            {
-                logging::warn(format_args!("inbound tun[{tag}]: auto_route warning: {e}"));
-            }
+            let async_fd = TunFd::new(device)?;
 
             logging::info(format_args!(
-                "inbound tun[{tag}] opened interface {interface_name} (mtu={mtu}, gso={vnet_hdr}, auto_route={auto_route}, v4={ipv4_addrs:?}, v6={ipv6_addrs:?})"
+                "inbound tun[{tag}] opened interface {interface_name} (mtu={mtu}, gso={vnet_hdr}, v4={ipv4_addrs:?}, v6={ipv6_addrs:?})"
             ));
             Ok(Self {
                 tag: tag.to_string(),
-                interface_name,
                 mtu,
-                gso,
                 vnet_hdr,
-                auto_route,
-                strict_route,
-                table_index,
-                rule_index,
                 ipv4_addrs,
                 ipv6_addrs,
                 router,
                 udp_timeout,
                 local_addr,
-                async_fd,
+                async_fd: Arc::new(async_fd),
             })
         }
 
@@ -315,13 +294,9 @@ impl Tun {
         {
             let _ = (
                 tag,
-                &interface_name,
+                interface_name,
                 mtu,
                 gso,
-                auto_route,
-                strict_route,
-                table_index,
-                rule_index,
                 &ipv4_addrs,
                 &ipv6_addrs,
                 &router,
@@ -350,12 +325,11 @@ impl Tun {
             let _stop_hub = crate::inbound::udp::StopHub(Arc::clone(&hub));
             let reply = Reply::Tun { sender: tun_tx };
 
-            let async_fd = Arc::clone(&self.async_fd);
-            let async_fd_write = Arc::clone(&self.async_fd);
+            let mut tasks = tokio::task::JoinSet::new();
             let vnet_hdr = self.vnet_hdr;
 
-            // Background worker: write UDP replies back into the TUN device
-            tokio::spawn(async move {
+            // Keep every write inside serve so awaiting cancellation releases the interface.
+            let udp_replies = async {
                 while let Some(reply) = tun_rx.recv().await {
                     match (reply.src, reply.dest) {
                         (SocketAddr::V4(src_v4), SocketAddr::V4(dst_v4)) => {
@@ -366,7 +340,7 @@ impl Tun {
                                 dst_v4.port(),
                                 &reply.payload,
                             );
-                            let _ = linux::write_packet(&async_fd_write, &pkt, vnet_hdr).await;
+                            let _ = linux::write_packet(&self.async_fd, &pkt, vnet_hdr).await;
                         }
                         (SocketAddr::V6(src_v6), SocketAddr::V6(dst_v6)) => {
                             let pkt = build_ipv6_udp(
@@ -376,12 +350,13 @@ impl Tun {
                                 dst_v6.port(),
                                 &reply.payload,
                             );
-                            let _ = linux::write_packet(&async_fd_write, &pkt, vnet_hdr).await;
+                            let _ = linux::write_packet(&self.async_fd, &pkt, vnet_hdr).await;
                         }
                         _ => {}
                     }
                 }
-            });
+            };
+            tokio::pin!(udp_replies);
 
             // Initialize smoltcp stack for user-space TCP transparent proxying
             let mut device = TunDevice::new(self.mtu);
@@ -452,7 +427,9 @@ impl Tun {
                 };
 
                 tokio::select! {
-                    read_res = linux::read_packet(&async_fd, &mut buf) => {
+                    _ = &mut udp_replies => break,
+                    _ = tasks.join_next(), if !tasks.is_empty() => continue,
+                    read_res = linux::read_packet(&self.async_fd, &mut buf) => {
                         let n = match read_res {
                             Ok(0) => {
                                 // EOF on TUN device; back off and retry to avoid 100% CPU
@@ -480,7 +457,7 @@ impl Tun {
                             Vec::new()
                         };
 
-                        let dispatch_packet = |packet: &[u8], device: &mut TunDevice, sockets: &mut SocketSet<'static>, tcp_sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>| {
+                        let mut dispatch_packet = |packet: &[u8], device: &mut TunDevice, sockets: &mut SocketSet<'static>, tcp_sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>| {
                             if packet.is_empty() {
                                 return;
                             }
@@ -492,8 +469,7 @@ impl Tun {
                                         &self.router,
                                         &hub,
                                         &reply,
-                                        &async_fd,
-                                        vnet_hdr,
+                                        &mut tasks,
                                         device,
                                         sockets,
                                         tcp_sessions,
@@ -507,8 +483,7 @@ impl Tun {
                                         &self.router,
                                         &hub,
                                         &reply,
-                                        &async_fd,
-                                        vnet_hdr,
+                                        &mut tasks,
                                         device,
                                         sockets,
                                         tcp_sessions,
@@ -526,42 +501,20 @@ impl Tun {
                                 dispatch_packet(packet, &mut device, &mut sockets, &mut tcp_sessions);
                             }
                         }
+                    }
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(delay) => {}
+                }
 
-                        // Drive smoltcp stack immediately after packet arrival
-                        drive_tun_stack(
-                            &mut iface,
-                            &mut device,
-                            &mut sockets,
-                            &mut tcp_sessions,
-                            &async_fd,
-                            vnet_hdr,
-                            &mut scratch_buf,
-                        ).await;
-                    }
-                    _ = notify.notified() => {
-                        // Immediate wakeup when application writes data into TunStream
-                        drive_tun_stack(
-                            &mut iface,
-                            &mut device,
-                            &mut sockets,
-                            &mut tcp_sessions,
-                            &async_fd,
-                            vnet_hdr,
-                            &mut scratch_buf,
-                        ).await;
-                    }
-                    _ = tokio::time::sleep(delay) => {
-                        // Periodic/scheduled smoltcp timer poll for TCP retransmissions, ACKs, and session draining
-                        drive_tun_stack(
-                            &mut iface,
-                            &mut device,
-                            &mut sockets,
-                            &mut tcp_sessions,
-                            &async_fd,
-                            vnet_hdr,
-                            &mut scratch_buf,
-                        ).await;
-                    }
+                pump_virtual_tcp_sessions(
+                    &mut iface,
+                    &mut device,
+                    &mut sockets,
+                    &mut tcp_sessions,
+                    &mut scratch_buf,
+                );
+                while let Some(packet) = device.tx_queue.pop_front() {
+                    let _ = linux::write_packet(&self.async_fd, &packet, vnet_hdr).await;
                 }
             }
         }
@@ -569,22 +522,6 @@ impl Tun {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = self;
-        }
-    }
-}
-
-impl Drop for Tun {
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            if self.auto_route {
-                let _ = linux::cleanup_auto_route(
-                    &self.interface_name,
-                    self.table_index,
-                    self.rule_index,
-                    !self.ipv6_addrs.is_empty(),
-                );
-            }
         }
     }
 }
@@ -820,28 +757,6 @@ impl AsyncWrite for TunStream {
     }
 }
 
-/// Create a catch-all any-IP `smoltcp::iface::Interface` for virtual L3 tunnels (TUN, FPTN, MASQUE).
-pub(crate) fn new_virtual_ip_iface(device: &mut TunDevice) -> Interface {
-    let mut iconfig = IfaceConfig::new(HardwareAddress::Ip);
-    let mut seed = [0u8; 8];
-    crate::outbound::shadowsocks::crypto::random_bytes(&mut seed)
-        .unwrap_or_else(|_| seed = [1, 2, 3, 4, 5, 6, 7, 8]);
-    iconfig.random_seed = u64::from_le_bytes(seed);
-    let mut iface = Interface::new(iconfig, device, SmolInstant::now());
-    iface.set_any_ip(true);
-    iface.update_ip_addrs(|list| {
-        let _ = list.push(smoltcp::wire::IpCidr::new(
-            smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED),
-            0,
-        ));
-        let _ = list.push(smoltcp::wire::IpCidr::new(
-            smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED),
-            0,
-        ));
-    });
-    iface
-}
-
 /// Ensure a listening virtual `smoltcp` `TcpSocket` and `drive_framed` task exist on a new SYN.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ensure_virtual_tcp_session(
@@ -853,6 +768,7 @@ pub(crate) fn ensure_virtual_tcp_session(
     sockets: &mut SocketSet<'static>,
     sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>,
     notify: &Arc<Notify>,
+    auth_user: Option<&str>,
 ) {
     let key = (source, dest);
     if is_syn && !sessions.contains_key(&key) {
@@ -877,9 +793,18 @@ pub(crate) fn ensure_virtual_tcp_session(
             let client = ClientConn::framed(Box::new(tun_stream), source);
             let router = Arc::clone(router);
             let tag = tag.to_string();
+            let user = auth_user.map(str::to_owned);
 
             tokio::spawn(async move {
-                let _ = drive_framed(client, source, Target::Ip(dest), &tag, &router).await;
+                let _ = super::drive_authenticated(
+                    client,
+                    source,
+                    Target::Ip(dest),
+                    &tag,
+                    &router,
+                    user,
+                )
+                .await;
             });
 
             sessions.insert(
@@ -898,27 +823,6 @@ pub(crate) fn ensure_virtual_tcp_session(
             );
         }
     }
-}
-
-/// Accept a raw IPv4/IPv6 TCP packet into the virtual `smoltcp` TCP stack, spawning a `drive_framed` task on new SYNs.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn accept_virtual_tcp_packet(
-    packet: &[u8],
-    source: SocketAddr,
-    dest: SocketAddr,
-    is_syn: bool,
-    tag: &str,
-    router: &Arc<Router>,
-    device: &mut TunDevice,
-    sockets: &mut SocketSet<'static>,
-    sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>,
-    notify: &Arc<Notify>,
-) {
-    if device.rx_queue.len() >= TUN_QUEUE_CAP {
-        return;
-    }
-    ensure_virtual_tcp_session(source, dest, is_syn, tag, router, sockets, sessions, notify);
-    device.rx_queue.push_back(packet.to_vec());
 }
 
 /// Pump data between virtual `smoltcp` TCP sockets and application streams.
@@ -1037,25 +941,6 @@ pub(crate) fn pump_virtual_tcp_sessions(
     }
 }
 
-/// Drive smoltcp stack polling, I/O pumping and egress transmission to TUN.
-#[cfg(target_os = "linux")]
-async fn drive_tun_stack(
-    iface: &mut Interface,
-    device: &mut TunDevice,
-    sockets: &mut SocketSet<'static>,
-    sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>,
-    async_fd: &Arc<tokio::io::unix::AsyncFd<std::os::unix::io::RawFd>>,
-    vnet_hdr: bool,
-    scratch: &mut [u8],
-) {
-    pump_virtual_tcp_sessions(iface, device, sockets, sessions, scratch);
-
-    // Flush any outbound TCP packets generated by smoltcp to the TUN interface
-    while let Some(out_pkt) = device.tx_queue.pop_front() {
-        let _ = linux::write_packet(async_fd, &out_pkt, vnet_hdr).await;
-    }
-}
-
 /// Handle a single IPv4 packet arriving on TUN.
 #[cfg(target_os = "linux")]
 // Keep the explicit shared event-loop state here; grouping it would only change
@@ -1067,8 +952,7 @@ fn handle_ipv4_packet(
     router: &Arc<Router>,
     hub: &Arc<UdpHub>,
     reply: &Reply,
-    async_fd: &Arc<tokio::io::unix::AsyncFd<std::os::unix::io::RawFd>>,
-    vnet_hdr: bool,
+    tasks: &mut tokio::task::JoinSet<()>,
     device: &mut TunDevice,
     sockets: &mut SocketSet<'static>,
     sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>,
@@ -1109,10 +993,9 @@ fn handle_ipv4_packet(
                     reply_pkt[ihl + 2] = (icmp_csum >> 8) as u8;
                     reply_pkt[ihl + 3] = icmp_csum as u8;
 
-                    let async_fd = Arc::clone(async_fd);
-                    tokio::spawn(async move {
-                        let _ = linux::write_packet(&async_fd, &reply_pkt, vnet_hdr).await;
-                    });
+                    if device.tx_queue.len() < TUN_QUEUE_CAP {
+                        device.tx_queue.push_back(reply_pkt);
+                    }
                 }
             }
         }
@@ -1132,7 +1015,7 @@ fn handle_ipv4_packet(
                         let hub = Arc::clone(hub);
                         let reply = reply.clone();
                         let tag = tag.to_string();
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             let _ = hub.handle(reply, source, dest, &payload, &tag).await;
                         });
                     }
@@ -1174,7 +1057,7 @@ fn handle_ipv4_packet(
                     let router = Arc::clone(router);
                     let tag = tag.to_string();
 
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let _ = drive_framed(client, source, Target::Ip(dest), &tag, &router).await;
                     });
 
@@ -1211,8 +1094,7 @@ fn handle_ipv6_packet(
     router: &Arc<Router>,
     hub: &Arc<UdpHub>,
     reply: &Reply,
-    async_fd: &Arc<tokio::io::unix::AsyncFd<std::os::unix::io::RawFd>>,
-    vnet_hdr: bool,
+    tasks: &mut tokio::task::JoinSet<()>,
     device: &mut TunDevice,
     sockets: &mut SocketSet<'static>,
     sessions: &mut HashMap<(SocketAddr, SocketAddr), TunTcpSession>,
@@ -1248,10 +1130,9 @@ fn handle_ipv6_packet(
                     reply_pkt[42] = (csum >> 8) as u8;
                     reply_pkt[43] = csum as u8;
 
-                    let async_fd = Arc::clone(async_fd);
-                    tokio::spawn(async move {
-                        let _ = linux::write_packet(&async_fd, &reply_pkt, vnet_hdr).await;
-                    });
+                    if device.tx_queue.len() < TUN_QUEUE_CAP {
+                        device.tx_queue.push_back(reply_pkt);
+                    }
                 }
             }
         }
@@ -1271,7 +1152,7 @@ fn handle_ipv6_packet(
                         let hub = Arc::clone(hub);
                         let reply = reply.clone();
                         let tag = tag.to_string();
-                        tokio::spawn(async move {
+                        tasks.spawn(async move {
                             let _ = hub.handle(reply, source, dest, &data, &tag).await;
                         });
                     }
@@ -1313,7 +1194,7 @@ fn handle_ipv6_packet(
                     let router = Arc::clone(router);
                     let tag = tag.to_string();
 
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let _ = drive_framed(client, source, Target::Ip(dest), &tag, &router).await;
                     });
 
@@ -1549,10 +1430,10 @@ pub(crate) fn ipv6_icmp_checksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -
 mod linux {
     use std::io;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::os::unix::io::{AsRawFd, RawFd};
-    use tokio::io::unix::AsyncFd;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    use super::{ROUTING_FWMARK, VNET_HDR_LEN, prefix_to_ipv4_netmask};
+    use super::{TunFd, VNET_HDR_LEN, prefix_to_ipv4_netmask};
 
     const IFF_VNET_HDR: libc::c_int = 0x4000;
     const TUNSETOFFLOAD: libc::c_ulong = 0x400454d0;
@@ -1566,11 +1447,13 @@ mod linux {
         v4_addrs: &[(Ipv4Addr, u8)],
         v6_addrs: &[(Ipv6Addr, u8)],
         gso: bool,
-    ) -> io::Result<(RawFd, bool)> {
-        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+    ) -> io::Result<(std::fs::File, bool)> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/net/tun")?;
+        let fd = file.as_raw_fd();
 
         let mut ifreq: libc::ifreq = unsafe { std::mem::zeroed() };
         let name_bytes = name.as_bytes();
@@ -1595,9 +1478,7 @@ mod linux {
             ifreq.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
             let ret = unsafe { libc::ioctl(fd, libc::TUNSETIFF as _, &ifreq) };
             if ret < 0 {
-                let err = io::Error::last_os_error();
-                unsafe { libc::close(fd) };
-                return Err(err);
+                return Err(io::Error::last_os_error());
             }
         }
 
@@ -1648,189 +1529,10 @@ mod linux {
                 .status();
         }
 
-        Ok((fd, vnet_hdr))
+        Ok((file, vnet_hdr))
     }
 
-    /// Non-destructive routing: configure table `table` and policy rule without breaking WAN
-    pub fn setup_auto_route(
-        iface: &str,
-        strict: bool,
-        table: u32,
-        pref: u32,
-        has_v6: bool,
-    ) -> io::Result<()> {
-        let table_str = table.to_string();
-        let pref_str = pref.to_string();
-        let suppress_pref_str = (pref.saturating_sub(1)).to_string();
-        let fwmark_str = format!("0x{ROUTING_FWMARK:x}");
-
-        // 1. Route default to tun0 in custom table
-        let status = std::process::Command::new("ip")
-            .args([
-                "route", "replace", "default", "dev", iface, "table", &table_str,
-            ])
-            .status()?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "ip route replace default dev {iface} table {table} failed"
-            )));
-        }
-
-        // 2. Suppress prefixlength 0 in main table so LAN/router local traffic works
-        let _ = std::process::Command::new("ip")
-            .args([
-                "rule",
-                "add",
-                "table",
-                "main",
-                "suppress_prefixlength",
-                "0",
-                "pref",
-                &suppress_pref_str,
-            ])
-            .status();
-
-        // 3. Direct traffic not marked with proxy fwmark into table 2022
-        let _ = std::process::Command::new("ip")
-            .args([
-                "rule",
-                "add",
-                "not",
-                "fwmark",
-                &fwmark_str,
-                "lookup",
-                &table_str,
-                "pref",
-                &pref_str,
-            ])
-            .status();
-
-        if strict {
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "route",
-                    "add",
-                    "blackhole",
-                    "default",
-                    "table",
-                    &table_str,
-                    "metric",
-                    "1024",
-                ])
-                .status();
-        }
-
-        if has_v6 {
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "-6", "route", "replace", "default", "dev", iface, "table", &table_str,
-                ])
-                .status();
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "-6",
-                    "rule",
-                    "add",
-                    "table",
-                    "main",
-                    "suppress_prefixlength",
-                    "0",
-                    "pref",
-                    &suppress_pref_str,
-                ])
-                .status();
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "-6",
-                    "rule",
-                    "add",
-                    "not",
-                    "fwmark",
-                    &fwmark_str,
-                    "lookup",
-                    &table_str,
-                    "pref",
-                    &pref_str,
-                ])
-                .status();
-        }
-
-        Ok(())
-    }
-
-    /// Clean up added ip rules and routes
-    pub fn cleanup_auto_route(_iface: &str, table: u32, pref: u32, has_v6: bool) -> io::Result<()> {
-        let table_str = table.to_string();
-        let pref_str = pref.to_string();
-        let suppress_pref_str = (pref.saturating_sub(1)).to_string();
-        let fwmark_str = format!("0x{ROUTING_FWMARK:x}");
-
-        let _ = std::process::Command::new("ip")
-            .args([
-                "rule",
-                "del",
-                "not",
-                "fwmark",
-                &fwmark_str,
-                "lookup",
-                &table_str,
-                "pref",
-                &pref_str,
-            ])
-            .status();
-        let _ = std::process::Command::new("ip")
-            .args([
-                "rule",
-                "del",
-                "table",
-                "main",
-                "suppress_prefixlength",
-                "0",
-                "pref",
-                &suppress_pref_str,
-            ])
-            .status();
-        let _ = std::process::Command::new("ip")
-            .args(["route", "flush", "table", &table_str])
-            .status();
-
-        if has_v6 {
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "-6",
-                    "rule",
-                    "del",
-                    "not",
-                    "fwmark",
-                    &fwmark_str,
-                    "lookup",
-                    &table_str,
-                    "pref",
-                    &pref_str,
-                ])
-                .status();
-            let _ = std::process::Command::new("ip")
-                .args([
-                    "-6",
-                    "rule",
-                    "del",
-                    "table",
-                    "main",
-                    "suppress_prefixlength",
-                    "0",
-                    "pref",
-                    &suppress_pref_str,
-                ])
-                .status();
-            let _ = std::process::Command::new("ip")
-                .args(["-6", "route", "flush", "table", &table_str])
-                .status();
-        }
-
-        Ok(())
-    }
-
-    pub async fn read_packet(async_fd: &AsyncFd<RawFd>, buf: &mut [u8]) -> io::Result<usize> {
+    pub async fn read_packet(async_fd: &TunFd, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = async_fd.readable().await?;
             match guard.try_io(|inner| {
@@ -1853,11 +1555,7 @@ mod linux {
         }
     }
 
-    pub async fn write_packet(
-        async_fd: &AsyncFd<RawFd>,
-        pkt: &[u8],
-        vnet_hdr: bool,
-    ) -> io::Result<usize> {
+    pub async fn write_packet(async_fd: &TunFd, pkt: &[u8], vnet_hdr: bool) -> io::Result<usize> {
         if vnet_hdr {
             let zero_hdr = [0u8; VNET_HDR_LEN];
             loop {
@@ -1889,7 +1587,7 @@ mod linux {
         }
     }
 
-    async fn write_raw(async_fd: &AsyncFd<RawFd>, data: &[u8]) -> io::Result<usize> {
+    async fn write_raw(async_fd: &TunFd, data: &[u8]) -> io::Result<usize> {
         loop {
             let mut guard = async_fd.writable().await?;
             match guard.try_io(|inner| {
