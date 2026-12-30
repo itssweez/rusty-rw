@@ -1,0 +1,70 @@
+mod api;
+mod auth;
+mod config;
+mod network;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, ensure};
+use core_runtime::{hardware::HardwareProfile, panel};
+use tokio::runtime::Builder;
+
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [cmd] if cmd == "version" => {
+            println!("rusty {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        [cmd, flag, path] if cmd == "check" && flag == "-c" => {
+            let runtime = Builder::new_current_thread().enable_all().build()?;
+            let _guard = runtime.enter();
+            return panel::load(Path::new(path))
+                .and_then(|root| panel::check(&root))
+                .map_err(|error| anyhow::anyhow!(panel::message(&error)));
+        }
+        [] => {}
+        [cmd] if cmd == "run" => {}
+        _ => anyhow::bail!("usage: rusty version | check -c profile.json | run"),
+    }
+
+    let port: u16 = std::env::var("NODE_PORT")
+        .context("missing NODE_PORT")?
+        .parse()
+        .context("invalid NODE_PORT")?;
+    ensure!(port != 0, "invalid NODE_PORT");
+    let auth = auth::Auth::load().context("invalid SECRET_KEY or TLS configuration")?;
+    let hw = HardwareProfile::detect();
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(hw.workers)
+        .max_blocking_threads(hw.max_blocking_threads)
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let (control, owner) = config::channel();
+        // Keep profile work on the calling thread, outside the I/O workers.
+        let mut server = tokio::spawn(api::serve(port, auth, control));
+        tokio::pin!(owner);
+        tokio::select! {
+            result = &mut server => {
+                tokio::time::timeout(Duration::from_secs(10), owner).await
+                    .context("core shutdown timed out")?;
+                result?
+            }
+            () = &mut owner => server.await?,
+        }
+    });
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}

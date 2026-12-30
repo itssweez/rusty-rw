@@ -1,7 +1,7 @@
 Rusty Remnawave Node
 ====================
 
-The node geodata installer is licensed under the GNU Affero General
+Rusty is licensed under the GNU Affero General
 Public License, version 3 only (AGPL-3.0-only). The Tachyon Core components
 in crates/core-* remain under the GNU General Public License, version 3
 only (GPL-3.0-only).
@@ -16,15 +16,15 @@ The core derives from Dushnilin's Tachyon Core v0.1.2, including work based
 on sing-box and sing-box-lx.
 https://github.com/Dushnilin/tachyon-core/commit/cb70f11aa9a3a614f9672326314b5963afb38f79
 
-Rusty contributors, 2026-12-30. Combined the adapted core with the node
-geodata installer.
+Rusty contributors, 2026-12-30. Rewrote the node in Rust and integrated
+Tachyon Core into the same process.
 This software comes without any warranty, to the extent permitted by law.
 
 Third-party materials retain their own terms. See also the license files
 in vendor/ and crates/core-crypto/.
 
-Node geodata installer (AGPL-3.0-only)
-======================================
+Rusty (AGPL-3.0-only)
+=====================
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007

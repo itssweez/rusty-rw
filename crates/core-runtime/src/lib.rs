@@ -1,3 +1,5 @@
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 mod blake3;
 pub mod clash_state;
 pub mod dns;
@@ -74,26 +76,12 @@ pub struct BoxInstance {
     dns: Option<Arc<dns::DnsService>>,
 }
 
-/// Everything `start()` has spawned so far, aborted together if it does not
-/// come up.
-///
-/// A `?` anywhere in `start()` used to strand whatever had already been
-/// spawned: listeners still bound, sockets still held, and no `BoxInstance`
-/// anywhere to shut them down. Holding them here makes a failed start leave
-/// nothing behind but the error, which is what lets a reload fall back to
-/// the configuration that was running.
 #[derive(Default)]
 struct TaskGuard(Vec<JoinHandle<()>>);
 
 impl TaskGuard {
     fn push(&mut self, task: JoinHandle<()>) {
         self.0.push(task);
-    }
-
-    /// The box is up: its tasks belong to it now, and this guard must not
-    /// touch them when it drops.
-    fn keep(mut self) -> Vec<JoinHandle<()>> {
-        std::mem::take(&mut self.0)
     }
 }
 
@@ -274,51 +262,68 @@ impl Drop for BoxInstance {
     }
 }
 
+/// Apply an owned Remnawave profile in-process, without a supervisor socket.
+pub async fn apply_profile(active: &mut Option<BoxInstance>, profile: Value) -> anyhow::Result<()> {
+    let root = panel::for_check(profile)?;
+    let Some(instance) = active else {
+        *active = Some(start_owned(root).await?);
+        return Ok(());
+    };
+    if instance.root == root {
+        return Ok(());
+    }
+    let previous = instance.router.inner();
+    let result = instance.apply_config(root).await;
+    // A failed rollback must not leave a partially changed service online.
+    if result.is_err()
+        && (!Arc::ptr_eq(&previous, &instance.router.inner())
+            || instance.listeners.iter().any(|l| l.running.stopped()))
+    {
+        instance.shutdown_wait().await;
+        *active = None;
+        dns::set_service(None);
+    }
+    result
+}
+
 /// Build and start the data plane from a parsed configuration document.
-///
-/// All or nothing: anything `start_inner` leaves spawned while a later step
-/// fails is aborted here, so a failed start holds no sockets and the caller
-/// is free to try another configuration.
 pub async fn start(root: &Value) -> anyhow::Result<BoxInstance> {
     start_owned(root.clone()).await
 }
 
-async fn start_owned(mut root: Value) -> anyhow::Result<BoxInstance> {
-    let mut guard = TaskGuard::default();
-    let instance = start_inner(&mut root, &mut guard).await;
-    match instance {
-        Ok(mut instance) => {
-            instance.tasks = guard.keep();
-            Ok(instance)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-async fn start_inner(root: &mut Value, guard: &mut TaskGuard) -> anyhow::Result<BoxInstance> {
+async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
     core_tls::install_default_provider();
     logging::configure(&root["log"]);
-    let router = Router::new(root)?;
+    let (sender, reloads) = tokio::sync::mpsc::channel(1);
+    // Drop aborts the router's probes and bridges even on a failed or cancelled start.
+    let mut instance = BoxInstance {
+        reloads,
+        listeners: Vec::new(),
+        router: Router::new(&root)?,
+        root,
+        tasks: Vec::new(),
+        inbounds: Vec::new(),
+        dns: None,
+    };
+    let root = &instance.root;
+    let router = &instance.router;
     // remote rule sets fetch before the instance is up: a failed first fetch
     // aborts the start, exactly like `RemoteRuleSet.StartContext`
-    router.rule_sets().start_remote(&router).await?;
+    router.rule_sets().start_remote(router).await?;
     router.start_endpoints().await?;
     let dns_service =
         dns::DnsService::build_with_registry(root, &router.rule_sets()).context("dns section")?;
     if let Some(service) = &dns_service {
         // `dns.server.detour` dials through the outbounds
-        service.set_router(Arc::clone(&router));
+        service.set_router(Arc::clone(router));
     }
-    dns::set_service(dns_service.clone());
-
-    clash_state::policy::configure(root);
-    let mut listeners = Vec::new();
-    let mut inbounds = Vec::new();
+    instance.dns = dns_service;
     let empty = Vec::new();
     let list = root
         .get("inbounds")
         .and_then(Value::as_array)
         .unwrap_or(&empty);
+    let mut pending = Vec::with_capacity(list.len());
     for (i, obj) in list.iter().enumerate() {
         let ty = obj
             .get("type")
@@ -329,11 +334,18 @@ async fn start_inner(root: &mut Value, guard: &mut TaskGuard) -> anyhow::Result<
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let bound = managed::Bound::bind(obj, Arc::clone(&router), Default::default())
+        let bound = managed::Bound::bind(obj, Arc::clone(router), Default::default())
             .await
             .with_context(|| format!("inbounds[{i}]: {ty}"))?;
-        inbounds.push((tag, bound.addr));
-        listeners.push(bound.start(i, root));
+        instance.inbounds.push((tag, bound.addr));
+        pending.push(bound);
+    }
+
+    // Do not admit clients on an early port if a later bind fails.
+    dns::set_service(instance.dns.clone());
+    clash_state::policy::configure(root);
+    for (i, bound) in pending.into_iter().enumerate() {
+        instance.listeners.push(bound.start(i, root));
     }
 
     {
@@ -352,7 +364,7 @@ async fn start_inner(root: &mut Value, guard: &mut TaskGuard) -> anyhow::Result<
     }
 
     #[cfg(target_os = "linux")]
-    guard.push(tokio::spawn(async move {
+    instance.tasks.push(tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -361,25 +373,17 @@ async fn start_inner(root: &mut Value, guard: &mut TaskGuard) -> anyhow::Result<
         }
     }));
 
-    // A reachable controller means every configured listener is bound.
-    let (sender, reloads) = tokio::sync::mpsc::channel(1);
+    if root.get("_node").is_some() {
+        instance.tasks.push(tokio::spawn(clash_state::run_clock()));
+    }
     if is_managed(root) {
-        guard.push(tokio::spawn(clash_state::run_clock()));
-        guard.push(node_api::bind_node(
+        instance.tasks.push(node_api::bind_node(
             &root["_node"]["api"],
             sender,
-            Arc::clone(&router),
+            Arc::clone(router),
         )?);
     }
-    Ok(BoxInstance {
-        reloads,
-        listeners,
-        root: root.take(),
-        router,
-        tasks: Vec::new(),
-        inbounds,
-        dns: dns_service,
-    })
+    Ok(instance)
 }
 
 /// Run the profile supplied by the supervisor. Only its command socket can reload it.

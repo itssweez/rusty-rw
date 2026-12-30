@@ -3,7 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-version=$(sed -n 's/^version = "\([^"]*\)"$/v\1/p' Cargo.toml)
+version=$(sed -n '/^\[workspace\.package\]$/,/^\[/s/^version = "\([^"]*\)"$/v\1/p' Cargo.toml)
 if [[ -z "$version" || "${1:-$version}" != "$version" ]]; then
     echo "Expected release tag $version from Cargo.toml" >&2
     exit 1
