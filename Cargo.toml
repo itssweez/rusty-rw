@@ -96,6 +96,10 @@ overflow-checks = false
 # binary grows by a few hundred KiB, not by a multiple.
 [profile.release.package.core-crypto]
 opt-level = 3
+# REALITY creates fresh X25519 and Ed25519 keys per connection. The size
+# profile makes these operations and the handshake signature dominate CPU.
+[profile.release.package.curve25519-dalek]
+opt-level = 3
 [profile.release.package.aes]
 opt-level = 3
 [profile.release.package.aes-gcm]
