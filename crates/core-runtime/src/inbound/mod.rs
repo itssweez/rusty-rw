@@ -2,46 +2,52 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::clash_state;
+use crate::clash_state::{self, policy::Limits};
 use crate::logging;
 use crate::outbound::shadowsocks::stream::{SsReader, SsWriter};
-use crate::route::{ConnContext, Decision, Router, hijack_dns};
+use crate::route::{ConnContext, Decision, DialInfo, Router, RouterInner, hijack_dns};
 
-pub mod anytls;
 pub mod direct;
-pub mod fptn;
 pub mod hysteria2;
-pub mod masque;
-pub mod mieru;
 pub mod mixed;
 pub mod mux;
-pub mod naive;
 pub mod proxy;
-pub mod redirect;
+mod proxy_protocol;
 pub mod shadowsocks;
-pub mod shadowtls;
 pub mod tls;
-pub mod tproxy;
 pub(crate) mod transport;
-pub mod tuic;
 pub mod tun;
 pub(crate) mod udp;
+pub(crate) mod unix;
 pub mod vmess;
+pub(crate) mod wireguard;
+pub(crate) mod xudp;
 
 #[cfg(target_os = "linux")]
 mod relay;
 
-/// Maximum time to wait for the remaining direction after one direction closes.
-/// Prevents TCP sockets from lingering in CLOSE_WAIT indefinitely when client
-/// or upstream does not close cleanly.
-const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+fn handshake_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + clash_state::policy::handshake()
+}
+
+async fn before<T>(
+    deadline: tokio::time::Instant,
+    request: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if deadline <= tokio::time::Instant::now() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    tokio::time::timeout_at(deadline, request)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
 
 /// A TCP listener on `addr`, with `SO_REUSEADDR`.
 ///
@@ -49,35 +55,248 @@ const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1
 /// rebind right after a reload loses to a TIME_WAIT socket the previous
 /// instance left behind — one half of issue #5's `Address in use`. Off
 /// Windows, where `SO_REUSEADDR` means "let two sockets own the port".
-pub(crate) fn bind_tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpListener> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
-    socket.bind(&addr.into())?;
+fn listen_tcp(
+    addr: SocketAddr,
+    options: &serde_json::Map<String, Value>,
+) -> io::Result<tokio::net::TcpListener> {
+    let socket = listen_socket(addr, options, false)?;
     socket.listen(128)?;
-    socket.set_nonblocking(true)?;
-    let listener: std::net::TcpListener = socket.into();
-    tokio::net::TcpListener::from_std(listener)
+    tokio::net::TcpListener::from_std(socket.into())
 }
 
-/// A UDP socket on `addr`, with the same `SO_REUSEADDR` treatment.
-pub(crate) fn bind_udp(addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
+fn listen_udp(
+    addr: SocketAddr,
+    options: &serde_json::Map<String, Value>,
+) -> io::Result<tokio::net::UdpSocket> {
+    tokio::net::UdpSocket::from_std(listen_socket(addr, options, true)?.into())
+}
+
+type SocketPair = (Option<Arc<TcpListener>>, Option<Arc<UdpSocket>>);
+
+// A staged listener can borrow a running socket without starting a second
+// accept loop. Weak handles never extend the lifetime of a stopped listener.
+#[derive(Default)]
+pub(crate) struct Sockets {
+    pub tcp: Weak<TcpListener>,
+    pub unix: Weak<tokio::net::UnixListener>,
+    pub udp: Weak<UdpSocket>,
+    pub realm: Weak<crate::finalmask::realm::Registration>,
+    #[cfg(target_os = "linux")]
+    pub tun: Weak<tun::TunFd>,
+    pub sessions: Sessions,
+    pub settings: Option<tokio::sync::watch::Sender<proxy::Settings>>,
+    pub udp_state: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub drain: Option<tokio::sync::oneshot::Sender<udp::Drain>>,
+}
+
+pub(crate) type Connections = Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>;
+
+// Sessions follow the logical inbound even when its socket changes. The accept
+// loop locks its task set once for its entire lifetime, never per connection.
+#[derive(Clone, Default)]
+pub(crate) struct Sessions {
+    pub tcp: Weak<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+    replay: Option<Arc<vmess::Replay>>,
+    users: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Sessions {
+    // Ports of one inbound use the same credentials, but each accept loop
+    // owns its own task set for its entire lifetime.
+    pub(crate) fn sibling(&self) -> Self {
+        Self {
+            tcp: Weak::new(),
+            ..self.clone()
+        }
+    }
+
+    fn connections(&mut self) -> Connections {
+        let tasks = self.tcp.upgrade().unwrap_or_default();
+        self.tcp = Arc::downgrade(&tasks);
+        tasks
+    }
+
+    // Different protocols have different account keys. Retain the same watch
+    // channel so revocations still reach streams accepted on earlier ports.
+    fn users<T: Send + Sync + 'static>(
+        &mut self,
+        parse: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<tokio::sync::watch::Sender<T>> {
+        use tokio::sync::watch::Sender;
+        if let Some(users) = &self.users {
+            return users
+                .downcast_ref::<Sender<T>>()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("incompatible listener accounts"));
+        }
+        let users = Sender::new(parse()?);
+        self.users = Some(Arc::new(users.clone()));
+        Ok(users)
+    }
+}
+
+impl Sockets {
+    pub(crate) fn set_realm_accepting(&self, accepting: bool) {
+        if let Some(realm) = self.realm.upgrade() {
+            realm.set_accepting(accepting);
+        }
+    }
+
+    fn settings(
+        &mut self,
+        obj: &Value,
+        at: &str,
+    ) -> anyhow::Result<tokio::sync::watch::Sender<proxy::Settings>> {
+        match self.settings.take() {
+            Some(settings) => Ok(settings),
+            None => Ok(tokio::sync::watch::Sender::new(proxy::Settings::build(
+                obj, at, None,
+            )?)),
+        }
+    }
+
+    // UDP tables belong to a particular bound socket, not to the current port of the tag.
+    pub(crate) fn udp_state<T: Send + Sync + 'static>(
+        &mut self,
+        create: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        if let Some(state) = &self.udp_state {
+            return state.clone().downcast().expect("matching UDP protocol");
+        }
+        let state = Arc::new(create());
+        self.udp_state = Some(state.clone());
+        state
+    }
+
+    pub(crate) fn drain_request(&mut self) -> tokio::sync::oneshot::Receiver<udp::Drain> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.udp.strong_count() > 0 {
+            self.drain = Some(tx);
+        }
+        rx
+    }
+
+    fn tcp(
+        &mut self,
+        addr: SocketAddr,
+        options: &serde_json::Map<String, Value>,
+    ) -> io::Result<Arc<TcpListener>> {
+        if let Some(socket) = self.tcp.upgrade() {
+            return Ok(socket);
+        }
+        let socket = Arc::new(listen_tcp(addr, options)?);
+        self.tcp = Arc::downgrade(&socket);
+        Ok(socket)
+    }
+
+    fn udp(
+        &mut self,
+        addr: SocketAddr,
+        options: &serde_json::Map<String, Value>,
+    ) -> io::Result<Arc<UdpSocket>> {
+        if let Some(socket) = self.udp.upgrade() {
+            return Ok(socket);
+        }
+        let socket = Arc::new(listen_udp(addr, options)?);
+        self.udp_state = None;
+        self.udp = Arc::downgrade(&socket);
+        Ok(socket)
+    }
+
+    fn pair(
+        &mut self,
+        addr: SocketAddr,
+        obj: &serde_json::Map<String, Value>,
+    ) -> io::Result<SocketPair> {
+        let tcp = network_includes_tcp(obj);
+        let udp = network_includes_udp(obj);
+        if !tcp && !udp {
+            return Err(io::Error::other("network excludes both tcp and udp"));
+        }
+        let mut addr = addr;
+        if tcp && udp && addr.port() == 0 {
+            if let Some(listener) = self.tcp.upgrade() {
+                addr = listener.local_addr()?;
+            } else if let Some(socket) = self.udp.upgrade() {
+                addr = socket.local_addr()?;
+            } else {
+                // Pick UDP first. Windows can exclude a TCP ephemeral port
+                // from the UDP range, and the two protocols must share a port.
+                let mut error = io::Error::other("no shared tcp/udp port");
+                for _ in 0..32 {
+                    let sock = Arc::new(listen_udp(addr, obj)?);
+                    match self.tcp(sock.local_addr()?, obj) {
+                        Ok(listener) => {
+                            self.udp = Arc::downgrade(&sock);
+                            return Ok((Some(listener), Some(sock)));
+                        }
+                        Err(e) => error = e,
+                    }
+                }
+                return Err(error);
+            }
+        }
+        let listener = tcp.then(|| self.tcp(addr, obj)).transpose()?;
+        let socket = udp.then(|| self.udp(addr, obj)).transpose()?;
+        Ok((listener, socket))
+    }
+}
+
+fn listen_socket(
+    addr: SocketAddr,
+    options: &serde_json::Map<String, Value>,
+    udp: bool,
+) -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    let (kind, protocol) = if udp {
+        (Type::DGRAM, Protocol::UDP)
+    } else {
+        (Type::STREAM, Protocol::TCP)
+    };
+    let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
     #[cfg(unix)]
-    socket.set_reuse_address(true)?;
+    if !udp
+        || !matches!(
+            options.get("type").and_then(Value::as_str),
+            Some("hysteria2" | "trojan" | "vless")
+        )
+    {
+        socket.set_reuse_address(true)?;
+    }
+    if let Some(only) = options.get("ipv6_only").and_then(Value::as_bool) {
+        if addr.is_ipv6() {
+            socket.set_only_v6(only)?;
+        } else if only {
+            return Err(io::Error::other("ipv6_only requires an IPv6 listener"));
+        }
+    }
+    #[cfg(unix)]
+    if !options.is_empty() {
+        use std::os::fd::AsRawFd;
+        let settings =
+            crate::outbound::dial::DialOptions::parse(options).map_err(io::Error::other)?;
+        if !settings.is_empty() {
+            settings.apply(socket.as_raw_fd(), &addr, udp)?;
+            if !udp && let Some(queue) = settings.tcp_fast_open {
+                crate::outbound::dial::set_int(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_FASTOPEN,
+                    queue,
+                )?;
+            }
+        }
+    }
     socket.bind(&addr.into())?;
     socket.set_nonblocking(true)?;
-    let std_socket: std::net::UdpSocket = socket.into();
-    tokio::net::UdpSocket::from_std(std_socket)
+    Ok(socket)
 }
 
 /// An error from a serving loop: log it loudly and pause, never end the loop.
 ///
 /// Every inbound used to `return` on the first `accept` failure, which drops
 /// the socket — the process stays `running` while the port goes dark, which
-/// is how issue #5 reported it. `tproxy` and `direct` were worse: their TCP
+/// is how issue #5 reported it. For `direct` the TCP
 /// and UDP halves are `select!`ed, so one transient error took both down.
 /// We own this socket, so nothing that fails on it is permanent; `EMFILE` and
 /// friends clear up, and a socket that really is gone is worth shouting about
@@ -107,15 +326,48 @@ pub type AnyStream = Box<dyn ProxyStream>;
 pub type AnyRead = Box<dyn AsyncRead + Send + Unpin>;
 pub type AnyWrite = Box<dyn AsyncWrite + Send + Unpin>;
 
+/// Only our server record layer can stop sealing after the final Vision frame.
+pub(crate) fn vision_direct_write(stream: &mut AnyStream, enable: bool) -> bool {
+    let stream = (**stream).as_any_mut();
+    if let Some(inner) = stream.downcast_mut::<AnyStream>() {
+        return vision_direct_write(inner, enable);
+    }
+    if let Some(prefix) = stream.downcast_mut::<mux::PrefixedStream>() {
+        return vision_direct_write(&mut prefix.inner, enable);
+    }
+    if let Some(tls) = stream.downcast_mut::<tls::TlsStream<TcpStream>>() {
+        return tls.direct_write(enable);
+    }
+    stream
+        .downcast_mut::<tls::TlsStream<AnyStream>>()
+        .is_some_and(|tls| tls.direct_write(enable))
+}
+
 /// Vision's peer can stop outer TLS encryption independently of our writes.
 /// Switch only the read side, preserving bytes already buffered by TLS.
 pub(crate) fn enable_vision_direct_read(stream: &mut AnyStream) -> bool {
     let stream = (**stream).as_any_mut();
+    if let Some(inner) = stream.downcast_mut::<AnyStream>() {
+        return enable_vision_direct_read(inner);
+    }
+    if let Some(prefix) = stream.downcast_mut::<mux::PrefixedStream>() {
+        return enable_vision_direct_read(&mut prefix.inner);
+    }
+    if let Some(tls) = stream.downcast_mut::<tls::TlsStream<TcpStream>>() {
+        return tls.enable_direct_read();
+    }
+    if let Some(tls) = stream.downcast_mut::<tls::TlsStream<AnyStream>>() {
+        return tls.enable_direct_read();
+    }
     if let Some(alpn) = stream.downcast_mut::<AlpnStream>() {
         return enable_vision_direct_read(&mut alpn.inner);
     }
     if let Some(vless) = stream.downcast_mut::<crate::outbound::secure::VlessStream>() {
         return vless.enable_vision_direct_read();
+    }
+    if let Some(tls) = stream.downcast_mut::<crate::tls_utls::FingerprintStream<AnyStream>>() {
+        tls.enable_direct_read();
+        return true;
     }
     if let Some(tls) = stream.downcast_mut::<crate::tls_utls::FingerprintStream<TcpStream>>() {
         tls.enable_direct_read();
@@ -170,38 +422,53 @@ impl AsyncWrite for AlpnStream {
 
 /// Retrieve the negotiated ALPN protocol, if this stream carried a TLS handshake.
 pub fn stream_alpn(stream: &AnyStream) -> Option<&[u8]> {
-    let any = (**stream).as_any();
-    if let Some(a) = any.downcast_ref::<AlpnStream>() {
+    if let Some(a) = (**stream).as_any().downcast_ref::<AlpnStream>() {
         return a.alpn();
     }
-    if let Some(t) = any.downcast_ref::<crate::inbound::tls::TlsStream<tokio::net::TcpStream>>() {
-        return t.alpn.as_deref();
+    inbound_tls(stream)?.1
+}
+
+// Unix and masked sockets enter the protocol handler as boxed streams.
+fn inbound_tls(stream: &AnyStream) -> Option<(&str, Option<&[u8]>)> {
+    let any = (**stream).as_any();
+    if let Some(t) = any.downcast_ref::<tls::TlsStream<TcpStream>>() {
+        return Some((&t.server_name, t.alpn.as_deref()));
     }
-    None
+    if let Some(t) = any.downcast_ref::<tls::TlsStream<AnyStream>>() {
+        return Some((&t.server_name, t.alpn.as_deref()));
+    }
+    inbound_tls(any.downcast_ref::<AnyStream>()?)
 }
 
 /// An established upstream connection: raw streams or a shadowsocks codec.
 pub enum Conn {
     Plain(AnyStream),
     Shadowsocks(Box<SsReader<AnyRead>>, SsWriter<AnyWrite>),
-    Desync(
-        Box<TcpStream>,
-        std::sync::Arc<crate::outbound::desync::DesyncConfig>,
-    ),
 }
 
 // A `Conn` is a finished upstream stream; the runtime fetches (rule-sets,
 // provider updates) read and write one directly.
 impl Conn {
-    /// Box a plain upstream stream; shadowsocks connections cannot be split
-    /// into a reader/writer pair, so they are rejected here.
+    /// A nested proxy or probe needs a duplex stream. Keep the specialized
+    /// Shadowsocks chunk relay on the normal client path.
     pub fn into_plain(self) -> io::Result<AnyStream> {
+        self.into_plain_with(None)
+    }
+
+    fn into_plain_with(self, tasks: Option<&mut crate::TaskGuard>) -> io::Result<AnyStream> {
         match self {
             Conn::Plain(stream) => Ok(stream),
-            Conn::Desync(stream, _) => Ok(stream),
-            Conn::Shadowsocks(_, _) => Err(io::Error::other(
-                "runtime fetch does not support the shadowsocks codec stream",
-            )),
+            Conn::Shadowsocks(..) => {
+                let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+                let (stream, peer) = tokio::io::duplex(SMALL_RELAY_BUF);
+                let task = runtime.spawn(async move {
+                    let _ = pump_conn_tracked(peer, self, &[], None).await;
+                });
+                if let Some(tasks) = tasks {
+                    tasks.push(task);
+                }
+                Ok(Box::new(stream))
+            }
         }
     }
 }
@@ -229,6 +496,7 @@ pub struct ClientConn {
     /// `direct` needs it to work out its destination, and only ever holds a
     /// real socket there
     local: Option<SocketAddr>,
+    vless_route: Option<u16>,
 }
 
 impl ClientConn {
@@ -237,6 +505,7 @@ impl ClientConn {
         let local = inner.local_addr().ok();
         Self {
             inner: Box::new(inner),
+            vless_route: None,
             reply: LazyReply::Pending(reply),
             local,
         }
@@ -247,6 +516,7 @@ impl ClientConn {
         let local = inner.local_addr().ok();
         Self {
             inner: Box::new(inner),
+            vless_route: None,
             reply: LazyReply::None,
             local,
         }
@@ -257,17 +527,8 @@ impl ClientConn {
     pub fn framed(inner: AnyStream, local: SocketAddr) -> Self {
         Self {
             inner,
+            vless_route: None,
             reply: LazyReply::None,
-            local: Some(local),
-        }
-    }
-
-    /// A stream that carries a SOCKS5 request of its own (mieru): the success
-    /// `reply` is flushed once the upstream is up.
-    pub fn socks_stream(inner: AnyStream, local: SocketAddr, reply: Vec<u8>) -> Self {
-        Self {
-            inner,
-            reply: LazyReply::Pending(reply),
             local: Some(local),
         }
     }
@@ -431,105 +692,74 @@ fn reply_code_for_error(err: &io::Error) -> u8 {
     }
 }
 
-/// Clash connection-view metadata for a routed connection: inbound, source,
-/// destination, matched rule and the outbound chain.
-fn clash_host(ctx: &ConnContext) -> String {
-    match (&ctx.domain, &ctx.destination) {
-        (Some(domain), _) if !domain.is_empty() => domain.clone(),
-        (_, Target::Domain(host, _)) => host.clone(),
-        (_, Target::Ip(addr)) => addr.ip().to_string(),
-    }
-}
-
+/// Keep routing inputs for rechecks, accounting and session revocation.
 pub fn clash_meta(
     ctx: &ConnContext,
-    router: &Router,
-    outbound_index: usize,
+    inner: &RouterInner,
+    decision: Decision,
+    member: Option<usize>,
 ) -> clash_state::ConnMeta {
-    let host = clash_host(ctx);
     let mut chains = Vec::new();
-    let mut index = Some(outbound_index);
-    let inner = router.inner();
-    // expand selector groups and detour chains into their members (like the
-    // reference chain display for cascaded proxies)
-    for _ in 0..16 {
+    let mut index = match decision {
+        Decision::Outbound(index) => Some(index),
+        Decision::HijackDns => {
+            if let Some(tag) = &ctx.dns_outbound {
+                chains.push(tag.to_string());
+            }
+            None
+        }
+    };
+    let freedom_redirect = member
+        .or(index)
+        .and_then(|i| inner.freedom_redirect(i, &ctx.destination));
+    // Include balancer members and detours so a tag can close the full chain.
+    for _ in 0..64 {
         let Some(current) = index else { break };
-        let Some((_, tag, outbound)) = inner.outbound_table().find(|(i, _, _)| *i == current)
-        else {
+        let Some(outbound) = inner.outbounds.get(current) else {
             break;
         };
-        chains.push(tag.to_string());
+        chains.push(inner.tag_of(current).unwrap_or_default().to_string());
         index = match outbound {
-            crate::route::Outbound::Selector(selector) => router.index_of(selector.now()),
-            crate::route::Outbound::Urltest(urltest) => router.index_of(urltest.now()),
-            crate::route::Outbound::Chain(chain) => chain.members().last().copied(),
-            _ => {
-                if let Some(detour) = outbound.detour() {
-                    let d = detour.trim();
-                    if d.is_empty()
-                        || d.eq_ignore_ascii_case("direct")
-                        || d.eq_ignore_ascii_case("bypass")
-                        || d.eq_ignore_ascii_case("skip")
-                        || d.eq_ignore_ascii_case("none")
-                        || d.eq_ignore_ascii_case("default")
-                    {
-                        None
-                    } else if let Some(target_idx) = router.index_of(d) {
-                        if let Some(target) = inner.outbounds.get(target_idx) {
-                            if target.is_direct() {
-                                None
-                            } else {
-                                Some(target_idx)
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            crate::route::Outbound::Urltest(urltest) => {
+                member.or_else(|| inner.index_of(urltest.now()))
             }
+            _ => inner.detour_index(outbound),
         };
     }
-    let tag = ctx.inbound.clone().unwrap_or_default();
-    let inbound = match inner.inbound_type(&tag) {
-        Some(ty) if tag.is_empty() => ty.to_string(),
-        Some(ty) => format!("{ty}/{tag}"),
-        None => tag,
-    };
-    let (rule, rule_payload) = ctx
-        .matched_rule
-        .clone()
-        .unwrap_or_else(|| ("final".into(), String::new()));
     clash_state::ConnMeta {
-        network: ctx.network,
-        inbound,
-        source: ctx.source.to_string(),
-        host,
-        destination: ctx.destination.to_string(),
+        balanced: member.is_some(),
+        peer: None,
+        context: Some(Arc::new(ConnContext {
+            inbound: ctx.inbound.clone(),
+            source: ctx.source,
+            local: ctx.local,
+            vless_route: ctx.vless_route,
+            http_attrs: ctx.http_attrs.clone(),
+            destination: ctx.destination.clone(),
+            origin_destination: ctx.origin_destination.clone(),
+            network: ctx.network,
+            protocol: ctx.protocol.clone(),
+            domain: ctx.domain.clone(),
+            auth_user: ctx.auth_user.clone(),
+            client: ctx.client.clone(),
+            destination_addresses: ctx.destination_addresses.clone(),
+            fakeip: ctx.fakeip,
+            dns_outbound: ctx.dns_outbound.clone(),
+            watched: ctx.watched,
+            ip_version: ctx.ip_version,
+            route_original_destination: ctx.route_original_destination.clone(),
+            freedom_redirect,
+            source_mac: ctx.source_mac,
+            source_hostname: ctx.source_hostname.clone(),
+            process: ctx.process.clone(),
+            ..Default::default()
+        })),
         chains,
-        rule,
-        rule_payload,
-        process_path: ctx.process.as_ref().map(process_label).unwrap_or_default(),
-    }
-}
-
-/// Reference `processPath`: the path with its owner in brackets, or just the
-/// uid when the path is unknown.
-fn process_label(info: &crate::route::process::ProcessInfo) -> String {
-    match (info.path.as_str(), &info.user_name, info.user_id) {
-        ("", _, Some(uid)) => uid.to_string(),
-        ("", _, None) => String::new(),
-        (path, Some(name), _) if !name.is_empty() => format!("{path} ({name})"),
-        (path, _, Some(uid)) => format!("{path} ({uid})"),
-        (path, _, None) => path.to_string(),
     }
 }
 
 /// The bare TCP socket behind a relay client, if there is one: a socket that
-/// was accepted as is (`redirect`, `tproxy`), or a `ClientConn` with nothing
+/// was accepted as is, or a `ClientConn` with nothing
 /// between it and the socket and no SOCKS reply still owed.
 #[cfg(target_os = "linux")]
 fn client_raw_tcp(client: &dyn std::any::Any) -> Option<&TcpStream> {
@@ -540,9 +770,8 @@ fn client_raw_tcp(client: &dyn std::any::Any) -> Option<&TcpStream> {
 }
 
 /// Relay the client stream into an established upstream connection, replaying
-/// any sniff-read `prefix` upstream first. With a `tracker` the connection is
-/// registered in the Clash connection view: byte counters feed `/connections`
-/// and `/traffic`, and `DELETE /connections/{id}` can drop it.
+/// any sniff-read `prefix` upstream first. The tracker accounts for traffic
+/// and lets the node close the connection.
 ///
 /// Socket to socket on Linux goes through `splice(2)` (see `relay`); every other
 /// shape of stream takes the userspace loops below.
@@ -555,6 +784,9 @@ pub async fn pump_conn_tracked<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any,
 {
+    if tracker.is_some_and(clash_state::ConnHandle::is_closed) {
+        return Err(closed_by_api());
+    }
     match conn {
         Conn::Plain(mut upstream) => {
             // A tracker is not a precondition here: the kernel path is what
@@ -588,51 +820,8 @@ where
                     relay_tracked(&mut client, &mut upstream, tracker).await?;
                 }
                 None => {
-                    copy_bidirectional_pooled(&mut client, &mut upstream).await?;
-                }
-            }
-            Ok(())
-        }
-        Conn::Desync(mut upstream_tcp, desync_cfg) => {
-            let mut stack_buf = [0u8; 2048];
-            let mut stack_len = 0;
-            if prefix.is_empty()
-                && let Ok(Ok(n)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    client.read(&mut stack_buf),
-                )
-                .await
-            {
-                stack_len = n;
-            }
-            let data_to_desync = if !prefix.is_empty() {
-                prefix
-            } else {
-                &stack_buf[..stack_len]
-            };
-
-            if !data_to_desync.is_empty() {
-                crate::outbound::desync::apply_desync_tcp(
-                    &upstream_tcp,
-                    data_to_desync,
-                    &desync_cfg,
-                )
-                .await?;
-                if let Some(tracker) = tracker {
-                    tracker.add_upload(data_to_desync.len() as u64);
-                }
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(client_tcp) = client_raw_tcp(&client) {
-                return relay::relay(client_tcp, &upstream_tcp, &[], tracker, false).await;
-            }
-
-            match tracker {
-                Some(tracker) => {
-                    relay_tracked(&mut client, &mut upstream_tcp, tracker).await?;
-                }
-                None => {
-                    copy_bidirectional_pooled(&mut client, &mut upstream_tcp).await?;
+                    copy_bidirectional_pooled(&mut client, &mut upstream, Limits::default())
+                        .await?;
                 }
             }
             Ok(())
@@ -640,16 +829,18 @@ where
         Conn::Shadowsocks(mut reader, mut writer) => {
             if !prefix.is_empty() {
                 writer.write_chunk(prefix).await?;
+                if let Some(tracker) = tracker {
+                    tracker.add_upload(prefix.len() as u64);
+                }
             }
-            let chunk_size = usize::from(writer.max_chunk());
-            let ss_buf_size = match relay_buf().checked_div(chunk_size) {
-                Some(whole) => (whole * chunk_size).max(chunk_size),
-                None => relay_buf(),
+            let limit = tracker.map_or_else(relay_buf, |t| t.limits.chunk(relay_buf()));
+            let chunk = usize::from(writer.max_chunk());
+            let size = match limit.checked_div(chunk) {
+                Some(whole) if whole > 0 => whole * chunk,
+                _ => limit,
             };
-            let mut up_buf = take_buf();
-            up_buf.resize(ss_buf_size, 0);
-            let mut down_buf = take_buf();
-            down_buf.resize(ss_buf_size, 0);
+            let mut up_buf = take_buf(size);
+            let mut down_buf = take_buf(size);
             let (mut client_read, mut client_write) = tokio::io::split(client);
             let up = async {
                 loop {
@@ -680,38 +871,7 @@ where
                     }
                 }
             };
-            let relay = async {
-                let mut up = std::pin::pin!(up);
-                let mut down = std::pin::pin!(down);
-                tokio::select! {
-                    res = &mut up => {
-                        res?;
-                        if let Ok(Err(err)) = tokio::time::timeout(HALF_CLOSE_TIMEOUT, down).await {
-                            return Err(err);
-                        }
-                        Ok(())
-                    }
-                    res = &mut down => {
-                        res?;
-                        if let Ok(Err(err)) = tokio::time::timeout(HALF_CLOSE_TIMEOUT, up).await {
-                            return Err(err);
-                        }
-                        Ok(())
-                    }
-                }
-            };
-            let result = match tracker {
-                Some(tracker) => {
-                    let signal = tracker.close_signal();
-                    tokio::pin!(relay);
-                    tokio::select! {
-                        biased;
-                        result = &mut relay => result,
-                        _ = signal.wait() => Err(closed_by_api()),
-                    }
-                }
-                None => relay.await,
-            };
+            let result = relay_pair(up, down, tracker).await;
             give_buf(up_buf);
             give_buf(down_buf);
             result
@@ -719,9 +879,61 @@ where
     }
 }
 
-/// Controller asked to drop the connection (`DELETE /connections/{id}`).
+// A FIN switches to the idle interval for the direction that remains open.
+async fn relay_pair(
+    up: impl Future<Output = io::Result<()>>,
+    down: impl Future<Output = io::Result<()>>,
+    tracker: Option<&clash_state::ConnHandle>,
+) -> io::Result<()> {
+    async fn finish(
+        tracker: Option<&clash_state::ConnHandle>,
+        remaining: impl Future<Output = io::Result<()>>,
+        seconds: u32,
+    ) -> io::Result<()> {
+        if seconds == 0 {
+            return Ok(());
+        }
+        let Some(tracker) = tracker else {
+            return tokio::time::timeout(std::time::Duration::from_secs(15), remaining)
+                .await
+                .unwrap_or(Ok(()));
+        };
+        tokio::select! {
+            result = remaining => result,
+            _ = tracker.inactive(seconds) => Ok(()),
+        }
+    }
+
+    let limits = tracker.map(|t| t.limits).unwrap_or_default();
+    if limits.idle == 0 {
+        return Ok(());
+    }
+    tokio::pin!(up, down);
+    let relay = async {
+        tokio::select! {
+            result = &mut up => {
+                result?;
+                finish(tracker, down, limits.downlink).await
+            }
+            result = &mut down => {
+                result?;
+                finish(tracker, up, limits.uplink).await
+            }
+            _ = async { tracker.unwrap().inactive(limits.idle).await }, if tracker.is_some() => Ok(()),
+        }
+    };
+    let Some(tracker) = tracker else {
+        return relay.await;
+    };
+    tokio::select! {
+        biased;
+        _ = tracker.wait_closed() => Err(closed_by_api()),
+        result = relay => result,
+    }
+}
+
 fn closed_by_api() -> io::Error {
-    io::Error::other("connection closed by clash api")
+    io::Error::other("connection closed by node")
 }
 
 /// Each direction of a userspace relay moves up to this much per read.
@@ -747,20 +959,23 @@ pub(crate) fn clear_global_buf_pool() {
     pool.shrink_to_fit();
 }
 
-fn try_take_pooled_buf() -> Option<Vec<u8>> {
+fn try_take_pooled_buf(size: usize) -> Option<Vec<u8>> {
+    if size < relay_buf() / 2 {
+        return None;
+    }
     if let Ok(Some(mut buf)) = LOCAL_BUF_POOL.try_with(|p| p.borrow_mut().pop()) {
-        buf.resize(relay_buf(), 0);
+        buf.resize(size, 0);
         return Some(buf);
     }
     let mut pool = BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.pop().map(|mut buf| {
-        buf.resize(relay_buf(), 0);
+        buf.resize(size, 0);
         buf
     })
 }
 
-fn take_buf() -> Vec<u8> {
-    try_take_pooled_buf().unwrap_or_else(|| vec![0u8; relay_buf()])
+fn take_buf(size: usize) -> Vec<u8> {
+    try_take_pooled_buf(size).unwrap_or_else(|| vec![0u8; size])
 }
 
 fn give_buf(buf: Vec<u8>) {
@@ -845,6 +1060,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<'_, S> {
 }
 
 struct PooledBuffer {
+    limit: usize,
     buf: Option<Vec<u8>>,
     read_done: bool,
     need_flush: bool,
@@ -854,8 +1070,9 @@ struct PooledBuffer {
 }
 
 impl PooledBuffer {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
+            limit,
             buf: None,
             read_done: false,
             need_flush: false,
@@ -870,11 +1087,11 @@ impl PooledBuffer {
         let amt = self.amt;
         self.buf.get_or_insert_with(|| {
             if amt >= BULK_PROMOTE_BYTES {
-                take_buf()
-            } else if let Some(pooled) = try_take_pooled_buf() {
+                take_buf(self.limit)
+            } else if let Some(pooled) = try_take_pooled_buf(self.limit) {
                 pooled
             } else {
-                vec![0u8; SMALL_RELAY_BUF.min(relay_buf())]
+                vec![0u8; SMALL_RELAY_BUF.min(self.limit)]
             }
         })
     }
@@ -883,9 +1100,9 @@ impl PooledBuffer {
         if self.pos == self.cap
             && self.amt >= BULK_PROMOTE_BYTES
             && let Some(cur) = &self.buf
-            && cur.len() < relay_buf()
+            && cur.len() < self.limit
         {
-            self.buf = Some(take_buf());
+            self.buf = Some(take_buf(self.limit));
         }
     }
 
@@ -1038,49 +1255,66 @@ where
     }
 }
 
-async fn copy_bidirectional_pooled<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+async fn copy_bidirectional_pooled<A, B>(a: &mut A, b: &mut B, limits: Limits) -> io::Result<()>
 where
     A: AsyncRead + AsyncWrite + Unpin + ?Sized,
     B: AsyncRead + AsyncWrite + Unpin + ?Sized,
 {
-    let mut a_to_b = TransferState::Running(PooledBuffer::new());
-    let mut b_to_a = TransferState::Running(PooledBuffer::new());
-    let mut sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep};
+
+    if limits.idle == 0 {
+        return Ok(());
+    }
+    let size = limits.chunk(relay_buf());
+    let mut a_to_b = TransferState::Running(PooledBuffer::new(size));
+    let mut b_to_a = TransferState::Running(PooledBuffer::new(size));
+    let mut half_closed = false;
+    let mut interval = Duration::from_secs(limits.idle.into());
+    let mut deadline = std::pin::pin!(sleep(interval));
+    let mut previous = 0;
     std::future::poll_fn(|cx| {
-        let res_a = transfer_one_direction(cx, &mut a_to_b, a, b)?;
-        let res_b = transfer_one_direction(cx, &mut b_to_a, b, a)?;
-        match (res_a, res_b) {
-            (Poll::Ready(amt_a), Poll::Ready(amt_b)) => Poll::Ready(Ok((amt_a, amt_b))),
-            (Poll::Ready(amt_a), Poll::Pending) => {
-                let s =
-                    sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(HALF_CLOSE_TIMEOUT)));
-                if s.as_mut().poll(cx).is_ready() {
-                    let amt_b = match &b_to_a {
-                        TransferState::Done(c) | TransferState::ShuttingDown(c) => *c,
-                        TransferState::Running(buf) => buf.amt,
-                    };
-                    Poll::Ready(Ok((amt_a, amt_b)))
-                } else {
-                    Poll::Pending
-                }
-            }
-            (Poll::Pending, Poll::Ready(amt_b)) => {
-                let s =
-                    sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(HALF_CLOSE_TIMEOUT)));
-                if s.as_mut().poll(cx).is_ready() {
-                    let amt_a = match &a_to_b {
-                        TransferState::Done(c) | TransferState::ShuttingDown(c) => *c,
-                        TransferState::Running(buf) => buf.amt,
-                    };
-                    Poll::Ready(Ok((amt_a, amt_b)))
-                } else {
-                    Poll::Pending
-                }
-            }
-            (Poll::Pending, Poll::Pending) => Poll::Pending,
+        let up = transfer_one_direction(cx, &mut a_to_b, a, b)?;
+        let down = transfer_one_direction(cx, &mut b_to_a, b, a)?;
+        if up.is_ready() && down.is_ready() {
+            return Poll::Ready(Ok(()));
         }
+        if !half_closed && (up.is_ready() || down.is_ready()) {
+            let seconds = if up.is_ready() {
+                limits.downlink
+            } else {
+                limits.uplink
+            };
+            if seconds == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            half_closed = true;
+            interval = Duration::from_secs(seconds.into());
+            previous = a_to_b.bytes() + b_to_a.bytes();
+            deadline.as_mut().reset(Instant::now() + interval);
+        }
+        // Like Xray's ActivityTimer, sample only once per interval.
+        if deadline.as_mut().poll(cx).is_ready() {
+            let current = a_to_b.bytes() + b_to_a.bytes();
+            if current == previous {
+                return Poll::Ready(Ok(()));
+            }
+            previous = current;
+            deadline.as_mut().reset(Instant::now() + interval);
+            let _ = deadline.as_mut().poll(cx);
+        }
+        Poll::Pending
     })
     .await
+}
+
+impl TransferState {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Running(buf) => buf.amt,
+            Self::ShuttingDown(n) | Self::Done(n) => *n,
+        }
+    }
 }
 
 /// Counted bidirectional relay that aborts when the API closes the entry.
@@ -1106,12 +1340,13 @@ where
         result = copy_bidirectional_pooled(
             &mut counted,
             upstream,
-        ) => result.map(|_| ()),
+            tracker.limits,
+        ) => result,
         _ = signal.wait() => Err(closed_by_api()),
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Target {
     Ip(SocketAddr),
     Domain(String, u16),
@@ -1183,7 +1418,7 @@ pub(crate) fn network_includes_udp(obj: &serde_json::Map<String, Value>) -> bool
     }
 }
 
-/// Route one accepted transparent connection (direct / redirect / tproxy):
+/// Route one accepted transparent connection:
 /// no SOCKS reply, destination already resolved by the inbound.
 pub(crate) async fn drive_transparent(
     stream: tokio::net::TcpStream,
@@ -1197,14 +1432,29 @@ pub(crate) async fn drive_transparent(
 
 /// The same routing decision for a stream that already carries its own frame.
 pub(crate) async fn drive_framed(
-    mut client: ClientConn,
+    client: ClientConn,
     peer: SocketAddr,
     destination: Target,
     tag: &str,
     router: &Arc<Router>,
 ) -> io::Result<()> {
+    drive_authenticated(client, peer, destination, tag, router, None).await
+}
+
+pub(crate) async fn drive_authenticated(
+    mut client: ClientConn,
+    peer: SocketAddr,
+    destination: Target,
+    tag: &str,
+    router: &Arc<Router>,
+    auth_user: Option<String>,
+) -> io::Result<()> {
     let mut ctx = ConnContext::new(tag, peer, destination, "tcp");
-    let decision = match router.route(&mut client, &mut ctx).await {
+    ctx.auth_user = auth_user;
+    ctx.local = client.local;
+    ctx.vless_route = client.vless_route;
+    let inner = router.inner();
+    let decision = match inner.route_walk(Some(&mut client), &mut ctx).await {
         Ok(decision) => decision,
         Err(err) => {
             let _ = client.fail(&err).await;
@@ -1212,27 +1462,91 @@ pub(crate) async fn drive_framed(
         }
     };
     match decision {
-        Decision::HijackDns => {
-            logging::info(format_args!(
-                "inbound {tag} {peer} HIJACK-DNS {}",
-                ctx.destination
-            ));
-            hijack_dns(&mut client, &ctx).await
-        }
+        Decision::HijackDns => serve_dns(client, &ctx, router, inner).await,
         Decision::Outbound(idx) => {
-            let dest = ctx.destination.clone();
-            let conn = match router.connect_index(idx, &dest).await {
-                Ok(conn) => conn,
+            let (conn, tracker) = match dial_tracked(router, inner, &ctx, idx).await {
+                Ok(pair) => pair,
                 Err(err) => {
                     let _ = client.fail(&err).await;
                     return Err(err);
                 }
             };
             client.established().await?;
-            logging::info(format_args!("inbound {tag} {peer} CONNECT {dest}"));
-            let tracker = clash_state::ConnHandle::open(clash_meta(&ctx, router, idx));
+            logging::info(format_args!(
+                "inbound {tag} {peer} CONNECT {}",
+                ctx.destination
+            ));
             pump_conn_tracked(client, conn, &ctx.sniff_prefix, Some(&tracker)).await
         }
+    }
+}
+
+pub(crate) async fn dial_tracked(
+    router: &Router,
+    inner: Arc<RouterInner>,
+    ctx: &ConnContext,
+    index: usize,
+) -> io::Result<(Conn, clash_state::ConnHandle)> {
+    router.check_route(&inner)?;
+    let (outbound, member) = inner.resolve_peer(index)?;
+    // A silent block chosen by a balancer never reaches the session tracker.
+    if ctx.watched
+        && let Some(exit) = member
+        && matches!(
+            outbound,
+            crate::route::Outbound::Block(crate::outbound::block::Block::Silent)
+        )
+        && let Some(tag) = inner.tag_of(exit)
+    {
+        clash_state::record_blocked(ctx, tag);
+    }
+    let mut info = DialInfo::default();
+    let conn = Box::pin(outbound.connect_peer(&ctx.destination, Some((ctx, &mut info)))).await?;
+    let tracker = track_route(router, inner, ctx, Decision::Outbound(index), member, info)?;
+    Ok((conn, tracker))
+}
+
+fn track_route(
+    router: &Router,
+    inner: Arc<RouterInner>,
+    ctx: &ConnContext,
+    decision: Decision,
+    member: Option<usize>,
+    info: DialInfo,
+) -> io::Result<clash_state::ConnHandle> {
+    let mut meta = clash_meta(ctx, &inner, decision, member);
+    meta.peer = info.peer;
+    let tracker = clash_state::ConnHandle::open_with_cleanup(meta, None, info.blocked);
+    // Register first: a concurrent reload must either see this session or fail this check.
+    router.check_route(&inner)?;
+    Ok(tracker)
+}
+
+async fn serve_dns(
+    mut client: ClientConn,
+    ctx: &ConnContext,
+    router: &Router,
+    inner: Arc<RouterInner>,
+) -> io::Result<()> {
+    let tracker = track_route(
+        router,
+        inner,
+        ctx,
+        Decision::HijackDns,
+        None,
+        DialInfo::default(),
+    )?;
+    client.established().await?;
+    tracker.add_upload(ctx.sniff_prefix.len() as u64);
+    let mut counted = Counted {
+        inner: &mut client,
+        tracker: &tracker,
+    };
+    tokio::select! {
+        biased;
+        _ = tracker.wait_closed() => Err(closed_by_api()),
+        _ = tracker.inactive(tracker.limits.idle) => Ok(()),
+        result = hijack_dns(&mut counted, ctx) => result,
     }
 }
 
