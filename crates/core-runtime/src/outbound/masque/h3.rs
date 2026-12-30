@@ -15,7 +15,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
 use super::connectip::{
@@ -558,7 +559,10 @@ async fn datagram_loop(
 /// Consume capsules from the request stream: address assignments and server
 /// route advertisements update the policy; an address request or an unknown
 /// capsule type tears the tunnel down (reference `readFromStream`).
-async fn capsule_loop(reader: &mut FrameReader, state: &TunnelState) -> io::Result<()> {
+async fn capsule_loop(
+    reader: &mut FrameReader<quinn::RecvStream>,
+    state: &TunnelState,
+) -> io::Result<()> {
     let mut buf = Vec::new();
     while let Some((frame_type, payload)) = reader.next().await? {
         if frame_type != FRAME_DATA {
@@ -667,15 +671,15 @@ fn parse_connect_uri(uri: &str) -> io::Result<ConnectUri> {
 /// Buffered HTTP/3 frame reader over a quinn stream: type varint, length
 /// varint, payload. HTTP/3 has no continuation frames, so a frame payload is
 /// read whole; the length is capped by the negotiated stream window.
-struct FrameReader {
-    stream: quinn::RecvStream,
+struct FrameReader<R> {
+    stream: R,
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
 }
 
-impl FrameReader {
-    fn new(stream: quinn::RecvStream) -> Self {
+impl<R: AsyncRead + Unpin> FrameReader<R> {
+    fn new(stream: R) -> Self {
         FrameReader {
             stream,
             buf: Vec::with_capacity(8192),
@@ -688,16 +692,12 @@ impl FrameReader {
         if self.eof {
             return Ok(());
         }
-        let mut chunk = [0u8; 16 * 1024];
-        match self.stream.read(&mut chunk).await {
-            Ok(Some(n)) => {
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-            Ok(None) => self.eof = true,
-            Err(e) => {
-                return Err(io::Error::other(format!("masque h3: stream read: {e}")));
-            }
-        }
+        let n = self
+            .stream
+            .read_buf(&mut (&mut self.buf).limit(16 * 1024))
+            .await
+            .map_err(|e| io::Error::other(format!("masque h3: stream read: {e}")))?;
+        self.eof = n == 0;
         Ok(())
     }
 

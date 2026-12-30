@@ -19,7 +19,7 @@ mod huffman;
 mod p256;
 mod profile;
 mod qpack;
-pub(crate) mod stack;
+mod stack;
 mod static_tables;
 mod tls;
 
@@ -289,20 +289,20 @@ fn fold_legacy(mut obj: Map<String, Value>, at: &str) -> anyhow::Result<Map<Stri
     Ok(obj)
 }
 
-fn parse_masque_prefix(raw: &str, at: &str) -> anyhow::Result<IpCidr> {
-    let full = if raw.contains('/') {
-        raw.to_string()
-    } else if raw.contains(':') {
-        format!("{raw}/128")
-    } else {
-        format!("{raw}/32")
-    };
-    full.parse::<IpCidr>()
-        .map_err(|_| anyhow::anyhow!("{at}: parse ip: invalid prefix {full:?}"))
+pub(crate) fn parse_prefix(raw: &str, at: &str) -> anyhow::Result<IpCidr> {
+    if raw.contains('/') {
+        return raw
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{at}: invalid prefix"));
+    }
+    let ip = raw
+        .parse::<IpAddr>()
+        .map_err(|_| anyhow::anyhow!("{at}: invalid IP address"))?;
+    Ok(IpCidr::new(ip.into(), if ip.is_ipv4() { 32 } else { 128 }))
 }
 
 impl Masque {
-    pub fn build(obj: &Map<String, Value>, at: &str) -> anyhow::Result<Self> {
+    pub fn build(obj: &Map<String, Value>, at: &str) -> anyhow::Result<Arc<Self>> {
         let profile_name = get_str(obj, "profile");
         let profile = parse_profile(profile_name).map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
 
@@ -362,7 +362,7 @@ impl Masque {
             anyhow::bail!("{at}: masque: at least one of ip/ipv6 is required");
         }
         let (local_addr, local_cidr) = if !ip_raw.is_empty() {
-            let cidr = parse_masque_prefix(ip_raw, at)?;
+            let cidr = parse_prefix(ip_raw, at)?;
             match cidr.address() {
                 IpAddress::Ipv4(ip) => (Some(ip), Some(cidr)),
                 _ => anyhow::bail!("{at}: invalid ipv4 prefix in `ip`"),
@@ -371,7 +371,7 @@ impl Masque {
             (None, None)
         };
         let (local_addr_v6, local_cidr_v6) = if !ipv6_raw.is_empty() {
-            let cidr = parse_masque_prefix(ipv6_raw, at)?;
+            let cidr = parse_prefix(ipv6_raw, at)?;
             match cidr.address() {
                 IpAddress::Ipv6(ip) => (Some(ip), Some(cidr)),
                 _ => anyhow::bail!("{at}: invalid ipv6 prefix in `ipv6`"),
@@ -408,7 +408,7 @@ impl Masque {
             }
         }
 
-        Ok(Self {
+        Ok(Arc::new(Self {
             cfg: Arc::new(MasqueCfg {
                 tag: at.to_string(),
                 server,
@@ -432,7 +432,7 @@ impl Masque {
             }),
             shared: AsyncMutex::new(None),
             auto_net: AtomicU8::new(AUTO_H3),
-        })
+        }))
     }
 
     fn make_tls(cfg: &MasqueCfg) -> io::Result<MasqueTls> {
@@ -516,7 +516,7 @@ impl Masque {
                         "masque[{}]: h3 tunnel established to {}:{}",
                         self.cfg.tag, self.cfg.server.0, self.cfg.server.1
                     ));
-                    Ok(Leg::H3(conn))
+                    Ok(Leg::H3(Box::new(conn)))
                 }
                 Err(e) => {
                     logging::warn(format_args!(
@@ -560,7 +560,7 @@ impl Masque {
                             "masque[{}]: h3 tunnel established to {}:{}",
                             cfg.tag, cfg.server.0, cfg.server.1
                         ));
-                        return Ok(Leg::H3(conn));
+                        return Ok(Leg::H3(Box::new(conn)));
                     }
                     Some(Err(e)) => {
                         h3_err = Some(e.to_string());
@@ -618,7 +618,7 @@ impl Masque {
                                 "masque[{}]: h3 tunnel established to {}:{}",
                                 cfg.tag, cfg.server.0, cfg.server.1
                             ));
-                            return Ok(Leg::H3(conn));
+                            return Ok(Leg::H3(Box::new(conn)));
                         }
                         Some(Err(e)) => h3_err = Some(e.to_string()),
                         None => h3_err = Some("h3 leg task exited".to_string()),
@@ -692,8 +692,8 @@ impl Masque {
             .map_err(|_| io::Error::other("masque: stack task stopped"))?;
 
         // caller → stack: forward reads as TCP data chunks.
-        let cmd_tx = Arc::clone(&shared).cmd_tx.clone();
-        tokio::spawn(async move {
+        let cmd_tx = shared.cmd_tx.clone();
+        let upload = tokio::spawn(async move {
             let mut read = caller_read;
             let mut buf = vec![0u8; SCRATCH_BUF];
             loop {
@@ -732,6 +732,8 @@ impl Masque {
                 }
                 let _ = write.flush().await;
             }
+            // The stack dropped this connection. Release both duplex halves to deliver EOF.
+            upload.abort();
         });
 
         match tokio::time::timeout(CONNECT_TIMEOUT, resp_rx).await {
@@ -745,15 +747,11 @@ impl Masque {
         }
     }
 
-    pub async fn connect_udp(&self, target: &Target) -> io::Result<UdpSocket> {
-        if !self.cfg.allow_udp {
-            return Err(io::Error::other(
-                "masque: udp network is not allowed by network_list",
-            ));
-        }
-        let dst = resolve_target(target).await?;
+    async fn udp_session(
+        &self,
+        dst: SocketAddr,
+    ) -> io::Result<(Arc<MasqueShared>, u16, mpsc::Receiver<Vec<u8>>)> {
         let shared = self.shared().await?;
-        let (local, peer) = udp_loopback_pair().await?;
         let (resp_tx, resp_rx) = oneshot::channel();
         shared
             .cmd_tx
@@ -763,8 +761,7 @@ impl Masque {
             })
             .await
             .map_err(|_| io::Error::other("masque: stack task stopped"))?;
-        let (port, mut replies) = match tokio::time::timeout(Duration::from_secs(10), resp_rx).await
-        {
+        let (port, replies) = match tokio::time::timeout(Duration::from_secs(10), resp_rx).await {
             Ok(Ok(Ok(v))) => v,
             Ok(Ok(Err(e))) => return Err(io::Error::other(format!("masque: {e}"))),
             Ok(Err(_)) => return Err(io::Error::other("masque: stack task stopped")),
@@ -775,73 +772,60 @@ impl Masque {
                 ));
             }
         };
+        Ok((shared, port, replies))
+    }
 
-        let peer = Arc::new(peer);
-        let cmd_tx = shared.cmd_tx.clone();
-        let udp_timeout = self.cfg.udp_timeout;
-
-        let last_activity = Arc::new(portable_atomic::AtomicU64::new(
-            crate::inbound::udp::now_ms(),
-        ));
-        let last_act_rx = Arc::clone(&last_activity);
-        let last_act_tx = Arc::clone(&last_activity);
-
-        // replies: stack → session channel → loopback peer socket.
-        {
-            let peer = Arc::clone(&peer);
-            tokio::spawn(async move {
-                while let Some(bytes) = replies.recv().await {
-                    last_act_rx.store(
-                        crate::inbound::udp::now_ms(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    if peer.send(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-            });
+    pub async fn connect_udp(self: &Arc<Self>, target: &Target) -> io::Result<UdpSocket> {
+        if !self.cfg.allow_udp {
+            return Err(io::Error::other(
+                "masque: udp network is not allowed by network_list",
+            ));
         }
-
-        // sends: loopback peer socket → stack (mirrors the hysteria2 bridge).
+        let dst = resolve_target(target).await?;
+        let (local, peer) = udp_loopback_pair().await?;
+        let (mut shared, mut port, mut replies) = self.udp_session(dst).await?;
+        let outbound = Arc::downgrade(self);
+        let udp_timeout = self.cfg.udp_timeout;
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65_535];
-            let check_interval = udp_timeout.min(Duration::from_secs(5));
             loop {
-                match tokio::time::timeout(check_interval, peer.recv(&mut buf)).await {
-                    Ok(Ok(n)) => {
-                        last_act_tx.store(
-                            crate::inbound::udp::now_ms(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        if cmd_tx
-                            .send(Cmd::UdpSend {
-                                port,
-                                bytes: buf[..n].to_vec(),
-                            })
-                            .await
-                            .is_err()
-                        {
+                tokio::select! {
+                    received = peer.recv(&mut buf) => {
+                        let Ok(n) = received else { break };
+                        let packet = Cmd::UdpSend { port, bytes: buf[..n].to_vec() };
+                        let Err(mpsc::error::SendError(Cmd::UdpSend { bytes, .. })) =
+                            shared.cmd_tx.send(packet).await
+                        else {
+                            continue;
+                        };
+                        // Only retry a datagram the old stack never accepted.
+                        let Some(masque) = outbound.upgrade() else { break };
+                        let Ok(Ok(session)) =
+                            tokio::time::timeout(CONNECT_TIMEOUT, masque.udp_session(dst)).await
+                        else {
+                            break;
+                        };
+                        (shared, port, replies) = session;
+                        if shared.cmd_tx.send(Cmd::UdpSend { port, bytes }).await.is_err() {
                             break;
                         }
                     }
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        let elapsed = crate::inbound::udp::now_ms()
-                            .saturating_sub(last_act_tx.load(std::sync::atomic::Ordering::Relaxed));
-                        if elapsed >= udp_timeout.as_millis() as u64 {
+                    Some(bytes) = replies.recv() => {
+                        if peer.send(&bytes).await.is_err() {
                             break;
                         }
                     }
+                    _ = tokio::time::sleep(udp_timeout) => break,
                 }
             }
-            let _ = cmd_tx.send(Cmd::UdpClose { port }).await;
+            let _ = shared.cmd_tx.send(Cmd::UdpClose { port }).await;
         });
 
         Ok(local)
     }
 }
 
-pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr> {
+async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
@@ -862,7 +846,7 @@ pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr
         .ok_or_else(|| io::Error::other(format!("no address for {host}")))
 }
 
-pub(crate) async fn resolve_target(target: &Target) -> io::Result<SocketAddr> {
+async fn resolve_target(target: &Target) -> io::Result<SocketAddr> {
     match target {
         Target::Ip(addr) => Ok(*addr),
         Target::Domain(host, port) => resolve_host(host, *port).await,

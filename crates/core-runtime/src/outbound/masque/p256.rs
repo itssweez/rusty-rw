@@ -453,7 +453,7 @@ pub(crate) fn sec1_scalar(der: &[u8]) -> Result<Vec<u8>, ()> {
 
 /// Extract the raw EC point (04||X||Y) from a PKIX (RFC 5280 SPKI) public key
 /// `SEQUENCE { SEQ { OID ecPublicKey, OID curve }, BIT STRING point }`.
-pub(crate) fn pkix_point(der: &[u8]) -> Result<Vec<u8>, ()> {
+pub(crate) fn pkix_point(der: &[u8]) -> Result<&[u8], ()> {
     let (t, spki_content, _) = tlv(der, 0)?;
     if t != 0x30 {
         return Err(());
@@ -463,43 +463,7 @@ pub(crate) fn pkix_point(der: &[u8]) -> Result<Vec<u8>, ()> {
     if t != 0x03 || bit.first() != Some(&0) {
         return Err(());
     }
-    Ok(bit[1..].to_vec())
-}
-
-/// Extract the raw EC point (04||X||Y) from a certificate's SPKI.
-pub(crate) fn cert_spki_point(cert_der: &[u8]) -> Result<Vec<u8>, ()> {
-    let (t, cert, _) = tlv(cert_der, 0)?;
-    if t != 0x30 {
-        return Err(());
-    }
-    let (t, tbs, _) = tlv(cert, 0)?;
-    if t != 0x30 {
-        return Err(());
-    }
-    let mut pos = 0;
-    let (tag0, _, n0) = tlv(tbs, pos)?;
-    if tag0 == 0xa0 {
-        pos = n0;
-    }
-    let mut spki = None;
-    for idx in 0..6 {
-        let (tag, _, n) = tlv(tbs, pos)?;
-        if idx == 5 && tag == 0x30 {
-            spki = Some(&tbs[pos..n]);
-        }
-        pos = n;
-    }
-    let spki = spki.ok_or(())?;
-    let (t, spki_content, _) = tlv(spki, 0)?;
-    if t != 0x30 {
-        return Err(());
-    }
-    let (_, _, n_alg) = tlv(spki_content, 0)?;
-    let (t, bit, _) = tlv(spki_content, n_alg)?;
-    if t != 0x03 || bit.first() != Some(&0) {
-        return Err(());
-    }
-    Ok(bit[1..].to_vec())
+    Ok(&bit[1..])
 }
 
 // --- group-order (mod n) arithmetic for ECDSA signatures -------------------

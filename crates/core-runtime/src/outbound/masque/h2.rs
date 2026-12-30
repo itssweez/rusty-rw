@@ -60,6 +60,12 @@ impl H2Conn {
             .connect(name, tcp)
             .await
             .map_err(|e| io::Error::other(format!("masque h2: tls handshake: {e}")))?;
+        // WARP permits an absent ALPN response, but never another protocol.
+        match stream.get_ref().1.alpn_protocol() {
+            Some(b"h2") => {}
+            None if profile.pin_public_key => {}
+            _ => return Err(io::Error::other("masque h2: server did not negotiate h2")),
+        }
 
         let mut connection = h2::client::Builder::new();
         connection.initial_window_size(H2_INITIAL_WINDOW);
@@ -76,7 +82,7 @@ impl H2Conn {
             .await
             .map_err(|e| io::Error::other(format!("masque h2: h2 ready: {e}")))?;
 
-        // Plain CONNECT: authority-form URI, no :scheme/:path/:protocol.
+        // WARP uses plain CONNECT without Capsule-Protocol on h2.
         let authority: http::uri::Authority = request
             .authority
             .parse()
@@ -84,7 +90,6 @@ impl H2Conn {
         let mut builder = http::Request::builder()
             .method("CONNECT")
             .uri(http::Uri::from(authority))
-            .header("capsule-protocol", "?1")
             // The official WARP client sends an empty User-Agent.
             .header("user-agent", "");
         if !profile.h2_connect_proto.is_empty() {

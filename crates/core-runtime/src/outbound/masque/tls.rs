@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_tls::rustls;
+use core_tls::verify::{PinVerifier, WebpkiVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
 
 use super::p256;
@@ -37,7 +38,7 @@ pub(crate) struct MasqueTls {
     server_name: String,
     disable_sni: bool,
     insecure: bool,
-    pinned_point: Option<Vec<u8>>,
+    pin: Option<[u8; 32]>,
     client_cert: Option<CertificateDer<'static>>,
     client_key: Option<Vec<u8>>,
     ca_certs: Vec<CertificateDer<'static>>,
@@ -82,9 +83,9 @@ impl MasqueTls {
             }
         };
 
-        let pinned_point =
+        let pin =
             if profile.pin_public_key && !insecure {
-                Some(keys.point.clone().ok_or_else(|| {
+                Some(keys.pin.ok_or_else(|| {
                     anyhow::anyhow!("{at}: masque: public key required for pinning")
                 })?)
             } else {
@@ -122,7 +123,7 @@ impl MasqueTls {
             server_name,
             disable_sni,
             insecure,
-            pinned_point,
+            pin,
             client_cert,
             client_key,
             ca_certs,
@@ -152,9 +153,9 @@ impl MasqueTls {
             .map_err(|e| anyhow::anyhow!("QUIC initial suite: {e}"))
     }
 
-    /// TCP client config for the h2 leg (ALPN `h2`).
+    /// Xray's default TLS fingerprint always offers these protocols in this order.
     pub fn tcp_config(&self) -> anyhow::Result<rustls::ClientConfig> {
-        self.raw_config(&[b"h2"], false)
+        self.raw_config(&[b"h2", b"http/1.1"], false)
     }
 
     fn raw_config(&self, alpn: &[&[u8]], quic: bool) -> anyhow::Result<rustls::ClientConfig> {
@@ -170,12 +171,15 @@ impl MasqueTls {
             .map(|k| PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(k.clone())));
         let cert = self.client_cert.clone();
 
-        let mut config = if let Some(point) = &self.pinned_point {
+        let mut config = if let Some(pin) = self.pin {
+            let verifier = PinVerifier::new(
+                WebpkiVerifier::mozilla_roots()?.into_inner(),
+                Vec::new(),
+                vec![pin],
+            );
             let wants_cert = builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(PinVerifier {
-                    point: point.clone(),
-                }));
+                .with_custom_certificate_verifier(Arc::new(verifier));
             attach_client_auth(wants_cert, cert, key)?
         } else if self.insecure {
             let wants_cert = builder
@@ -231,66 +235,6 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
         _cert: &CertificateDer<'_>,
         _dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        SCHEMES.to_vec()
-    }
-}
-
-/// Pin a single EC public key: the endpoint is trusted iff some presented
-/// certificate carries exactly this key (Go `verifyPinnedCert`).
-#[derive(Debug)]
-struct PinVerifier {
-    point: Vec<u8>,
-}
-
-impl rustls::client::danger::ServerCertVerifier for PinVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let mut saw_cert = false;
-        for cert in std::iter::once(end_entity).chain(intermediates.iter()) {
-            saw_cert = true;
-            if p256::cert_spki_point(cert.as_ref()).ok().as_deref() == Some(&self.point[..]) {
-                return Ok(rustls::client::danger::ServerCertVerified::assertion());
-            }
-        }
-        if !saw_cert {
-            return Err(rustls::Error::General(
-                "masque: no peer certificate to pin".into(),
-            ));
-        }
-        Err(rustls::Error::General(
-            "masque: remote endpoint has a different public key than pinned".into(),
-        ))
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        // The certificate itself is pinned, so only the key holder can
-        // complete the handshake; the pin check above is what authenticates
-        // the endpoint (mirrors Go, where the TLS stack verifies the
-        // handshake signature against the presented leaf).
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 

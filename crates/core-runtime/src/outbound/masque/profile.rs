@@ -7,7 +7,9 @@
 //! endpoint is authenticated by public-key pinning instead of a certificate
 //! chain.
 
+use core_tls::rustls::pki_types::pem::{PemObject, SectionKind};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::outbound::shadowsocks::crypto::decode_base64_std;
 
@@ -68,14 +70,23 @@ pub(crate) fn parse_profile(name: &str) -> anyhow::Result<Profile> {
     }
 }
 
-/// Parsed `private_key` / `public_key` material (base64 DER: SEC 1 via
-/// `x509.ParseECPrivateKey`, PKIX via `x509.ParsePKIXPublicKey`).
+/// Parsed SEC 1 / PKCS #8 private key and PKIX public key.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MasqueKeys {
     /// EC private scalar, 32 bytes big-endian.
     pub scalar: Option<[u8; 32]>,
-    /// Uncompressed public point `04 || X || Y`.
-    pub point: Option<Vec<u8>>,
+    /// SHA-256 of the server's DER SubjectPublicKeyInfo.
+    pub pin: Option<[u8; 32]>,
+}
+
+fn decode_warp_key(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.starts_with("-----BEGIN ") {
+        let (_, der) = <(SectionKind, Vec<u8>)>::from_pem_slice(raw.as_bytes()).ok()?;
+        Some(der)
+    } else {
+        decode_base64_std(raw).ok()
+    }
 }
 
 pub(crate) fn parse_keys(
@@ -100,8 +111,8 @@ pub(crate) fn parse_keys(
 
     let mut keys = MasqueKeys::default();
     if let Some(raw) = priv_raw {
-        let der =
-            decode_base64_std(raw).map_err(|e| anyhow::anyhow!("{at}: parse private_key: {e}"))?;
+        let der = decode_warp_key(raw)
+            .ok_or_else(|| anyhow::anyhow!("{at}: parse private_key: invalid PEM or base64"))?;
         let scalar = p256::sec1_scalar(&der)
             .map_err(|_| anyhow::anyhow!("{at}: parse private_key: invalid EC private key"))?;
         if scalar.len() > 32 && scalar[..scalar.len() - 32].iter().any(|&b| b != 0) {
@@ -116,14 +127,14 @@ pub(crate) fn parse_keys(
         keys.scalar = Some(arr);
     }
     if let Some(raw) = pub_raw {
-        let der =
-            decode_base64_std(raw).map_err(|e| anyhow::anyhow!("{at}: parse public_key: {e}"))?;
+        let der = decode_warp_key(raw)
+            .ok_or_else(|| anyhow::anyhow!("{at}: parse public_key: invalid PEM or base64"))?;
         let point = p256::pkix_point(&der)
             .map_err(|_| anyhow::anyhow!("{at}: parse public_key: invalid PKIX public key"))?;
         if point.len() != 65 || point.first() != Some(&0x04) {
             anyhow::bail!("{at}: parse public_key: public_key is not an ECDSA key");
         }
-        keys.point = Some(point);
+        keys.pin = Some(Sha256::digest(der).into());
     }
     Ok(keys)
 }
