@@ -1,6 +1,6 @@
 //! hysteria2 outbound: shared lazy QUIC dial, HTTP/3 password auth, eager TCP
 //! request header with lazy-compatible response read, datagram UDP relay with
-//! fragmentation and two-socket salamander obfs (reference sing-quic client).
+//! fragmentation and optional Salamander framing.
 
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::finalmask::{UdpHop, udp_hop_layer};
 use crate::inbound::udp::DEFAULT_UDP_TIMEOUT;
 use crate::inbound::{AnyStream, Target, network_includes_tcp, network_includes_udp};
 use crate::logging;
+use crate::outbound::dial::DialOptions;
 use crate::outbound::proxy::server_endpoint;
 use crate::outbound::quic::{
-    CongestionKind, Defragger, HY2_MAX_UDP, MBPS_TO_BPS, POOL_MAX_CONNS, POOL_STREAMS_PER_CONN,
-    PoolLease, QuicStream, QuicTunnelDefaults, QuicTunnelOptions, SalamanderRelay, VarintReader,
-    bind_udp, bind_udp_loopback, dest_string, io_from_datagram, io_from_quinn,
-    pick_port_from_ranges, put_varint, random_padding, read_varint, resolve_host, spawn_hop_relay,
-    udp_loopback_pair,
+    CongestionKind, Defragger, GeckoRelay, HY2_MAX_UDP, HysteriaSocket, MBPS_TO_BPS,
+    POOL_MAX_CONNS, POOL_STREAMS_PER_CONN, PoolLease, QuicStream, QuicTunnelDefaults,
+    QuicTunnelOptions, VarintReader, bind_udp_loopback, dest_string, io_from_datagram,
+    io_from_quinn, put_varint, random_padding, read_varint, spawn_gecko_relay, udp_loopback_pair,
 };
 use crate::outbound::urltest::parse_duration;
 use crate::tls_client::TlsOptions;
@@ -29,30 +30,52 @@ pub(crate) const AUTH_STATUS_OK: u16 = 233;
 pub(crate) const FRAME_TCP_REQUEST: u64 = 0x401;
 pub(crate) const MAX_ADDRESS: usize = 2048;
 const MAX_MESSAGE: usize = 2048;
-const MAX_PADDING: usize = 4096;
+pub(crate) const MAX_PADDING: usize = 4096;
 const DEFAULT_HANDSHAKE: Duration = Duration::from_secs(15);
-const DEFAULT_CONNECT: Duration = Duration::from_secs(5);
 
 type H3SendRequest = h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>;
 
+struct Gecko {
+    password: Arc<[u8]>,
+    sizes: (usize, usize),
+}
+
 pub struct Hysteria2 {
+    pub(crate) dial: DialOptions,
+    pub(crate) source: Option<crate::dns::transport::IpPrefix>,
     server: String,
     port: u16,
-    server_port_ranges: Vec<(u16, u16)>,
-    hop_interval: Duration,
-    hop_interval_max: Option<Duration>,
+    hop: Option<Arc<UdpHop>>,
     password: String,
     receive_bps: u64,
-    send_bps: u64,
+    congestion: CongestionKind,
     want_tcp: bool,
     want_udp: bool,
-    obfs_password: Option<Vec<u8>>,
+    mask: Option<Arc<crate::finalmask::DatagramMask>>,
     /// `obfs.type: gecko` adds a fragmentation layer on top of salamander
-    gecko: Option<(usize, usize)>,
+    gecko: Option<Gecko>,
     quic: QuicTunnelOptions,
     tls: TlsOptions,
-    connect_timeout: Duration,
     shared: tokio::sync::Mutex<Vec<Arc<Hy2Shared>>>,
+}
+
+pub(crate) fn quic_options(
+    obj: &serde_json::Map<String, Value>,
+    at: &str,
+) -> anyhow::Result<(QuicTunnelOptions, CongestionKind)> {
+    let options = obj
+        .get("quic_params")
+        .and_then(Value::as_object)
+        .unwrap_or(obj);
+    let congestion = if options.get("congestion").is_some_and(|v| v == "reno") {
+        CongestionKind::NewReno
+    } else {
+        CongestionKind::Bbr
+    };
+    Ok((
+        QuicTunnelOptions::parse(options, at, QuicTunnelDefaults::hysteria2())?,
+        congestion,
+    ))
 }
 
 impl Hysteria2 {
@@ -66,9 +89,18 @@ impl Hysteria2 {
             anyhow::bail!("{at}: realm is not implemented yet");
         }
 
-        let mut gecko_sizes = None;
-        let obfs_password = match obj.get("obfs") {
-            None | Some(Value::Null) => None,
+        let mut gecko = None;
+        let mut mask = None;
+        match obj.get("obfs") {
+            None | Some(Value::Null) => {}
+            Some(layers @ Value::Array(_)) => {
+                mask = Some(Arc::new(crate::finalmask::DatagramMask::parse(
+                    layers,
+                    false,
+                    crate::finalmask::MaskTransport::Hysteria,
+                    at,
+                )?));
+            }
             Some(Value::Object(m)) => {
                 let ty = m.get("type").and_then(Value::as_str).unwrap_or("");
                 match ty {
@@ -77,29 +109,33 @@ impl Hysteria2 {
                         if pw.is_empty() {
                             anyhow::bail!("{at}: missing obfs password");
                         }
-                        Some(pw.as_bytes().to_vec())
+                        mask = Some(Arc::new(crate::finalmask::DatagramMask::salamander(
+                            pw.as_bytes().into(),
+                        )));
                     }
                     "gecko" => {
                         let pw = m.get("password").and_then(Value::as_str).unwrap_or("");
                         if pw.is_empty() {
                             anyhow::bail!("{at}: missing obfs password");
                         }
-                        gecko_sizes = Some((
+                        let (min, max) = (
                             m.get("min_packet_size")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as usize,
                             m.get("max_packet_size")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0) as usize,
-                        ));
+                        );
                         // the reference rejects the range before dialling
-                        let (min, max) = gecko_sizes.expect("gecko sizes");
                         let max = if max == 0 { 1200 } else { max };
                         let min = if min == 0 { 512 } else { min };
                         if min > max || max > 2048 {
                             anyhow::bail!("{at}: gecko packet size range {min}-{max} is invalid");
                         }
-                        Some(pw.as_bytes().to_vec())
+                        gecko = Some(Gecko {
+                            password: pw.as_bytes().into(),
+                            sizes: (min, max),
+                        });
                     }
                     other => anyhow::bail!("{at}: unknown obfs type: {other}"),
                 }
@@ -188,64 +224,90 @@ impl Hysteria2 {
 
         let tls = TlsOptions::from_outbound(obj, &server, at)?
             .ok_or_else(|| anyhow::anyhow!("{at}: TLS is required for hysteria2"))?;
-        let quic = QuicTunnelOptions::parse(obj, at, QuicTunnelDefaults::hysteria2())?;
-        let connect_timeout = parse_duration(
-            obj.get("connect_timeout"),
-            DEFAULT_CONNECT,
-            &format!("{at}.connect_timeout"),
-        )?;
+        let (quic, congestion) = quic_options(obj, at)?;
+        let dial = DialOptions::parse(obj)?;
+        if mask.as_ref().is_some_and(|m| m.realm.is_some()) {
+            anyhow::ensure!(
+                dial.detour.is_none() && server_port_ranges.is_empty(),
+                "{at}: realm requires a direct connection without UDP hopping"
+            );
+        }
 
         Ok(Self {
+            dial,
+            source: None,
             server,
             port,
-            server_port_ranges,
-            hop_interval,
-            hop_interval_max,
+            hop: (!server_port_ranges.is_empty()).then(|| {
+                Arc::new(UdpHop::ports(
+                    server_port_ranges,
+                    hop_interval,
+                    hop_interval_max,
+                ))
+            }),
             password,
             receive_bps,
-            send_bps,
+            congestion: if send_bps > 0 {
+                CongestionKind::Brutal((send_bps / 8).max(1))
+            } else {
+                congestion
+            },
             want_tcp: network_includes_tcp(obj),
             want_udp: network_includes_udp(obj),
-            obfs_password,
-            gecko: gecko_sizes,
+            mask,
+            gecko,
             quic,
             tls,
-            connect_timeout,
             shared: tokio::sync::Mutex::new(Vec::new()),
         })
     }
 
-    fn pick_port(&self) -> u16 {
-        if self.server_port_ranges.is_empty() {
-            self.port
+    pub(crate) fn set_udp_hop(&mut self, mask: &Value, at: &str) -> anyhow::Result<()> {
+        use crate::outbound::transport::xmux::IntRange;
+
+        let hop = if let Some((i, layer)) = udp_hop_layer(mask) {
+            UdpHop::parse(
+                &layer["settings"],
+                self.source,
+                &format!("{at}.udp[{i}].settings"),
+            )?
+        } else if let Some(hop) = mask["quicParams"].get("udpHop") {
+            let at = format!("{at}.quicParams.udpHop");
+            crate::panel::fields(hop, &["ports", "interval"], &at)?;
+            let ports = crate::route::panel::ranges(&hop["ports"], &format!("{at}.ports"))?;
+            let interval = &hop["interval"];
+            let IntRange(min, max) = if interval.is_null() || interval == 0 {
+                IntRange(30, 30)
+            } else {
+                anyhow::ensure!(interval.is_u64() || interval.is_string(), "{at}.interval");
+                IntRange::parse(interval, &at).map_err(|_| anyhow::anyhow!("{at}.interval"))?
+            };
+            anyhow::ensure!(min >= 5 && max <= i32::MAX as u64, "{at}.interval");
+            UdpHop::ports(
+                ports,
+                Duration::from_secs(min),
+                (max > min).then(|| Duration::from_secs(max)),
+            )
         } else {
-            pick_port_from_ranges(&self.server_port_ranges)
-        }
+            return Ok(());
+        };
+        anyhow::ensure!(
+            self.dial.detour.is_none(),
+            "{at}: requires a direct connection"
+        );
+        self.hop = Some(Arc::new(hop));
+        Ok(())
     }
 
-    fn next_hop_interval(&self) -> Duration {
-        match self.hop_interval_max {
-            Some(max) if max > self.hop_interval => {
-                let range_ms = (max - self.hop_interval).as_millis() as u64;
-                if range_ms > 0 {
-                    let mut b = [0u8; 8];
-                    let _ = getrandom::fill(&mut b);
-                    let add_ms = u64::from_le_bytes(b) % range_ms;
-                    self.hop_interval + Duration::from_millis(add_ms)
-                } else {
-                    self.hop_interval
-                }
-            }
-            _ => self.hop_interval,
-        }
+    fn pick_port(&self) -> u16 {
+        self.hop
+            .as_ref()
+            .map_or(self.port, |h| h.initial_port(self.port))
     }
 
     async fn shared(&self) -> io::Result<Arc<Hy2Shared>> {
         let mut pool = self.shared.lock().await;
-        let now = std::time::Instant::now();
-        pool.retain(|s| {
-            s.conn.close_reason().is_none() && s.hop_deadline.is_none_or(|dl| now < dl)
-        });
+        pool.retain(|s| s.conn.close_reason().is_none());
         let best = pool
             .iter()
             .enumerate()
@@ -269,63 +331,84 @@ impl Hysteria2 {
 
     async fn dial(&self) -> io::Result<Arc<Hy2Shared>> {
         let port = self.pick_port();
-        let addr = resolve_host(&self.server, port).await?;
-        let need_relay = !self.server_port_ranges.is_empty() || self.obfs_password.is_some();
-        let sock = if need_relay {
-            bind_udp_loopback(addr.is_ipv4())?
+        let (addr, sock) = if let Some(realm) = self.mask.as_ref().and_then(|m| m.realm.as_ref()) {
+            let (socket, peer) = realm
+                .dial(&self.dial, self.source.map(|prefix| prefix.random_addr()))
+                .await?;
+            (peer, socket.into_std()?)
+        } else if self.dial.detour.is_some() {
+            let hop = self
+                .dial
+                .hop
+                .as_ref()
+                .ok_or_else(|| io::Error::other("unresolved Hysteria hop"))?;
+            let target = self.dial.proxy_target(&self.server, port).await?;
+            let socket = hop.connect_udp(&target).await?;
+            (socket.peer_addr()?, socket.into_std()?)
         } else {
-            bind_udp(addr)?
+            let addr = match self.hop.as_ref().and_then(|h| h.initial_ip()) {
+                Some(ip) => std::net::SocketAddr::new(ip, port),
+                None => self.dial.resolve_first(&self.server, port).await?,
+            };
+            let sock = if self.gecko.is_some() {
+                bind_udp_loopback(addr.is_ipv4())?
+            } else {
+                HysteriaSocket::bind(
+                    addr,
+                    &self.dial,
+                    self.hop.as_deref(),
+                    self.source.map(|prefix| prefix.random_addr()),
+                )?
+            };
+            (addr, sock)
         };
-        let congestion = if self.send_bps > 0 {
-            CongestionKind::Brutal((self.send_bps / 8).max(1))
+        let (mut ep_config, transport) =
+            self.quic
+                .build_configs(self.congestion, None, self.want_udp);
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| io::Error::other("hysteria2: no quinn runtime"))?;
+        let relay = if let Some(gecko) = &self.gecko {
+            Some(
+                spawn_gecko_relay(
+                    addr,
+                    &self.dial,
+                    self.hop.clone(),
+                    Arc::clone(&gecko.password),
+                    sock.local_addr()?,
+                    gecko.sizes,
+                )
+                .await
+                .map_err(|e| io::Error::other(format!("hysteria2: relay: {e}")))?,
+            )
         } else {
-            CongestionKind::Bbr
+            None
         };
-        let (ep_config, transport) = self.quic.build_configs(congestion, None, self.want_udp);
-        let mut endpoint = quinn::Endpoint::new(
-            ep_config,
-            None,
-            sock,
-            quinn::default_runtime()
-                .ok_or_else(|| io::Error::other("hysteria2: no quinn runtime"))?,
-        )?;
+        let hop = self
+            .hop
+            .as_ref()
+            .filter(|_| relay.is_none())
+            .map(|h| (addr, Arc::clone(h), &self.dial));
+        let sock =
+            HysteriaSocket::wrap(sock, &runtime, &mut ep_config, self.mask.clone(), hop, None)?;
+        let mut endpoint =
+            quinn::Endpoint::new_with_abstract_socket(ep_config, None, sock, runtime)?;
         let quic_tls = self.tls.quic_config(&[b"h3"])?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_tls));
         client_config.transport_config(Arc::new(transport));
         endpoint.set_default_client_config(client_config);
 
-        let relay = if need_relay {
-            let hop_interval = (!self.server_port_ranges.is_empty()).then_some(self.hop_interval);
-            let relay = spawn_hop_relay(
-                addr.ip(),
-                self.server_port_ranges.clone(),
-                port,
-                hop_interval,
-                self.hop_interval_max,
-                self.obfs_password.clone(),
-                self.gecko,
-                endpoint.local_addr()?,
-            )
-            .await
-            .map_err(|e| io::Error::other(format!("hysteria2: relay: {e}")))?;
-            Some(relay)
-        } else {
-            None
-        };
         let target = relay.as_ref().map(|r| r.local).unwrap_or(addr);
 
         let connecting = endpoint
             .connect(target, self.tls.server_name())
             .map_err(|e| io::Error::other(format!("hysteria2: {e}")))?;
-        let conn = tokio::time::timeout(self.connect_timeout, connecting)
+        let timeout = self.dial.connect_timeout();
+        let conn = tokio::time::timeout(timeout, connecting)
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!(
-                        "hysteria2: connect timeout after {:?}",
-                        self.connect_timeout
-                    ),
+                    format!("hysteria2: connect timeout after {timeout:?}"),
                 )
             })?
             .map_err(|e| io::Error::other(format!("hysteria2: {e}")))?;
@@ -351,19 +434,12 @@ impl Hysteria2 {
         };
 
         let udp_enabled = server_udp && self.want_udp;
-        let hop_deadline = if !self.server_port_ranges.is_empty() {
-            Some(std::time::Instant::now() + self.next_hop_interval())
-        } else {
-            None
-        };
-
         Ok(Arc::new(Hy2Shared {
             endpoint,
             conn,
             _send_request: send_request,
             _h3_driver: driver,
             _relay: relay,
-            hop_deadline,
             udp_enabled,
             next_session: AtomicU32::new(0),
             sessions: std::sync::Mutex::new(HashMap::new()),
@@ -491,8 +567,7 @@ struct Hy2Shared {
     conn: quinn::Connection,
     _send_request: H3SendRequest,
     _h3_driver: tokio::task::JoinHandle<()>,
-    _relay: Option<SalamanderRelay>,
-    hop_deadline: Option<std::time::Instant>,
+    _relay: Option<GeckoRelay>,
     udp_enabled: bool,
     next_session: AtomicU32,
     sessions: std::sync::Mutex<HashMap<u32, Arc<UdpSession>>>,

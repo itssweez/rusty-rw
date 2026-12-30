@@ -1,10 +1,13 @@
-//! Shared QUIC plumbing for hysteria2 / tuic: transport options, endpoint
+//! Shared QUIC plumbing for hysteria2: transport options, endpoint
 //! construction without ring-gated helpers, salamander obfs relay, varint and
-//! sing address codecs, padding, and a stream duplex adapter.
+//! address formatting, padding, and a stream duplex adapter.
+
+mod socket;
+pub(crate) use socket::HysteriaSocket;
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,10 +16,11 @@ use std::time::{Duration, Instant};
 
 use quinn::VarInt;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::inbound::Target;
 use crate::logging;
+use crate::outbound::dial::DialOptions;
 use crate::outbound::shadowsocks::crypto::random_bytes;
 use crate::outbound::urltest::parse_duration;
 
@@ -24,8 +28,6 @@ use crate::outbound::urltest::parse_duration;
 pub(crate) const MBPS_TO_BPS: u64 = 125_000;
 /// Reference `protocol.MaxUDPSize` (hy2).
 pub(crate) const HY2_MAX_UDP: usize = 4096;
-/// TUIC max datagram payload (0xffff).
-pub(crate) const TUIC_MAX_UDP: usize = 0xffff;
 
 const PADDING_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
@@ -63,7 +65,6 @@ impl Drop for PoolLease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CongestionKind {
     Bbr,
-    Cubic,
     NewReno,
     Brutal(u64), // bytes per second
 }
@@ -204,7 +205,6 @@ impl QuicTunnelOptions {
         transport.ack_frequency_config(Some(ack));
         transport.congestion_controller_factory(match congestion {
             CongestionKind::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
-            CongestionKind::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
             CongestionKind::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
             CongestionKind::Brutal(bps) => Arc::new(BrutalConfig::new(bps)),
         });
@@ -212,7 +212,7 @@ impl QuicTunnelOptions {
     }
 }
 
-/// Per-protocol QUIC defaults (reference hysteria / tuic clients).
+/// QUIC defaults for the hysteria2 client.
 pub(crate) struct QuicTunnelDefaults {
     pub idle_timeout: Duration,
     pub keep_alive_period: Duration,
@@ -231,25 +231,6 @@ impl QuicTunnelDefaults {
             keep_alive_period: Duration::from_secs(10),
             stream_receive_window: Some(8 * 1024 * 1024),
             connection_receive_window: Some(20 * 1024 * 1024),
-            max_concurrent_streams: None,
-            initial_packet_size: None,
-            disable_path_mtu_discovery: false,
-        }
-    }
-
-    /// tuic: idle 30s, no keepalive unless set, cubic, uni 1<<60.
-    ///
-    /// The receive windows stay at quinn's defaults. Raising them to hysteria2's
-    /// 8 MiB / 20 MiB was tried and measured worse: one stream got faster, and
-    /// eight got slower (0.88x -> 0.73x of the reference, CPU 1.15x -> 1.37x).
-    /// A bigger credit means a bigger burst, and on the two cores this runs on the
-    /// burst arrives as reordering and scheduler work rather than throughput.
-    pub fn tuic() -> Self {
-        Self {
-            idle_timeout: Duration::from_secs(30),
-            keep_alive_period: Duration::ZERO,
-            stream_receive_window: None,
-            connection_receive_window: None,
             max_concurrent_streams: None,
             initial_packet_size: None,
             disable_path_mtu_discovery: false,
@@ -352,128 +333,6 @@ pub(crate) fn dest_string(target: &Target) -> String {
     }
 }
 
-/// sing `AddressSerializer` family bytes for tuic.
-pub(crate) fn sing_addr_port_len(target: &Target) -> usize {
-    match target {
-        Target::Ip(SocketAddr::V4(_)) => 1 + 4 + 2,
-        Target::Ip(SocketAddr::V6(_)) => 1 + 16 + 2,
-        Target::Domain(h, _) => 1 + 1 + h.len() + 2,
-    }
-}
-
-/// Encode a valid address+port (tuic `WriteAddrPort`).
-pub(crate) fn put_sing_addr_port(out: &mut Vec<u8>, target: &Target) {
-    match target {
-        Target::Ip(SocketAddr::V4(a)) => {
-            out.push(0x01);
-            out.extend_from_slice(&a.ip().octets());
-            out.extend_from_slice(&a.port().to_be_bytes());
-        }
-        Target::Ip(SocketAddr::V6(a)) => {
-            out.push(0x02);
-            out.extend_from_slice(&a.ip().octets());
-            out.extend_from_slice(&a.port().to_be_bytes());
-        }
-        Target::Domain(h, p) => {
-            out.push(0x00);
-            out.push(h.len() as u8);
-            out.extend_from_slice(h.as_bytes());
-            out.extend_from_slice(&p.to_be_bytes());
-        }
-    }
-}
-
-/// Empty address (tuic continuation fragments): single `0xff`, no port.
-pub(crate) fn put_sing_addr_empty(out: &mut Vec<u8>) {
-    out.push(0xff);
-}
-
-pub(crate) fn parse_sing_addr_port(slice: &[u8]) -> Option<(Target, usize)> {
-    if slice.is_empty() {
-        return None;
-    }
-    match slice[0] {
-        0x01 => {
-            if slice.len() < 7 {
-                return None;
-            }
-            let ip = std::net::Ipv4Addr::new(slice[1], slice[2], slice[3], slice[4]);
-            let port = u16::from_be_bytes([slice[5], slice[6]]);
-            Some((
-                Target::Ip(SocketAddr::V4(std::net::SocketAddrV4::new(ip, port))),
-                7,
-            ))
-        }
-        0x02 => {
-            if slice.len() < 19 {
-                return None;
-            }
-            let mut ip_bytes = [0u8; 16];
-            ip_bytes.copy_from_slice(&slice[1..17]);
-            let ip = std::net::Ipv6Addr::from(ip_bytes);
-            let port = u16::from_be_bytes([slice[17], slice[18]]);
-            Some((
-                Target::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, 0))),
-                19,
-            ))
-        }
-        0x00 => {
-            if slice.len() < 2 {
-                return None;
-            }
-            let len = slice[1] as usize;
-            if slice.len() < 2 + len + 2 {
-                return None;
-            }
-            let host = std::str::from_utf8(&slice[2..2 + len]).ok()?;
-            let port = u16::from_be_bytes([slice[2 + len], slice[3 + len]]);
-            Some((Target::Domain(host.to_string(), port), 4 + len))
-        }
-        _ => None,
-    }
-}
-
-pub(crate) async fn read_sing_addr_port<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> io::Result<Target> {
-    let mut atype = [0u8; 1];
-    reader.read_exact(&mut atype).await?;
-    match atype[0] {
-        0x01 => {
-            let mut buf = [0u8; 6];
-            reader.read_exact(&mut buf).await?;
-            let ip = std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
-            Ok(Target::Ip(SocketAddr::V4(std::net::SocketAddrV4::new(
-                ip, port,
-            ))))
-        }
-        0x02 => {
-            let mut buf = [0u8; 18];
-            reader.read_exact(&mut buf).await?;
-            let mut ip_bytes = [0u8; 16];
-            ip_bytes.copy_from_slice(&buf[..16]);
-            let ip = std::net::Ipv6Addr::from(ip_bytes);
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
-            Ok(Target::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(
-                ip, port, 0, 0,
-            ))))
-        }
-        0x00 => {
-            let mut len = [0u8; 1];
-            reader.read_exact(&mut len).await?;
-            let mut host = vec![0u8; len[0] as usize];
-            reader.read_exact(&mut host).await?;
-            let mut port_buf = [0u8; 2];
-            reader.read_exact(&mut port_buf).await?;
-            let port = u16::from_be_bytes(port_buf);
-            let host_str = String::from_utf8(host).map_err(io::Error::other)?;
-            Ok(Target::Domain(host_str, port))
-        }
-        other => Err(io::Error::other(format!("invalid address family: {other}"))),
-    }
-}
-
 /// Random alphanumeric padding, half-open `[min, max)`.
 pub(crate) fn random_padding(min: usize, max: usize) -> String {
     debug_assert!(max > min);
@@ -494,43 +353,23 @@ pub(crate) fn random_padding(min: usize, max: usize) -> String {
     out
 }
 
-pub(crate) fn blake2b256(data: &[u8]) -> [u8; 32] {
-    use blake2::Blake2bVar;
-    use blake2::digest::{Update, VariableOutput};
-    let mut h = Blake2bVar::new(32).expect("blake2b-32");
-    h.update(data);
-    let mut out = [0u8; 32];
-    h.finalize_variable(&mut out).expect("blake2b-32 output");
-    out
-}
-
-/// Salamander outbound seal: `salt8 || xor(payload, blake2b256(password||salt))`.
+/// Single-layer framing for Gecko fragmentation.
 pub(crate) fn salamander_seal(password: &[u8], payload: &[u8]) -> Vec<u8> {
-    let mut salt = [0u8; 8];
-    let _ = random_bytes(&mut salt);
-    let mut key_input = password.to_vec();
-    key_input.extend_from_slice(&salt);
-    let key = blake2b256(&key_input);
     let mut out = Vec::with_capacity(8 + payload.len());
-    out.extend_from_slice(&salt);
-    for (i, &b) in payload.iter().enumerate() {
-        out.push(b ^ key[i % 32]);
-    }
+    out.resize(8, 0);
+    let _ = random_bytes(&mut out);
+    out.extend_from_slice(payload);
+    crate::finalmask::salamander(password, &mut out);
     out
 }
 
-/// Salamander inbound open; `None` when the packet is too short.
 pub(crate) fn salamander_open(password: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
     if packet.len() <= 8 {
         return None;
     }
-    let mut key_input = password.to_vec();
-    key_input.extend_from_slice(&packet[..8]);
-    let key = blake2b256(&key_input);
-    let mut out = Vec::with_capacity(packet.len() - 8);
-    for (i, &b) in packet[8..].iter().enumerate() {
-        out.push(b ^ key[i % 32]);
-    }
+    let mut out = packet.to_vec();
+    crate::finalmask::salamander(password, &mut out);
+    out.drain(..8);
     Some(out)
 }
 
@@ -540,42 +379,48 @@ pub(crate) fn salamander_open(password: &[u8], packet: &[u8]) -> Option<Vec<u8>>
 /// A packet whose first byte has the fragment flag set is split into 2..=8
 /// chunks, each prefixed with `[flag][msg id][index<<4 | count][pad_len:u16]`
 /// and padded with random bytes so the datagram looks like ordinary traffic.
-/// The receiver reassembles by message id until every chunk arrived.
+/// The receiver reassembles by source address, port and message id.
 const GECKO_FRAGMENT_FLAG: u8 = 0x80;
 const GECKO_HEADER_LEN: usize = 5;
 const GECKO_MIN_CHUNKS: usize = 2;
-const GECKO_MAX_CHUNKS: usize = 8;
-const GECKO_DEFAULT_MIN_PACKET: usize = 512;
-const GECKO_DEFAULT_MAX_PACKET: usize = 1200;
-#[allow(dead_code)]
-const GECKO_MAX_ON_WIRE: usize = 2048;
+pub(crate) const GECKO_MAX_CHUNKS: usize = 8;
+pub(crate) const GECKO_MAX_ON_WIRE: usize = 2048;
+
 const GECKO_REASSEMBLY_TTL: Duration = Duration::from_secs(8);
 const GECKO_MAX_REASSEMBLY: usize = 4096;
+const GECKO_MAX_PER_SOURCE: usize = 8;
+const GECKO_MAX_MESSAGE: usize = crate::finalmask::UDP_SIZE;
 
 /// Reassembles gecko fragments on the way in.
 pub(crate) struct GeckoReassembler {
-    chunks: HashMap<u8, GeckoEntry>,
-    bytes: usize,
-    last_sweep: Instant,
+    chunks: lru::LruCache<(SocketAddr, u8), GeckoEntry>,
+    per_source: HashMap<SocketAddr, usize>,
+    max_pending: usize,
 }
 
 struct GeckoEntry {
     chunks: Vec<Option<Vec<u8>>>,
-    total: usize,
+    bytes: usize,
+    received: usize,
     deadline: Instant,
 }
 
 impl GeckoReassembler {
     pub(crate) fn new() -> Self {
         Self {
-            chunks: HashMap::new(),
-            bytes: 0,
-            last_sweep: Instant::now(),
+            chunks: lru::LruCache::unbounded(),
+            per_source: HashMap::new(),
+            max_pending: GECKO_MAX_REASSEMBLY,
         }
     }
 
+    /// Keep a whole chain within the original two tables' memory budget.
+    pub(crate) fn share_limit(&mut self, layers: usize) {
+        self.max_pending = 2 * GECKO_MAX_REASSEMBLY / layers.max(2);
+    }
+
     /// `Some(packet)` once every chunk of a message arrived.
-    pub(crate) fn accept(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn accept(&mut self, src: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
         if packet.is_empty() {
             return None;
         }
@@ -585,72 +430,74 @@ impl GeckoReassembler {
         if packet.len() < GECKO_HEADER_LEN {
             return None;
         }
-        let message_id = packet[1];
+        let key = (src, packet[1]);
         let index = usize::from(packet[2] >> 4);
         let total = usize::from(packet[2] & 0x0f);
         let pad = usize::from(u16::from_be_bytes([packet[3], packet[4]]));
         if !(GECKO_MIN_CHUNKS..=GECKO_MAX_CHUNKS).contains(&total) || index >= total {
             return None;
         }
-        let start = GECKO_HEADER_LEN + pad;
-        if start > packet.len() {
+        let payload = packet.get(GECKO_HEADER_LEN + pad..)?;
+        if payload.len() > GECKO_MAX_MESSAGE {
             return None;
-        }
-        self.sweep();
-        if !self.chunks.contains_key(&message_id) && self.chunks.len() >= GECKO_MAX_REASSEMBLY {
-            self.evict_oldest();
         }
         let now = Instant::now();
-        let entry = self.chunks.entry(message_id).or_insert_with(|| GeckoEntry {
-            chunks: (0..total).map(|_| None).collect(),
-            total,
-            deadline: now + GECKO_REASSEMBLY_TTL,
-        });
-        if entry.total != total {
+        // peek_mut keeps insertion order, so the oldest message expires first.
+        while let Some((&oldest, entry)) = self.chunks.peek_lru()
+            && entry.deadline <= now
+        {
+            self.remove(oldest);
+        }
+        if !self.chunks.contains(&key) {
+            if self.per_source.get(&src).copied().unwrap_or(0) >= GECKO_MAX_PER_SOURCE {
+                return None;
+            }
+            if self.chunks.len() >= self.max_pending {
+                let (&oldest, _) = self.chunks.peek_lru()?;
+                self.remove(oldest);
+            }
+            self.chunks.put(
+                key,
+                GeckoEntry {
+                    chunks: vec![None; total],
+                    bytes: 0,
+                    received: 0,
+                    deadline: now + GECKO_REASSEMBLY_TTL,
+                },
+            );
+            *self.per_source.entry(src).or_default() += 1;
+        }
+        let entry = self.chunks.peek_mut(&key)?;
+        if entry.chunks.len() != total || entry.chunks[index].is_some() {
             return None;
         }
-        if index >= entry.chunks.len() || entry.chunks[index].is_some() {
+        if entry.bytes + payload.len() > GECKO_MAX_MESSAGE {
+            self.remove(key);
             return None;
         }
-        let chunk = packet[start..].to_vec();
-        self.bytes += chunk.len();
-        entry.chunks[index] = Some(chunk);
-        if entry.chunks.iter().any(Option::is_none) {
+        entry.bytes += payload.len();
+        entry.received += 1;
+        if entry.received < total {
+            entry.chunks[index] = Some(payload.to_vec());
             return None;
         }
-        let entry = self.chunks.remove(&message_id)?;
-        let total_len: usize = entry.chunks.iter().flatten().map(Vec::len).sum();
-        self.bytes -= total_len;
-        // sized once: Vec::new() grew by reallocation as each fragment
-        // arrived, copying the message again on every doubling
-        let mut out = Vec::with_capacity(total_len);
-        for chunk in entry.chunks.into_iter().flatten() {
-            out.extend_from_slice(&chunk);
+        let entry = self.remove(key)?;
+        let mut out = Vec::with_capacity(entry.bytes);
+        // The last arrival fills the only empty slot directly from the packet.
+        for chunk in entry.chunks {
+            out.extend_from_slice(chunk.as_deref().unwrap_or(payload));
         }
         Some(out)
     }
 
-    fn sweep(&mut self) {
-        if self.last_sweep.elapsed() < GECKO_REASSEMBLY_TTL / 2 {
-            return;
+    fn remove(&mut self, key: (SocketAddr, u8)) -> Option<GeckoEntry> {
+        let entry = self.chunks.pop(&key)?;
+        let count = self.per_source.get_mut(&key.0)?;
+        *count -= 1;
+        if *count == 0 {
+            self.per_source.remove(&key.0);
         }
-        let now = Instant::now();
-        self.chunks.retain(|_, entry| entry.deadline > now);
-        self.last_sweep = now;
-    }
-
-    fn evict_oldest(&mut self) {
-        let Some(oldest) = self
-            .chunks
-            .iter()
-            .min_by_key(|(_, entry)| entry.deadline)
-            .map(|(id, _)| *id)
-        else {
-            return;
-        };
-        if let Some(entry) = self.chunks.remove(&oldest) {
-            self.bytes -= entry.chunks.iter().flatten().map(Vec::len).sum::<usize>();
-        }
+        Some(entry)
     }
 }
 
@@ -660,14 +507,19 @@ pub(crate) fn gecko_frames(
     message_id: u8,
     min_packet_size: usize,
     max_packet_size: usize,
+    prefix: usize,
+    max_chunks: usize,
 ) -> Vec<Vec<u8>> {
-    let chunks = GECKO_MIN_CHUNKS + random_below(GECKO_MAX_CHUNKS - GECKO_MIN_CHUNKS + 1);
-    let chunk_size = (payload.len() / chunks).max(1);
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    let chunks = GECKO_MIN_CHUNKS + random_below(max_chunks - GECKO_MIN_CHUNKS + 1);
+    let chunk_size = payload.len() / chunks;
     let mut frames = Vec::with_capacity(chunks);
     for index in 0..chunks {
-        let start = (index * chunk_size).min(payload.len());
+        let start = index * chunk_size;
         let end = if index + 1 < chunks {
-            (start + chunk_size).min(payload.len())
+            start + chunk_size
         } else {
             payload.len()
         };
@@ -680,14 +532,15 @@ pub(crate) fn gecko_frames(
         } else {
             low - base + random_below(max_packet_size - low + 1)
         };
-        let mut frame = vec![0u8; GECKO_HEADER_LEN + pad + chunk.len()];
+        let mut packet = vec![0u8; prefix + GECKO_HEADER_LEN + pad + chunk.len()];
+        let frame = &mut packet[prefix..];
         frame[0] = GECKO_FRAGMENT_FLAG;
         frame[1] = message_id;
         frame[2] = (index as u8) << 4 | chunks as u8;
         frame[3..5].copy_from_slice(&(pad as u16).to_be_bytes());
         let _ = random_bytes(&mut frame[GECKO_HEADER_LEN..GECKO_HEADER_LEN + pad]);
         frame[GECKO_HEADER_LEN + pad..].copy_from_slice(chunk);
-        frames.push(frame);
+        frames.push(packet);
     }
     frames
 }
@@ -701,252 +554,79 @@ fn random_below(limit: usize) -> usize {
     (u64::from_le_bytes(bytes) % limit as u64) as usize
 }
 
-/// Randomly pick a port uniformly from a slice of inclusive `(start, end)` ranges.
-pub(crate) fn pick_port_from_ranges(ranges: &[(u16, u16)]) -> u16 {
-    if ranges.is_empty() {
-        return 0;
-    }
-    let total: u32 = ranges
-        .iter()
-        .map(|(s, e)| (e.saturating_sub(*s) + 1) as u32)
-        .sum();
-    if total == 0 {
-        return ranges[0].0;
-    }
-    let mut b = [0u8; 4];
-    let _ = getrandom::fill(&mut b);
-    let mut idx = (u32::from_le_bytes(b) % total) as usize;
-    for &(start, end) in ranges {
-        let count = (end.saturating_sub(start) + 1) as usize;
-        if idx < count {
-            return start + idx as u16;
-        }
-        idx -= count;
-    }
-    ranges[0].0
-}
-
-/// Two-socket salamander/hop relay in front of a quinn endpoint.
-///
-/// * `sock_ep` — loopback, connected to the endpoint's local addr (plaintext side).
-/// * `sock_srv` — wildcard, connected/directed to the real server (sealed or hopped side).
-///
-/// Returns the loopback address quinn should `connect()` to, plus task handles.
-pub(crate) struct SalamanderRelay {
+/// Gecko splits each datagram into multiple packets, so it still needs a relay.
+pub(crate) struct GeckoRelay {
     pub local: SocketAddr,
-    pub(crate) handles: Vec<tokio::task::JoinHandle<()>>,
+    _tasks: tokio::task::JoinSet<()>,
 }
 
-impl Drop for SalamanderRelay {
-    fn drop(&mut self) {
-        for h in &self.handles {
-            h.abort();
-        }
-    }
-}
-
-/// Unified QUIC relay supporting port hopping, salamander obfs, and gecko fragmentation.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn spawn_hop_relay(
-    server_ip: IpAddr,
-    port_ranges: Vec<(u16, u16)>,
-    initial_port: u16,
-    hop_interval: Option<Duration>,
-    hop_interval_max: Option<Duration>,
-    obfs_password: Option<Vec<u8>>,
-    gecko: Option<(usize, usize)>,
+pub(crate) async fn spawn_gecko_relay(
+    server: SocketAddr,
+    dial: &DialOptions,
+    hop: Option<Arc<crate::finalmask::UdpHop>>,
+    password: Arc<[u8]>,
     endpoint_local: SocketAddr,
-) -> io::Result<SalamanderRelay> {
-    let ep_bind = if server_ip.is_ipv4() {
-        "127.0.0.1:0"
-    } else {
-        "[::1]:0"
-    };
-    let sock_ep = Arc::new(tokio::net::UdpSocket::bind(ep_bind).await?);
-    let _ = socket2::SockRef::from(&*sock_ep).set_recv_buffer_size(UDP_SOCKET_BUFFER);
-    let _ = socket2::SockRef::from(&*sock_ep).set_send_buffer_size(UDP_SOCKET_BUFFER);
+    (min, max): (usize, usize),
+) -> io::Result<GeckoRelay> {
+    let server_ip = server.ip();
+    let sock_ep = Arc::new(tokio::net::UdpSocket::from_std(bind_udp_loopback(
+        server_ip.is_ipv4(),
+    )?)?);
     sock_ep.connect(endpoint_local).await?;
     let local = sock_ep.local_addr()?;
-
-    let srv_bind = if server_ip.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock_srv = Arc::new(tokio::net::UdpSocket::bind(srv_bind).await?);
-    let _ = socket2::SockRef::from(&*sock_srv).set_recv_buffer_size(UDP_SOCKET_BUFFER);
-    let _ = socket2::SockRef::from(&*sock_srv).set_send_buffer_size(UDP_SOCKET_BUFFER);
-
-    let current_target = Arc::new(std::sync::RwLock::new(SocketAddr::new(
-        server_ip,
-        initial_port,
-    )));
-    let mut handles = Vec::new();
-
-    if let Some(interval) = hop_interval
-        && !port_ranges.is_empty()
-        && interval > Duration::ZERO
-    {
-        let target = Arc::clone(&current_target);
-        let ranges = port_ranges.clone();
-        let hop_h = tokio::spawn(async move {
-            loop {
-                let sleep_dur = match hop_interval_max {
-                    Some(max) if max > interval => {
-                        let range_ms = (max - interval).as_millis() as u64;
-                        if range_ms > 0 {
-                            let mut b = [0u8; 8];
-                            let _ = getrandom::fill(&mut b);
-                            let add_ms = u64::from_le_bytes(b) % range_ms;
-                            interval + Duration::from_millis(add_ms)
-                        } else {
-                            interval
-                        }
-                    }
-                    _ => interval,
-                };
-                tokio::time::sleep(sleep_dur).await;
-                let next_port = pick_port_from_ranges(&ranges);
-                if let Ok(mut g) = target.write() {
-                    *g = SocketAddr::new(server_ip, next_port);
-                    logging::debug(format_args!("hysteria2: hopped port to {next_port}"));
-                }
-            }
-        });
-        handles.push(hop_h);
-    }
-
-    let pw_up = obfs_password.clone();
+    let sock_srv = Arc::new(tokio::net::UdpSocket::from_std(bind_udp_with(
+        server, dial, false, None,
+    )?)?);
+    let mut tasks = tokio::task::JoinSet::new();
+    let pw_up = Arc::clone(&password);
     let sock_ep_up = Arc::clone(&sock_ep);
     let sock_srv_up = Arc::clone(&sock_srv);
-    let target_up = Arc::clone(&current_target);
-    let up = tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut buf = vec![0u8; 65_535];
         let mut message_id = 0u8;
-        loop {
-            let Ok(n) = sock_ep_up.recv(&mut buf).await else {
-                break;
-            };
-            let dst = *target_up.read().unwrap();
-            if let Some((min_packet, max_packet)) = gecko {
-                let min_p = if min_packet == 0 {
-                    GECKO_DEFAULT_MIN_PACKET
-                } else {
-                    min_packet
-                };
-                let max_p = if max_packet == 0 {
-                    GECKO_DEFAULT_MAX_PACKET
-                } else {
-                    max_packet
-                };
-                message_id = message_id.wrapping_add(1);
-                for frame in gecko_frames(&buf[..n], message_id, min_p, max_p) {
-                    let packet = if let Some(ref pw) = pw_up {
-                        salamander_seal(pw, &frame)
-                    } else {
-                        frame
-                    };
-                    if sock_srv_up.send_to(&packet, dst).await.is_err() {
-                        return;
-                    }
+        let mut dst = server;
+        let mut next = hop
+            .as_ref()
+            .and_then(|h| h.interval())
+            .map(|d| Instant::now() + d);
+        while let Ok(n) = sock_ep_up.recv(&mut buf).await {
+            if next.is_some_and(|t| t <= Instant::now())
+                && let Some(hop) = &hop
+            {
+                dst = hop.next_target(dst);
+                next = hop.interval().map(|d| Instant::now() + d);
+            }
+            message_id = message_id.wrapping_add(1);
+            for frame in gecko_frames(&buf[..n], message_id, min, max, 0, GECKO_MAX_CHUNKS) {
+                let packet = salamander_seal(&pw_up, &frame);
+                if sock_srv_up.send_to(&packet, dst).await.is_err() {
+                    return;
                 }
-            } else if let Some(ref pw) = pw_up {
-                let sealed = salamander_seal(pw, &buf[..n]);
-                if sock_srv_up.send_to(&sealed, dst).await.is_err() {
-                    break;
-                }
-            } else if sock_srv_up.send_to(&buf[..n], dst).await.is_err() {
-                break;
             }
         }
     });
-    handles.push(up);
-
-    let pw_down = obfs_password.clone();
-    let sock_ep_down = Arc::clone(&sock_ep);
-    let sock_srv_down = Arc::clone(&sock_srv);
-    let down = tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut buf = vec![0u8; 65_535];
         let mut reassembler = GeckoReassembler::new();
-        loop {
-            let Ok((n, src)) = sock_srv_down.recv_from(&mut buf).await else {
-                break;
-            };
+        while let Ok((n, src)) = sock_srv.recv_from(&mut buf).await {
             if src.ip() != server_ip {
                 continue;
             }
-            if gecko.is_some() {
-                let plain_data = if let Some(ref pw) = pw_down {
-                    let Some(p) = salamander_open(pw, &buf[..n]) else {
-                        continue;
-                    };
-                    p
-                } else {
-                    buf[..n].to_vec()
-                };
-                let Some(packet) = reassembler.accept(&plain_data) else {
-                    continue;
-                };
-                if sock_ep_down.send(&packet).await.is_err() {
-                    break;
-                }
-            } else if let Some(ref pw) = pw_down {
-                let Some(plain) = salamander_open(pw, &buf[..n]) else {
-                    continue;
-                };
-                if sock_ep_down.send(&plain).await.is_err() {
-                    break;
-                }
-            } else if sock_ep_down.send(&buf[..n]).await.is_err() {
+            let Some(plain) = salamander_open(&password, &buf[..n]) else {
+                continue;
+            };
+            let Some(packet) = reassembler.accept(src, &plain) else {
+                continue;
+            };
+            if sock_ep.send(&packet).await.is_err() {
                 break;
             }
         }
     });
-    handles.push(down);
-
-    Ok(SalamanderRelay { local, handles })
-}
-
-/// Two-socket relay that applies gecko on top of salamander, in both
-/// directions. The salamander password is the same; only the framing differs.
-#[allow(dead_code)]
-pub(crate) async fn spawn_gecko_relay(
-    server: SocketAddr,
-    password: Vec<u8>,
-    endpoint_local: SocketAddr,
-    min_packet_size: usize,
-    max_packet_size: usize,
-) -> io::Result<SalamanderRelay> {
-    spawn_hop_relay(
-        server.ip(),
-        Vec::new(),
-        server.port(),
-        None,
-        None,
-        Some(password),
-        Some((min_packet_size, max_packet_size)),
-        endpoint_local,
-    )
-    .await
-}
-
-#[allow(dead_code)]
-pub(crate) async fn spawn_salamander_relay(
-    server: SocketAddr,
-    password: Vec<u8>,
-    endpoint_local: SocketAddr,
-) -> io::Result<SalamanderRelay> {
-    spawn_hop_relay(
-        server.ip(),
-        Vec::new(),
-        server.port(),
-        None,
-        None,
-        Some(password),
-        None,
-        endpoint_local,
-    )
-    .await
+    Ok(GeckoRelay {
+        local,
+        _tasks: tasks,
+    })
 }
 
 /// Adapter so `HmacSha256Key` can be wrapped without orphan-rule issues at
@@ -973,41 +653,31 @@ impl quinn::crypto::HmacKey for HmacSha256Wrapper {
     }
 }
 
-/// Resolve the outbound server address (dns section → system fallback).
-pub(crate) async fn resolve_host(host: &str, port: u16) -> io::Result<SocketAddr> {
-    if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    if let Some(dns) = crate::dns::current() {
-        let addrs = match crate::dns::default_domain_resolver() {
-            Some(tag) => dns.resolve_via(&tag, host).await?,
-            None => dns.resolve(host).await?,
-        };
-        let ip = addrs
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other(format!("no address for {host}")))?;
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    addrs
-        .next()
-        .ok_or_else(|| io::Error::other(format!("no address for {host}")))
+/// Bind a nonblocking UDP socket for a quinn endpoint with tuned buffers.
+pub(crate) fn bind_udp(remote: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    bind_udp_with(remote, &DialOptions::default(), false, None)
 }
 
-/// Bind a nonblocking UDP socket for a quinn endpoint with tuned buffers.
-pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    let bind = if local.is_ipv4() {
-        SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
-    } else {
-        SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
-    };
-    let sock = std::net::UdpSocket::bind(bind)?;
+pub(crate) fn bind_udp_with(
+    remote: SocketAddr,
+    dial: &DialOptions,
+    dual: bool,
+    source: Option<std::net::IpAddr>,
+) -> io::Result<std::net::UdpSocket> {
+    let sock = super::dial::udp_socket(remote, dual)?;
+    #[cfg(unix)]
+    if !dial.is_empty() {
+        use std::os::fd::AsRawFd;
+        dial.apply(sock.as_raw_fd(), &remote, true)?;
+    }
+    // Port hopping needs an unconnected socket that can receive from every peer port.
+    let source = source.or_else(|| dial.bind_address(&remote).map(|addr| addr.ip()));
+    let bind = SocketAddr::new(super::dial::udp_source(remote, source)?, 0);
+    sock.bind(&bind.into())?;
     sock.set_nonblocking(true)?;
-    let sock_ref = socket2::SockRef::from(&sock);
-    let _ = sock_ref.set_recv_buffer_size(UDP_SOCKET_BUFFER);
-    let _ = sock_ref.set_send_buffer_size(UDP_SOCKET_BUFFER);
-    Ok(sock)
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER);
+    Ok(sock.into())
 }
 
 /// Bind a loopback UDP socket (salamander plaintext side).
@@ -1124,7 +794,7 @@ impl VarintReader {
     }
 }
 
-/// Per-session fragment reassembler (hy2 / tuic PACKET frames).
+/// Per-session fragment reassembler (hy2 PACKET frames).
 ///
 /// Fragments are `Bytes`: a slice of the datagram is shared by reference
 /// count, so a single-fragment packet -- the overwhelmingly common case --

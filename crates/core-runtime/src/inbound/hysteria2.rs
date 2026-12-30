@@ -5,37 +5,36 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use portable_atomic::AtomicU64;
 use serde_json::Value;
 
+use super::proxy::UserTable;
 use super::tls::ServerTls;
-use super::udp::{DatagramFrame, Reply, TunReply, UdpHub};
-use crate::inbound::{AnyStream, ClientConn, Target, drive_framed, parse_listen};
+use super::udp::{DatagramFrame, Reply, UdpHub, now_ms};
+use crate::finalmask::realm::Registration;
+use crate::inbound::{AnyStream, ClientConn, Target, drive_authenticated, parse_listen};
 use crate::logging;
 use crate::outbound::hysteria2::{
-    AUTH_STATUS_OK, FRAME_TCP_REQUEST, MAX_ADDRESS, parse_hy2_packet, read_exact_vec,
+    AUTH_STATUS_OK, FRAME_TCP_REQUEST, MAX_ADDRESS, MAX_PADDING, parse_hy2_packet, read_exact_vec,
     read_varint_stream, send_hy2_packet,
 };
-use crate::outbound::quic::{
-    Defragger, QuicStream, SalamanderRelay, salamander_open, salamander_seal,
-};
+use crate::outbound::quic::{Defragger, HysteriaSocket, QuicStream};
 use crate::route::Router;
+use tokio::sync::watch;
 
 const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(15);
-const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(120);
 type H3ServerConnection = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
 const MAX_UDP_SESSIONS: usize = 1024;
 
 struct Hy2UdpSession {
     hub: Arc<UdpHub>,
-    reply: tokio::sync::mpsc::Sender<TunReply>,
+    reply: tokio::sync::mpsc::Sender<(String, Vec<u8>)>,
     defragger: Defragger,
-    last_activity: Instant,
+    last_activity: Arc<AtomicU64>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -43,21 +42,35 @@ impl Hy2UdpSession {
     fn new(
         router: Arc<Router>,
         sid: u32,
-        output: tokio::sync::mpsc::Sender<(u32, TunReply)>,
+        user: String,
+        conn: quinn::Connection,
+        local: SocketAddr,
+        timeout: Duration,
     ) -> Self {
-        let (reply, mut replies) = tokio::sync::mpsc::channel(128);
+        let (reply, mut replies) = tokio::sync::mpsc::channel::<(String, Vec<u8>)>(128);
+        let last_activity = Arc::new(AtomicU64::new(now_ms()));
+        let activity = Arc::clone(&last_activity);
         let pump = tokio::spawn(async move {
-            while let Some(packet) = replies.recv().await {
-                if output.send((sid, packet)).await.is_err() {
-                    break;
+            let counter = AtomicU32::new(0);
+            while let Some((src, payload)) = replies.recv().await {
+                match send_hy2_packet(&conn, sid, &src, &payload, &counter) {
+                    Ok(()) => activity.store(now_ms(), Ordering::Relaxed),
+                    Err(err) => logging::debug(format_args!("hysteria2 UDP reply {sid}: {err}")),
                 }
             }
         });
         Self {
-            hub: UdpHub::new(router, DEFAULT_UDP_TIMEOUT, DatagramFrame::Raw),
+            hub: UdpHub::with_metadata(
+                router,
+                timeout,
+                DatagramFrame::Raw,
+                Some(user),
+                Some(local),
+                None,
+            ),
             reply,
             defragger: Defragger::new(),
-            last_activity: Instant::now(),
+            last_activity,
             pump,
         }
     }
@@ -75,13 +88,59 @@ pub struct Hysteria2 {
     router: Arc<Router>,
     endpoint: quinn::Endpoint,
     socket: Weak<dyn quinn::AsyncUdpSocket>,
-    users: Arc<HashMap<String, String>>, // password -> username
+    users: watch::Sender<HashMap<String, String>>, // password -> username
     local_addr: SocketAddr,
-    _relay: Option<SalamanderRelay>,
+    udp_timeout: Duration,
+}
+
+pub(crate) fn hy2_users(obj: &Value, at: &str) -> anyhow::Result<HashMap<String, String>> {
+    let mut users = HashMap::new();
+    if let Some(list) = obj.get("users").and_then(Value::as_array) {
+        for (i, u) in list.iter().enumerate() {
+            let password = u
+                .get("auth")
+                .or_else(|| u.get("password"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("{at}.users[{i}]: missing password"))?
+                .to_string();
+            let name = u
+                .get("email")
+                .or_else(|| u.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let name = if name.is_empty() { i.to_string() } else { name };
+            if password.is_empty() || users.insert(password, name).is_some() {
+                anyhow::bail!("{at}.users[{i}]: empty or duplicate password");
+            }
+        }
+    } else if let Some(pw) = obj.get("password").and_then(Value::as_str) {
+        users.insert(pw.to_string(), "default".to_string());
+    } else {
+        anyhow::bail!("{at}: missing users or password");
+    }
+
+    anyhow::ensure!(!users.is_empty(), "{at}: empty user list");
+    Ok(users)
 }
 
 impl Hysteria2 {
+    pub(crate) fn users(&self) -> UserTable {
+        UserTable::new(&self.users, hy2_users, |t| t, |t| t)
+    }
+
     pub async fn bind(obj: &Value, router: Arc<Router>) -> anyhow::Result<Self> {
+        let mut sockets = super::Sockets::default();
+        let listener = Self::bind_with(obj, router, &mut sockets)?;
+        sockets.set_realm_accepting(true);
+        Ok(listener)
+    }
+
+    pub(crate) fn bind_with(
+        obj: &Value,
+        router: Arc<Router>,
+        sockets: &mut super::Sockets,
+    ) -> anyhow::Result<Self> {
         let at = "inbounds[hysteria2]";
         let tag = obj
             .get("tag")
@@ -95,29 +154,15 @@ impl Hysteria2 {
         let (ip, port) = parse_listen(map, at)?;
         let addr = SocketAddr::new(ip, port);
 
-        let mut users = HashMap::new();
-        if let Some(list) = obj.get("users").and_then(Value::as_array) {
-            for (i, u) in list.iter().enumerate() {
-                let password = u
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow::anyhow!("{at}.users[{i}]: missing password"))?
-                    .to_string();
-                let name = u
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                users.insert(password, if name.is_empty() { i.to_string() } else { name });
-            }
-        } else if let Some(pw) = obj.get("password").and_then(Value::as_str) {
-            users.insert(pw.to_string(), "default".to_string());
-        } else {
-            anyhow::bail!("{at}: missing users or password");
-        }
-
-        let obfs_password = match obj.get("obfs") {
+        let users = sockets.sessions.users(|| hy2_users(obj, at))?;
+        let mask = match obj.get("obfs") {
             None | Some(Value::Null) => None,
+            Some(layers @ Value::Array(_)) => Some(crate::finalmask::DatagramMask::parse(
+                layers,
+                true,
+                crate::finalmask::MaskTransport::Hysteria,
+                at,
+            )?),
             Some(Value::Object(m)) => {
                 let ty = m.get("type").and_then(Value::as_str).unwrap_or("");
                 match ty {
@@ -126,7 +171,9 @@ impl Hysteria2 {
                         if pw.is_empty() {
                             anyhow::bail!("{at}: missing obfs password");
                         }
-                        Some(pw.as_bytes().to_vec())
+                        Some(crate::finalmask::DatagramMask::salamander(
+                            pw.as_bytes().into(),
+                        ))
                     }
                     other => anyhow::bail!("{at}: unsupported obfs type: {other}"),
                 }
@@ -134,35 +181,32 @@ impl Hysteria2 {
             Some(_) => anyhow::bail!("{at}: obfs must be an object"),
         };
 
-        let tls_obj = obj
-            .get("tls")
-            .ok_or_else(|| anyhow::anyhow!("{at}: tls is required for hysteria2"))?;
-        let server_config = ServerTls::build_quic_server_config(tls_obj, &[b"h3"], at)?;
+        if let Some(mask) = &mask {
+            mask.attach_router(&router);
+        }
+        let server_config = ServerTls::quic_inbound(obj, at)?;
 
         let runtime =
             quinn::default_runtime().ok_or_else(|| anyhow::anyhow!("{at}: no quinn runtime"))?;
 
-        let sock = std::net::UdpSocket::bind(addr)?;
-        let sock = runtime.wrap_udp_socket(sock)?;
-        let (sock, relay): (Arc<dyn quinn::AsyncUdpSocket>, Option<SalamanderRelay>) =
-            if let Some(pw) = obfs_password {
-                (
-                    Arc::new(SalamanderUdpSocket {
-                        inner: sock,
-                        password: pw,
-                    }),
-                    None,
-                )
-            } else {
-                (sock, None)
-            };
+        let sock: std::net::UdpSocket = super::listen_socket(addr, map, true)?.into();
+        let realm = mask
+            .as_ref()
+            .and_then(|m| m.realm.as_ref())
+            .map(|realm| {
+                let socket = tokio::net::UdpSocket::from_std(sock.try_clone()?)?;
+                let registration = Registration::new(realm.clone(), socket);
+                sockets.realm = Arc::downgrade(&registration);
+                Ok::<_, io::Error>(registration)
+            })
+            .transpose()?;
+        let mut config =
+            quinn::EndpointConfig::new(Arc::new(core_tls::quic::HmacSha256Key::new(&[9u8; 32])));
+        let sock =
+            HysteriaSocket::wrap(sock, &runtime, &mut config, mask.map(Arc::new), None, realm)?;
         let socket = Arc::downgrade(&sock);
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::new(Arc::new(core_tls::quic::HmacSha256Key::new(&[9u8; 32]))),
-            Some(server_config),
-            sock,
-            runtime,
-        )?;
+        let endpoint =
+            quinn::Endpoint::new_with_abstract_socket(config, Some(server_config), sock, runtime)?;
         let local_addr = endpoint.local_addr()?;
 
         Ok(Self {
@@ -170,9 +214,9 @@ impl Hysteria2 {
             router,
             endpoint,
             socket,
-            users: Arc::new(users),
+            users,
             local_addr,
-            _relay: relay,
+            udp_timeout: Duration::from_secs(obj["udp_idle_timeout_secs"].as_u64().unwrap_or(60)),
         })
     }
 
@@ -195,9 +239,10 @@ impl Hysteria2 {
         while let Some(incoming) = self.endpoint.accept().await {
             while connections.try_join_next().is_some() {}
             let router = Arc::clone(&self.router);
-            let users = Arc::clone(&self.users);
+            let users = self.users.subscribe();
             let tag = self.tag.clone();
             let local_addr = self.local_addr;
+            let udp_timeout = self.udp_timeout;
 
             connections.spawn(async move {
                 let conn = match incoming.await {
@@ -207,7 +252,7 @@ impl Hysteria2 {
                         return;
                     }
                 };
-                handle_hy2_connection(conn, router, users, tag, local_addr).await;
+                handle_hy2_connection(conn, router, users, tag, local_addr, udp_timeout).await;
             });
         }
         connections.shutdown().await;
@@ -217,14 +262,15 @@ impl Hysteria2 {
 async fn handle_hy2_connection(
     conn: quinn::Connection,
     router: Arc<Router>,
-    users: Arc<HashMap<String, String>>,
+    mut users: watch::Receiver<HashMap<String, String>>,
     tag: String,
     local_addr: SocketAddr,
+    udp_timeout: Duration,
 ) {
     let peer = conn.remote_address();
 
     // Authenticate via HTTP/3 session
-    let (user_name, _h3_connection) =
+    let (password, user_name, _h3_connection) =
         match tokio::time::timeout(DEFAULT_AUTH_TIMEOUT, authenticate_hy2(&conn, &users)).await {
             Ok(Ok(name)) => name,
             Ok(Err(e)) => {
@@ -243,33 +289,15 @@ async fn handle_hy2_connection(
         "hysteria2[{tag}] {peer} authenticated as {user_name}"
     ));
 
-    let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<(u32, TunReply)>(128);
-
-    // UDP reply sender back to QUIC datagrams
-    let conn_udp_send = conn.clone();
-    let packet_counter = Arc::new(AtomicU32::new(0));
-    let packet_counter_clone = Arc::clone(&packet_counter);
     let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(async move {
-        while let Some((sid, reply)) = reply_rx.recv().await {
-            let src_str = reply.src.to_string();
-            if let Err(err) = send_hy2_packet(
-                &conn_udp_send,
-                sid,
-                &src_str,
-                &reply.payload,
-                &packet_counter_clone,
-            ) {
-                logging::debug(format_args!("hysteria2 UDP reply {sid}: {err}"));
-            }
-        }
-    });
 
     // Accept bidirectional streams (TCP requests)
     let conn_bi = conn.clone();
     let router_bi = Arc::clone(&router);
     let tag_bi = tag.clone();
     let user_bi = user_name.clone();
+    let limits = crate::clash_state::policy::limits_for(Some(&tag), Some(&user_name));
+    let handshake = Duration::from_secs(limits.handshake.into());
     tasks.spawn(async move {
         let mut streams = tokio::task::JoinSet::new();
         loop {
@@ -279,43 +307,31 @@ async fn handle_hy2_connection(
             };
             let router = Arc::clone(&router_bi);
             let tag = tag_bi.clone();
-            let _user = user_bi.clone();
+            let user = user_bi.clone();
             while streams.try_join_next().is_some() {}
             streams.spawn(async move {
-                let frame_type = match read_varint_stream(&mut recv).await {
-                    Ok(v) => v,
-                    Err(_) => return,
-                };
-                if frame_type != FRAME_TCP_REQUEST {
+                if handshake.is_zero() {
                     return;
                 }
-                let dest_len = match read_varint_stream(&mut recv).await {
-                    Ok(v) => v as usize,
-                    Err(_) => return,
-                };
-                if dest_len > MAX_ADDRESS {
+                let Ok(Some(target)) = tokio::time::timeout(handshake, async {
+                    if read_varint_stream(&mut recv).await.ok()? != FRAME_TCP_REQUEST {
+                        return None;
+                    }
+                    let dest_len = read_varint_stream(&mut recv).await.ok()?;
+                    if dest_len == 0 || dest_len > MAX_ADDRESS as u64 {
+                        return None;
+                    }
+                    let dest = read_exact_vec(&mut recv, dest_len as usize).await.ok()?;
+                    let pad_len = read_varint_stream(&mut recv).await.ok()?;
+                    if pad_len > MAX_PADDING as u64 {
+                        return None;
+                    }
+                    read_exact_vec(&mut recv, pad_len as usize).await.ok()?;
+                    parse_target_str(std::str::from_utf8(&dest).ok()?)
+                })
+                .await
+                else {
                     return;
-                }
-                let dest_bytes = match read_exact_vec(&mut recv, dest_len).await {
-                    Ok(b) => b,
-                    Err(_) => return,
-                };
-                let dest_str = match std::str::from_utf8(&dest_bytes) {
-                    Ok(s) => s,
-                    Err(_) => return,
-                };
-                let pad_len = match read_varint_stream(&mut recv).await {
-                    Ok(v) => v as usize,
-                    Err(_) => return,
-                };
-                let _pad = match read_exact_vec(&mut recv, pad_len).await {
-                    Ok(p) => p,
-                    Err(_) => return,
-                };
-
-                let target = match parse_target_str(dest_str) {
-                    Some(t) => t,
-                    None => return,
                 };
 
                 // Send TCP response: status 0, msg_len 0, pad_len 0
@@ -327,7 +343,7 @@ async fn handle_hy2_connection(
 
                 let stream: AnyStream = Box::new(QuicStream::new(send, recv));
                 let client = ClientConn::framed(stream, local_addr);
-                let _ = drive_framed(client, peer, target, &tag, &router).await;
+                let _ = drive_authenticated(client, peer, target, &tag, &router, Some(user)).await;
             });
         }
         streams.shutdown().await;
@@ -337,16 +353,22 @@ async fn handle_hy2_connection(
     let conn_dg = conn.clone();
     let router_dg = Arc::clone(&router);
     let tag_dg = tag.clone();
+    let user_dg = user_name.clone();
     tasks.spawn(async move {
         // Session ID scopes both reassembly and the outbound UDP socket. Two
         // client sessions to the same destination must not share a reply channel.
         let mut sessions = HashMap::<u32, Hy2UdpSession>::new();
-        let mut cleanup = tokio::time::interval(Duration::from_secs(30));
+        let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let data = tokio::select! {
                 result = conn_dg.read_datagram() => match result { Ok(d) => d, Err(_) => break },
-                _ = cleanup.tick() => {
-                    sessions.retain(|_, session| session.last_activity.elapsed() < DEFAULT_UDP_TIMEOUT);
+                _ = cleanup.tick(), if !sessions.is_empty() => {
+                    let now = now_ms();
+                    sessions.retain(|_, session| {
+                        let last = session.last_activity.load(Ordering::Relaxed);
+                        Duration::from_millis(now.saturating_sub(last)) <= udp_timeout
+                    });
                     continue;
                 }
             };
@@ -358,34 +380,31 @@ async fn handle_hy2_connection(
                 continue;
             }
             let session = sessions.entry(sid).or_insert_with(|| {
-                Hy2UdpSession::new(Arc::clone(&router_dg), sid, reply_tx.clone())
+                Hy2UdpSession::new(
+                    Arc::clone(&router_dg),
+                    sid,
+                    user_dg.clone(),
+                    conn_dg.clone(),
+                    local_addr,
+                    udp_timeout,
+                )
             });
-            session.last_activity = Instant::now();
-            let complete = session
-                .defragger
-                .feed(pid, frag_id, frag_total, data.slice_ref(payload));
+            session.last_activity.store(now_ms(), Ordering::Relaxed);
+            let complete =
+                session
+                    .defragger
+                    .feed(pid, frag_id, frag_total, data.slice_ref(payload));
             if let Some(pkt) = complete {
                 let target = match parse_target_str(dest) {
                     Some(t) => t,
                     None => continue,
                 };
-                let dest_addr = match target {
-                    Target::Ip(a) => a,
-                    Target::Domain(h, p) => {
-                        match crate::outbound::quic::resolve_host(&h, p).await {
-                            Ok(a) => a,
-                            Err(_) => continue,
-                        }
-                    }
-                };
                 let _ = session
                     .hub
-                    .handle(
-                        Reply::Tun {
-                            sender: session.reply.clone(),
-                        },
+                    .handle_target(
+                        Reply::Hysteria(session.reply.clone()),
                         peer,
-                        dest_addr,
+                        &target,
                         &pkt,
                         &tag_dg,
                     )
@@ -395,15 +414,23 @@ async fn handle_hy2_connection(
     });
 
     // Wait until connection closes
-    let _ = conn.closed().await;
+    tokio::select! {
+        _ = conn.closed() => {}
+        _ = users.wait_for(|table| table.get(&password) != Some(&user_name)) => {
+            conn.close(quinn::VarInt::from_u32(0), b"access revoked");
+        }
+        _ = crate::clash_state::carrier_kicked(&user_name, peer.ip()) => {
+            conn.close(quinn::VarInt::from_u32(0), b"session closed");
+        }
+    }
     tasks.shutdown().await;
     logging::info(format_args!("hysteria2[{tag}] {peer} disconnected"));
 }
 
 async fn authenticate_hy2(
     conn: &quinn::Connection,
-    users: &HashMap<String, String>,
-) -> io::Result<(String, H3ServerConnection)> {
+    users: &watch::Receiver<HashMap<String, String>>,
+) -> io::Result<(String, String, H3ServerConnection)> {
     let h3 = h3_quinn::Connection::new(conn.clone());
     let mut h3_conn: h3::server::Connection<_, bytes::Bytes> = h3::server::builder()
         .build(h3)
@@ -425,9 +452,8 @@ async fn authenticate_hy2(
 
     while let Some(_chunk) = stream.recv_data().await.map_err(io::Error::other)? {}
 
-    let user_name = if let Some(name) = users.get(auth_header) {
-        name.clone()
-    } else {
+    let user_name = users.borrow().get(auth_header).cloned();
+    let Some(user_name) = user_name else {
         let resp = http::Response::builder()
             .status(401)
             .body(())
@@ -452,7 +478,7 @@ async fn authenticate_hy2(
     // Keep HTTP/3 alive until the QUIC connection closes: dropping it immediately
     // sends H3_NO_ERROR over the proxy transport. Leaking it with mem::forget
     // instead retains the UDP socket forever and prevents configuration reload.
-    Ok((user_name, h3_conn))
+    Ok((auth_header.to_owned(), user_name, h3_conn))
 }
 
 fn parse_target_str(s: &str) -> Option<Target> {
@@ -466,75 +492,5 @@ fn parse_target_str(s: &str) -> Option<Target> {
         Some(Target::Ip(SocketAddr::new(ip, port)))
     } else {
         Some(Target::Domain(host.to_string(), port))
-    }
-}
-
-#[derive(Debug)]
-struct SalamanderUdpSocket {
-    inner: Arc<dyn quinn::AsyncUdpSocket>,
-    password: Vec<u8>,
-}
-
-impl quinn::AsyncUdpSocket for SalamanderUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
-        self.inner.clone().create_io_poller()
-    }
-
-    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        let sealed = salamander_seal(&self.password, transmit.contents);
-        let sealed_transmit = quinn::udp::Transmit {
-            destination: transmit.destination,
-            ecn: transmit.ecn,
-            contents: &sealed,
-            segment_size: None,
-            src_ip: transmit.src_ip,
-        };
-        self.inner.try_send(&sealed_transmit)
-    }
-
-    fn poll_recv(
-        &self,
-        cx: &mut Context<'_>,
-        bufs: &mut [std::io::IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
-    ) -> Poll<io::Result<usize>> {
-        loop {
-            let res = std::task::ready!(self.inner.poll_recv(cx, bufs, meta))?;
-            if res == 0 {
-                return Poll::Ready(Ok(0));
-            }
-            let mut out_count = 0;
-            for i in 0..res {
-                let len = meta[i].len;
-                if let Some(plain) = salamander_open(&self.password, &bufs[i][..len]) {
-                    bufs[out_count][..plain.len()].copy_from_slice(&plain);
-                    meta[out_count].addr = meta[i].addr;
-                    meta[out_count].len = plain.len();
-                    meta[out_count].stride = plain.len();
-                    meta[out_count].ecn = meta[i].ecn;
-                    meta[out_count].dst_ip = meta[i].dst_ip;
-                    out_count += 1;
-                }
-            }
-            if out_count > 0 {
-                return Poll::Ready(Ok(out_count));
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.inner.local_addr()
-    }
-
-    fn may_fragment(&self) -> bool {
-        false
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        1
-    }
-
-    fn max_receive_segments(&self) -> usize {
-        1
     }
 }
