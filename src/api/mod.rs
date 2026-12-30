@@ -117,40 +117,62 @@ async fn handle(req: Request<Incoming>, auth: &Auth, control: &Control) -> io::R
     };
     let control = control.snapshot();
     let get = parts.method == hyper::Method::GET;
-    let data = if !get {
-        let encoding = parts.headers.get(header::CONTENT_ENCODING).cloned();
-        if parts
-            .headers
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|len| len > BODY_LIMIT as u64)
-        {
-            return Ok(bad_request(StatusCode::PAYLOAD_TOO_LARGE));
-        }
-        let collected = match timeout(
-            Duration::from_secs(60),
-            Limited::new(body, BODY_LIMIT).collect(),
-        )
-        .await
-        {
-            Err(_) => return Ok(bad_request(StatusCode::REQUEST_TIMEOUT)),
-            Ok(Err(_)) => return Ok(bad_request(StatusCode::PAYLOAD_TOO_LARGE)),
-            Ok(Ok(body)) => body,
-        };
-        let parsed = tokio::task::spawn_blocking(move || {
-            let encoding = encoding.as_ref().map_or(&b"identity"[..], |v| v.as_bytes());
-            decode(collected.aggregate().reader(), encoding, BODY_LIMIT)
-        })
-        .await?;
-        match parsed {
-            Ok(value) => value,
-            Err(status) => return Ok(bad_request(status)),
-        }
+    if get {
+        return Ok(commands::dispatch(path, true, Value::Null, &control).await);
+    }
+    let access = commands::changes_access(path);
+    // Take the FIFO lock before spawning so a slow add cannot overtake a revoke.
+    // Leave health, stop and profile uploads independent.
+    static UPDATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = if access {
+        Some(UPDATES.lock().await)
     } else {
-        Value::Null
+        None
     };
-    Ok(commands::dispatch(path, get, data, &control).await)
+    let handle_body = async move {
+        let _guard = guard;
+        let path = parts.uri.path();
+        match read_body(parts.headers, body).await {
+            Ok(data) => commands::dispatch(path, false, data, &control).await,
+            Err(status) => {
+                if access {
+                    let _ = control.stop().await;
+                }
+                bad_request(status)
+            }
+        }
+    };
+    // Finish an authenticated change even if the HTTP peer stops reading.
+    if access {
+        Ok(tokio::spawn(handle_body).await?)
+    } else {
+        Ok(handle_body.await)
+    }
+}
+
+async fn read_body(headers: hyper::HeaderMap, body: Incoming) -> Result<Value, StatusCode> {
+    let encoding = headers.get(header::CONTENT_ENCODING).cloned();
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|len| len > BODY_LIMIT as u64)
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let collected = timeout(
+        Duration::from_secs(60),
+        Limited::new(body, BODY_LIMIT).collect(),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    tokio::task::spawn_blocking(move || {
+        let encoding = encoding.as_ref().map_or(&b"identity"[..], |v| v.as_bytes());
+        decode(collected.aggregate().reader(), encoding, BODY_LIMIT)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 fn decode(input: impl Read, encoding: &[u8], limit: usize) -> Result<Value, StatusCode> {

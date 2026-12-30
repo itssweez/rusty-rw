@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod config;
 mod network;
+mod users;
 
 use std::path::Path;
 use std::time::Duration;

@@ -19,6 +19,7 @@ pub mod route;
 pub mod tls_client;
 pub mod tls_utls;
 mod user_patch;
+pub use user_patch::UserChange;
 pub mod ws;
 
 use std::net::SocketAddr;

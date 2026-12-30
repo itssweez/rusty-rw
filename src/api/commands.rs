@@ -5,10 +5,20 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
 use super::{Reply, reply};
-use crate::{config::Control, network};
+use crate::{config::Control, network, users};
 
 // Panel capabilities are negotiated with the Remnanode version, not the package version.
 const NODE_VERSION: &str = "3.4.6";
+
+pub(super) fn changes_access(path: &str) -> bool {
+    matches!(
+        path,
+        "/node/handler/add-user"
+            | "/node/handler/add-users"
+            | "/node/handler/remove-user"
+            | "/node/handler/remove-users"
+    )
+}
 
 pub(super) fn known(method: &Method, path: &str) -> bool {
     match path {
@@ -17,10 +27,6 @@ pub(super) fn known(method: &Method, path: &str) -> bool {
         | "/node/stats/get-system-stats"
         | "/node/stats/get-users-ip-list" => method == Method::GET,
         "/node/xray/start"
-        | "/node/handler/add-user"
-        | "/node/handler/add-users"
-        | "/node/handler/remove-user"
-        | "/node/handler/remove-users"
         | "/node/handler/drop-users-connections"
         | "/node/handler/drop-ips"
         | "/node/stats/get-user-online-status"
@@ -37,7 +43,7 @@ pub(super) fn known(method: &Method, path: &str) -> bool {
         | "/node/plugin/nftables/block-ips"
         | "/node/plugin/nftables/unblock-ips"
         | "/node/plugin/nftables/recreate-tables" => method == Method::POST,
-        _ => false,
+        _ => method == Method::POST && changes_access(path),
     }
 }
 
@@ -87,6 +93,7 @@ fn valid_internals(value: &Value) -> bool {
 pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Control) -> Reply {
     if !get
         && !data.is_object()
+        && !path.starts_with("/node/handler/")
         && !matches!(
             path,
             "/node/plugin/torrent-blocker/collect" | "/node/plugin/nftables/recreate-tables"
@@ -135,9 +142,15 @@ pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Contr
             };
             stats
         }
-        // Both panel start processors sync even when no plugin is configured.
-        "/node/plugin/sync" if data.get("plugin") == Some(&Value::Null) => {
-            json!({"accepted":false})
+        "/node/plugin/sync" => {
+            let Some(plugin) = data.get("plugin") else {
+                return invalid(&["plugin"]);
+            };
+            let accepted = match users::whitelist(plugin) {
+                Some(command) => control.users(command).await.unwrap_or(false),
+                None => false,
+            };
+            json!({"accepted":accepted})
         }
         "/node/stats/get-users-ip-list" if !ready => json!({"users":[]}),
         "/node/stats/get-user-online-status" if !ready => {
@@ -174,13 +187,28 @@ pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Contr
             }
             empty
         }
-        "/node/handler/add-user"
-        | "/node/handler/add-users"
-        | "/node/handler/remove-user"
-        | "/node/handler/remove-users" => {
-            // Access updates require a full sync until in-process user patches are wired.
-            let _ = control.stop().await;
-            return failure(path, "A001");
+        _ if changes_access(path) => {
+            let route = path.to_owned();
+            let update = spawn_blocking(move || users::update(&route, data)).await;
+            let Ok(Ok(command)) = update else {
+                let _ = control.stop().await;
+                return match update {
+                    Ok(Err(field)) => invalid(&[field]),
+                    _ => failure(path, "A001"),
+                };
+            };
+            // Panel queues only check HTTP success for changes to access rights.
+            if !matches!(control.users(command).await, Ok(true)) {
+                return failure(path, "A001");
+            }
+            json!({"success":true,"error":null})
+        }
+        "/node/handler/drop-users-connections" | "/node/handler/drop-ips" => {
+            let by_ip = path == "/node/handler/drop-ips";
+            let Some(command) = users::drop_connections(&data, by_ip) else {
+                return invalid(&[if by_ip { "ips" } else { "userIds" }]);
+            };
+            json!({"success":control.users(command).await.unwrap_or(false)})
         }
         _ => return failure(path, "A001"),
     };

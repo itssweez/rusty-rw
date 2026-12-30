@@ -44,10 +44,108 @@ struct Change {
     clients: Vec<Value>,
 }
 
+/// The panel replaces all memberships of each named account in one command.
+pub struct UserChange {
+    pub username: String,
+    /// Inbound tag, panel protocol and client settings.
+    pub inbounds: Vec<(String, String, Value)>,
+}
+
+impl BoxInstance {
+    pub async fn update_users(&mut self, changes: Vec<UserChange>) -> anyhow::Result<()> {
+        let mut names = HashSet::with_capacity(changes.len());
+        let mut revoked = HashSet::new();
+        let mut additions = HashMap::<String, HashMap<String, (String, Value)>>::new();
+        for change in changes {
+            let name = change.username;
+            ensure!(!name.is_empty(), "empty username");
+            if change.inbounds.is_empty() {
+                revoked.insert(name.clone());
+            }
+            for (tag, protocol, client) in change.inbounds {
+                ensure!(client["email"] == name, "mismatched username");
+                let previous = additions
+                    .entry(tag)
+                    .or_default()
+                    .insert(name.clone(), (protocol, client));
+                ensure!(previous.is_none(), "duplicate inbound");
+            }
+            ensure!(names.insert(name), "duplicate username");
+        }
+
+        let mut inbounds = Vec::new();
+        let active = self
+            .listeners
+            .iter()
+            .filter(|l| l.table.is_some())
+            .map(|l| (&self.root["inbounds"][l.index], Some(&l.slots)));
+        let inactive = self.root["_node"]["inactive"]
+            .as_object()
+            .into_iter()
+            .flat_map(|entries| entries.values().map(|entry| (entry, None)));
+        for (entry, slots) in active.chain(inactive) {
+            let tag = entry["tag"].as_str().context("missing inbound tag")?;
+            let protocol = match entry["type"].as_str() {
+                Some("hysteria2") => "hysteria",
+                Some("shadowsocks")
+                    if entry["method"]
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("2022-")) =>
+                {
+                    "shadowsocks22"
+                }
+                Some(kind) => kind,
+                None => anyhow::bail!("missing protocol"),
+            };
+            let mut added = additions.remove(tag).unwrap_or_default();
+            if slots.is_none() && added.is_empty() {
+                continue;
+            }
+            let mut clients = Vec::with_capacity(added.len());
+            let mut remove = Vec::new();
+            for name in &names {
+                let old = slots
+                    .and_then(|index| index.get(name))
+                    .map(|&i| &entry["users"][i]);
+                if let Some((kind, mut client)) = added.remove(name) {
+                    ensure!(kind == protocol, "mismatched protocol");
+                    if let Some(level) = old.and_then(|v| v.get("level")) {
+                        client["level"] = level.clone();
+                    }
+                    if old != Some(&client) {
+                        clients.push(client);
+                    }
+                } else if old.is_some() {
+                    remove.push(name.clone());
+                }
+            }
+            if !clients.is_empty() || !remove.is_empty() {
+                inbounds.push(Change {
+                    tag: tag.to_owned(),
+                    remove,
+                    clients,
+                });
+            }
+        }
+        ensure!(additions.is_empty(), "unknown inbound");
+        if inbounds.is_empty() {
+            return Ok(());
+        }
+        apply_batch(self, Batch { inbounds }).await?;
+        // A rapid re-add can coalesce watch notifications. Signal existing
+        // sessions on a complete revoke, regardless of Connection Drop exclusions.
+        crate::clash_state::kick_users(&revoked, &[]);
+        Ok(())
+    }
+}
+
 // Runs on the same queue as full reloads. No listener is modified until every
 // changed credential is validated, including collisions with unchanged users.
 pub(super) async fn apply(instance: &mut BoxInstance, data: Value) -> anyhow::Result<()> {
-    let batch: Batch = serde_json::from_value(data)?;
+    apply_batch(instance, serde_json::from_value(data)?).await
+}
+
+async fn apply_batch(instance: &mut BoxInstance, batch: Batch) -> anyhow::Result<()> {
     ensure!(!batch.inbounds.is_empty(), "empty batch");
     ensure!(instance.root["inbounds"].is_array(), "missing inbounds");
     let mut tags = HashSet::new();
