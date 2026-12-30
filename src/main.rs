@@ -45,6 +45,11 @@ fn run() -> Result<()> {
         .context("invalid NODE_PORT")?;
     ensure!(port != 0, "invalid NODE_PORT");
     let auth = auth::Auth::load().context("invalid SECRET_KEY or TLS configuration")?;
+    let disable_hash_check = match std::env::var("DISABLE_HASHED_SET_CHECK").as_deref() {
+        Ok("true") => true,
+        Ok("false" | "") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("DISABLE_HASHED_SET_CHECK must be true or false"),
+    };
     let hw = HardwareProfile::detect();
     let runtime = Builder::new_multi_thread()
         .worker_threads(hw.workers)
@@ -52,7 +57,7 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let (control, owner) = config::channel();
+        let (control, owner) = config::channel(disable_hash_check);
         // Keep profile work on the calling thread, outside the I/O workers.
         let mut server = tokio::spawn(api::serve(port, auth, control));
         tokio::pin!(owner);

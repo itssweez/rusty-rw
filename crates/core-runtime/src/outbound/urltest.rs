@@ -104,6 +104,14 @@ impl Urltest {
         &self.shared.members
     }
 
+    // Resolved indices include the configured fallback as well as regular members.
+    pub(crate) fn contains_index(&self, index: usize) -> bool {
+        self.shared
+            .resolved
+            .get()
+            .is_some_and(|members| members.contains(&index))
+    }
+
     fn position(&self, advance: bool) -> usize {
         let group = &self.shared;
         if group.eligible.is_none()

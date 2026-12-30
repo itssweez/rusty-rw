@@ -51,7 +51,7 @@ fn invalid(field: &[&str]) -> Reply {
     )
 }
 
-fn failure(path: &str, code: &str) -> Reply {
+pub(super) fn failure(path: &str, code: &str) -> Reply {
     let time = x509_cert::der::DateTime::from_system_time(SystemTime::now())
         .map(|t| t.to_string())
         .unwrap_or_default();
@@ -84,7 +84,7 @@ fn valid_internals(value: &Value) -> bool {
         })
 }
 
-pub(super) async fn dispatch(path: &str, get: bool, mut data: Value, control: &Control) -> Reply {
+pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Control) -> Reply {
     if !get
         && !data.is_object()
         && !matches!(
@@ -107,13 +107,11 @@ pub(super) async fn dispatch(path: &str, get: bool, mut data: Value, control: &C
             if !data["xrayConfig"].is_object() {
                 return invalid(&["xrayConfig"]);
             }
-            let profile = data["xrayConfig"].take();
-            drop(data);
             let Ok(system) = spawn_blocking(|| network::system(true)).await else {
                 return failure(path, "A010");
             };
             let error = control
-                .start(profile)
+                .start(data)
                 .await
                 .err()
                 .map(|e| core_runtime::panel::message(&e));

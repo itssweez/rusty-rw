@@ -119,6 +119,11 @@ fn is_managed(root: &Value) -> bool {
     root["_node"]["api"].is_object()
 }
 
+struct PreparedRouter {
+    inner: route::RouterInner,
+    dns: Option<Arc<dns::DnsService>>,
+}
+
 impl BoxInstance {
     /// Local addresses of all started inbounds.
     pub fn inbound_addrs(&self) -> &[(String, SocketAddr)] {
@@ -137,7 +142,7 @@ impl BoxInstance {
 
     /// Perform in-place hot reload without stopping inbounds or dropping connections.
     pub async fn reload_in_place(&mut self, new_root: &Value) -> anyhow::Result<()> {
-        self.apply_config(new_root.clone()).await
+        self.apply_config(new_root.clone(), false).await
     }
 
     async fn set_torrent(&mut self, settings: Value) -> anyhow::Result<()> {
@@ -149,7 +154,11 @@ impl BoxInstance {
         // Reload only the routing state. Keep every listener and user table.
         let mut root = std::mem::take(&mut self.root);
         let old = std::mem::replace(&mut root["_node"]["torrent"], settings);
-        let result = self.reload_router(&root).await;
+        let result = async {
+            let prepared = self.prepare_router(&root).await?;
+            self.install_router(&root, prepared).await
+        }
+        .await;
         if result.is_err() {
             root["_node"]["torrent"] = old;
         }
@@ -157,51 +166,42 @@ impl BoxInstance {
         result
     }
 
-    async fn reload_router(&mut self, new_root: &Value) -> anyhow::Result<()> {
-        // 1. Build and validate new router inner BEFORE mutating anything running
-        let new_inner = Router::build_inner(new_root)?;
+    async fn prepare_router(&self, root: &Value) -> anyhow::Result<PreparedRouter> {
+        let inner = Router::build_inner(root)?;
+        let dns = dns::DnsService::build_with_registry(root, inner.rule_sets()).context("dns")?;
 
-        // 2. Build and validate new DNS service BEFORE mutating anything running
-        let new_dns = dns::DnsService::build_with_registry(new_root, new_inner.rule_sets())
-            .context("dns section")?;
-
-        // Panel assets use the default outbound. Fetch through the live router
-        // before publishing any DNS or routing rules that depend on them.
-        let managed = is_managed(new_root);
-        if managed {
-            new_inner
+        // Both embedded and supervised panel profiles fetch through the live router.
+        if root.get("_node").is_some() {
+            inner
                 .rule_sets()
                 .remotes
                 .start_all_with(&self.router, false)
                 .await
                 .context("geodata")?;
+            inner.start_endpoints().await.context("outbounds")?;
         }
+        Ok(PreparedRouter { inner, dns })
+    }
 
-        // 3. Migrate active DNS cache, server addrs, reverse mappings, and fakeip pools
-        if let (Some(new_svc), Some(old_svc)) = (&new_dns, &self.dns) {
-            new_svc.migrate_from(old_svc);
-        }
-
-        // 4. Publish the new routes, retaining selector and probe state.
-        self.router.apply_inner(new_inner).await?;
-
-        // 5. Connect DNS service to the shared router and publish globally
-        if let Some(service) = &new_dns {
+    async fn install_router(&mut self, root: &Value, next: PreparedRouter) -> anyhow::Result<()> {
+        if let Some(service) = &next.dns {
+            if let Some(old) = &self.dns {
+                service.migrate_from(old);
+            }
             service.set_router(Arc::clone(&self.router));
         }
-        dns::set_service(new_dns.clone());
-        self.dns = new_dns;
-
-        // 6. Start remote rule sets and endpoints for the new router
+        self.router.apply_inner(next.inner).await?;
+        dns::set_service(next.dns.clone());
+        self.dns = next.dns;
         let sets = self.router.rule_sets();
-        if managed {
+        if root.get("_node").is_some() {
             sets.remotes.spawn_updaters(Arc::clone(&self.router));
         } else {
             sets.start_remote(&self.router).await?;
+            self.router.start_endpoints().await?;
         }
-        self.router.start_endpoints().await?;
 
-        logging::configure(&new_root["log"]);
+        logging::configure(&root["log"]);
         Ok(())
     }
 
@@ -262,23 +262,81 @@ impl Drop for BoxInstance {
     }
 }
 
+// Compare route inputs without walking the account tables. Moving an ingress
+// alone matters only when a rule matches the local port.
+fn same_routes(a: &Value, b: &Value) -> bool {
+    if [
+        "routing",
+        "dns",
+        "fakeDns",
+        "fakedns",
+        "reverse",
+        "observatory",
+        "burstObservatory",
+        "geodata",
+        "outbounds",
+    ]
+    .iter()
+    .any(|key| a.get(*key) != b.get(*key))
+        || a["_node"]["geodata"] != b["_node"]["geodata"]
+        || a["_node"]["listeners"] != b["_node"]["listeners"]
+    {
+        return false;
+    }
+    let local_port = a["routing"]["rules"]
+        .as_array()
+        .is_some_and(|rules| rules.iter().any(|rule| rule.get("localPort").is_some()));
+    let old = a["inbounds"].as_array().unwrap();
+    let new = b["inbounds"].as_array().unwrap();
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(left, right)| {
+            left["tag"] == right["tag"]
+                && left["type"] == right["type"]
+                && (!local_port
+                    || (left["listen_port"] == right["listen_port"]
+                        && left["listen_ports"] == right["listen_ports"]))
+        })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum ApplyMode {
+    Compare,
+    Changed,
+    Force,
+}
+
 /// Apply an owned Remnawave profile in-process, without a supervisor socket.
-pub async fn apply_profile(active: &mut Option<BoxInstance>, profile: Value) -> anyhow::Result<()> {
+pub async fn apply_profile(
+    active: &mut Option<BoxInstance>,
+    profile: Value,
+    mode: ApplyMode,
+) -> anyhow::Result<()> {
     let root = panel::for_check(profile)?;
+    if let Some(instance) = active
+        && instance.listeners.iter().any(|l| l.running.stopped())
+    {
+        instance.shutdown_wait().await;
+        *active = None;
+        dns::set_service(None);
+    }
     let Some(instance) = active else {
         *active = Some(start_owned(root).await?);
         return Ok(());
     };
-    if instance.root == root {
+    if mode == ApplyMode::Compare && instance.root == root {
         return Ok(());
     }
+    let recheck = !same_routes(&instance.root, &root);
     let previous = instance.router.inner();
-    let result = instance.apply_config(root).await;
-    // A failed rollback must not leave a partially changed service online.
-    if result.is_err()
-        && (!Arc::ptr_eq(&previous, &instance.router.inner())
-            || instance.listeners.iter().any(|l| l.running.stopped()))
+    let result = instance.apply_config(root, mode == ApplyMode::Force).await;
+    if result.is_ok() {
+        if recheck {
+            instance.router.recheck_routes().await;
+        }
+    } else if !Arc::ptr_eq(&previous, &instance.router.inner())
+        || instance.listeners.iter().any(|l| l.running.stopped())
     {
+        // A failed rollback must not leave a partially changed service online.
         instance.shutdown_wait().await;
         *active = None;
         dns::set_service(None);
@@ -293,7 +351,6 @@ pub async fn start(root: &Value) -> anyhow::Result<BoxInstance> {
 
 async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
     core_tls::install_default_provider();
-    logging::configure(&root["log"]);
     let (sender, reloads) = tokio::sync::mpsc::channel(1);
     // Drop aborts the router's probes and bridges even on a failed or cancelled start.
     let mut instance = BoxInstance {
@@ -309,8 +366,16 @@ async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
     let router = &instance.router;
     // remote rule sets fetch before the instance is up: a failed first fetch
     // aborts the start, exactly like `RemoteRuleSet.StartContext`
-    router.rule_sets().start_remote(router).await?;
-    router.start_endpoints().await?;
+    let sets = router.rule_sets();
+    if root.get("_node").is_some() {
+        sets.remotes
+            .start_all_with(router, false)
+            .await
+            .context("geodata")?;
+    } else {
+        sets.remotes.start_all(router).await?;
+    }
+    router.start_endpoints().await.context("outbounds")?;
     let dns_service =
         dns::DnsService::build_with_registry(root, &router.rule_sets()).context("dns section")?;
     if let Some(service) = &dns_service {
@@ -325,8 +390,7 @@ async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
         .unwrap_or(&empty);
     let mut pending = Vec::with_capacity(list.len());
     for (i, obj) in list.iter().enumerate() {
-        let ty = obj
-            .get("type")
+        obj.get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("inbounds[{i}]: missing type"))?;
         let tag = obj
@@ -336,12 +400,14 @@ async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
             .to_string();
         let bound = managed::Bound::bind(obj, Arc::clone(router), Default::default())
             .await
-            .with_context(|| format!("inbounds[{i}]: {ty}"))?;
+            .map_err(|error| managed::bind_error(root, i, error))?;
         instance.inbounds.push((tag, bound.addr));
         pending.push(bound);
     }
 
     // Do not admit clients on an early port if a later bind fails.
+    logging::configure(&root["log"]);
+    sets.remotes.spawn_updaters(Arc::clone(router));
     dns::set_service(instance.dns.clone());
     clash_state::policy::configure(root);
     for (i, bound) in pending.into_iter().enumerate() {
@@ -411,7 +477,7 @@ pub async fn run(root: Value) -> anyhow::Result<()> {
                     let change = match request.change {
                         Reload::Users(data) => user_patch::apply(&mut instance, data).await,
                         Reload::Torrent(settings) => instance.set_torrent(settings).await,
-                        Reload::Apply(root) => instance.apply_config(root).await,
+                        Reload::Apply(root) => instance.apply_config(root, false).await,
                     };
                     let result = match change {
                         Ok(()) => Ok(None),

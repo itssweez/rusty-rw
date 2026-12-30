@@ -62,6 +62,42 @@ fn networks(entry: &Value) -> (bool, bool) {
     }
 }
 
+// Empty inbounds are kept separately. Recover the original index for diagnostics.
+fn inbound_path(root: &Value, index: usize) -> String {
+    let tag = &root["inbounds"][index]["tag"];
+    let position = root["_node"]["listeners"]
+        .as_array()
+        .filter(|list| list.get(index).is_none_or(|info| &info["tag"] != tag))
+        .and_then(|list| list.iter().position(|info| &info["tag"] == tag))
+        .unwrap_or(index);
+    format!("inbounds[{position}]")
+}
+
+pub(super) fn bind_error(root: &Value, index: usize, error: anyhow::Error) -> anyhow::Error {
+    let mut path = inbound_path(root, index);
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        use std::io::ErrorKind;
+        match io.kind() {
+            ErrorKind::AddrInUse if root["inbounds"][index]["listen_unix"].is_null() => {
+                path.push_str(".port");
+            }
+            ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable => path.push_str(".listen"),
+            _ => {}
+        }
+    }
+    error.context(path)
+}
+
+// Standalone configurations can request an ephemeral port. Panel listeners
+// already have a fixed port, so rollback can borrow the whole account table.
+fn fixed_port(entry: &Value, addr: SocketAddr) -> std::borrow::Cow<'_, Value> {
+    let mut entry = std::borrow::Cow::Borrowed(entry);
+    if entry["listen_port"] == 0 && addr.port() != 0 {
+        entry.to_mut()["listen_port"] = addr.port().into();
+    }
+    entry
+}
+
 fn address(entry: &Value) -> Option<SocketAddr> {
     inbound::parse_listen(entry.as_object()?, "inbound")
         .ok()
@@ -654,7 +690,8 @@ impl Running {
     }
 
     pub fn stopped(&self) -> bool {
-        self.task.is_none()
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+            || self.extra.iter().any(Self::stopped)
     }
 
     pub fn abort(&self) {
@@ -710,9 +747,13 @@ impl Drop for Running {
 }
 
 impl BoxInstance {
-    pub(super) async fn apply_config(&mut self, root: Value) -> anyhow::Result<()> {
+    pub(super) async fn apply_config(
+        &mut self,
+        root: Value,
+        force_restart: bool,
+    ) -> anyhow::Result<()> {
         let plan = crate::reload_plan(&self.root, &root, &self.inbounds)
-            .context("cannot reload in-place: inbounds or node API changed")?;
+            .context("inbounds: cannot reload in-place")?;
         let mut next = vec![None; self.inbounds.len()];
         let mut addresses = Vec::with_capacity(plan.len());
         let mut pending = Vec::new();
@@ -744,12 +785,20 @@ impl BoxInstance {
             let entry = &root["inbounds"][i];
             let addr = match *slot {
                 Slot::Keep(old) => {
-                    anyhow::ensure!(!release.contains(&old), "conflicting listener");
+                    anyhow::ensure!(
+                        !release.contains(&old),
+                        "{}.port: conflicting listener",
+                        inbound_path(&root, i)
+                    );
                     next[old] = Some(i);
                     self.inbounds[old].1
                 }
                 Slot::QuicPorts(old, addr) => {
-                    anyhow::ensure!(!release.contains(&old), "conflicting listener");
+                    anyhow::ensure!(
+                        !release.contains(&old),
+                        "{}.port: conflicting listener",
+                        inbound_path(&root, i)
+                    );
                     next[old] = Some(i);
                     let position = sources[old].unwrap();
                     let running = &self.listeners[position].running;
@@ -799,7 +848,7 @@ impl BoxInstance {
                         let bound =
                             Bound::bind_group(entry, self.router.clone(), sockets, previous)
                                 .await
-                                .with_context(|| format!("inbounds[{i}]"))?;
+                                .map_err(|error| bind_error(&root, i, error))?;
                         let addr = bound.addr;
                         pending.push((i, bound));
                         addr
@@ -807,7 +856,11 @@ impl BoxInstance {
                 }
             };
             if let Some(name) = entry["listen_unix"].as_str() {
-                anyhow::ensure!(claimed_unix.insert(name), "duplicate Unix socket");
+                anyhow::ensure!(
+                    claimed_unix.insert(name),
+                    "{}.listen: duplicate Unix socket",
+                    inbound_path(&root, i)
+                );
             } else if supports(entry) {
                 let (tcp, udp) = networks(entry);
                 let extra = entry["listen_ports"]
@@ -819,7 +872,8 @@ impl BoxInstance {
                 for addr in std::iter::once(addr).chain(extra) {
                     anyhow::ensure!(
                         (!tcp || claimed_tcp.insert(addr)) && (!udp || claimed_udp.insert(addr)),
-                        "duplicate listener address {addr}"
+                        "{}.port: duplicate listener address {addr}",
+                        inbound_path(&root, i)
                     );
                     if let Some(change) = &mut change
                         && !change.removed.remove(&addr)
@@ -849,24 +903,37 @@ impl BoxInstance {
                         || old.get("password") != entry.get("password")
                         || old.get("users") != entry.get("users"))
                 {
-                    updates.push((i, table.prepare(entry)?));
+                    updates.push((
+                        i,
+                        table.prepare(entry).with_context(|| {
+                            format!("{}.settings.clients", inbound_path(&root, index))
+                        })?,
+                    ));
                 }
                 if matches!(plan[index], Slot::Bind { .. }) {
                     continue;
                 }
-                let at = entry["tag"].as_str().unwrap_or("inbound");
                 if let Some(sender) = &listener.running.settings
-                    && !same_except(old, entry, "users")
+                    && (force_restart || !same_except(old, entry, "users"))
                 {
-                    settings.push((
-                        sender.clone(),
-                        proxy::Settings::build(entry, at, Some((old, &sender.borrow())))?,
-                    ));
+                    let at = inbound_path(&root, index);
+                    let previous = sender.borrow();
+                    let config = proxy::Settings::build(
+                        entry,
+                        &at,
+                        (!force_restart).then_some((old, &*previous)),
+                    )
+                    .with_context(|| format!("{at}.streamSettings"))?;
+                    settings.push((sender.clone(), config));
                 }
                 if listener.running.quic.is_some()
-                    && (old["tls"] != entry["tls"] || old["quic_params"] != entry["quic_params"])
+                    && (force_restart
+                        || old["tls"] != entry["tls"]
+                        || old["quic_params"] != entry["quic_params"])
                 {
-                    let config = ServerTls::quic_inbound(entry, at)?;
+                    let at = inbound_path(&root, index);
+                    let config = ServerTls::quic_inbound(entry, &at)
+                        .with_context(|| format!("{at}.streamSettings.tlsSettings"))?;
                     for worker in std::iter::once(&listener.running).chain(&listener.running.extra)
                     {
                         if let Some((endpoint, _)) = &worker.quic {
@@ -880,6 +947,11 @@ impl BoxInstance {
                 }
             }
         }
+        let prepared = if force_restart || !same_except(&self.root, &root, "inbounds") {
+            Some(self.prepare_router(&root).await?)
+        } else {
+            None
+        };
         // A wildcard bind, new socket options or a TUN device can require
         // exclusive access. Interrupt only the conflicting accept loops, last.
         let mut paused = Vec::new();
@@ -946,17 +1018,10 @@ impl BoxInstance {
                         }
                     }
                 }
-                let mut fixed;
-                let entry = if entry["listen_port"] == 0 && addr.port() != 0 {
-                    fixed = entry.clone();
-                    fixed["listen_port"] = addr.port().into();
-                    &fixed
-                } else {
-                    entry
-                };
-                let bound = Bound::bind(entry, self.router.clone(), sockets)
+                let entry = fixed_port(entry, addr);
+                let bound = Bound::bind(&entry, self.router.clone(), sockets)
                     .await
-                    .with_context(|| format!("inbounds[{i}]"))?;
+                    .map_err(|error| bind_error(&root, i, error))?;
                 if extra.is_some() {
                     changes.get_mut(&i).unwrap().added.push(bound);
                 } else {
@@ -985,8 +1050,8 @@ impl BoxInstance {
                     }
                 }
             }
-            if !same_except(&self.root, &root, "inbounds") {
-                self.reload_router(&root).await?;
+            if let Some(prepared) = prepared {
+                self.install_router(&root, prepared).await?;
             }
             Ok(())
         }
@@ -1017,10 +1082,7 @@ impl BoxInstance {
             for (position, _connections) in paused {
                 let listener = &mut self.listeners[position];
                 let old = listener.index;
-                let mut entry = self.root["inbounds"][old].clone();
-                if entry["listen_port"] == 0 {
-                    entry["listen_port"] = self.inbounds[old].1.port().into();
-                }
+                let entry = fixed_port(&self.root["inbounds"][old], self.inbounds[old].1);
                 let sockets = Sockets {
                     sessions: listener.running.sockets.sessions.clone(),
                     ..Default::default()

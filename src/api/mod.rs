@@ -105,6 +105,16 @@ async fn handle(req: Request<Incoming>, auth: &Auth, control: &Control) -> io::R
         // Remnanode closes the socket on failed JWT or an unknown endpoint.
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // Bound full bodies before buffering and decoding. Allow one application and one waiter.
+    static STARTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _upload = if path == "/node/xray/start" {
+        let Ok(permit) = STARTS.try_acquire() else {
+            return Ok(commands::failure(path, "A001"));
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let control = control.snapshot();
     let get = parts.method == hyper::Method::GET;
     let data = if !get {

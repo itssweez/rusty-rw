@@ -10,6 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use anyhow::Context;
 use core_config::validate::Fallbacks;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -492,7 +493,7 @@ impl Listener {
         if uses_kcp(obj) {
             let socket = sockets
                 .udp(addr, options)
-                .map_err(|e| anyhow::anyhow!("{at}: bind {addr}: {e}"))?;
+                .with_context(|| format!("{at}: bind {addr}"))?;
             return Ok(Self::Kcp(crate::kcp::Listener::new(
                 socket,
                 sockets,
@@ -505,7 +506,7 @@ impl Listener {
         Ok(Self::Tcp(
             sockets
                 .tcp(addr, options)
-                .map_err(|e| anyhow::anyhow!("{at}: bind {addr}: {e}"))?,
+                .with_context(|| format!("{at}: bind {addr}"))?,
         ))
     }
 

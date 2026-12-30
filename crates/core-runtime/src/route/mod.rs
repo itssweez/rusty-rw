@@ -5,6 +5,7 @@ pub mod mmap_set;
 pub mod neighbor;
 pub(crate) mod panel;
 pub mod process;
+mod recheck;
 mod reverse;
 pub mod rule;
 pub mod rule_set;
