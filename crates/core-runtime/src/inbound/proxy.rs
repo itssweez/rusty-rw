@@ -174,7 +174,7 @@ fn vless_users(obj: &Value, at: &str) -> anyhow::Result<VlessUsers> {
         .get("users")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("{at}: missing users"))?;
-    if list.is_empty() {
+    if list.is_empty() && !crate::managed::serves_local_reality(obj) {
         anyhow::bail!("{at}: users is required and must not be empty");
     }
     let mut out = HashMap::with_capacity(list.len());

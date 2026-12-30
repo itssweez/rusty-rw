@@ -90,7 +90,9 @@ pub(super) async fn apply(instance: &mut BoxInstance, data: Value) -> anyhow::Re
             "ambiguous account names"
         );
         let mut names = HashSet::new();
-        let close = users.len() == change.remove.len() && change.clients.is_empty();
+        let close = users.len() == change.remove.len()
+            && change.clients.is_empty()
+            && !crate::managed::serves_local_reality(inbound);
         let mut old = Vec::new();
         for name in &change.remove {
             ensure!(names.insert(name.as_str()), "duplicate removal");

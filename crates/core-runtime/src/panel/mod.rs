@@ -306,6 +306,7 @@ fn prepare(mut root: Value, mut node: Value) -> Result<Value> {
         listeners.push(info);
         if crate::managed::supports_user_patches(entry)
             && entry["users"].as_array().is_some_and(Vec::is_empty)
+            && !crate::managed::serves_local_reality(entry)
         {
             // Reserve no socket until the first client is admitted. User patches
             // can only reopen a listener declared by the accepted profile.

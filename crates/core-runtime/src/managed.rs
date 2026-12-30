@@ -29,6 +29,14 @@ pub(super) fn supports_user_patches(entry: &Value) -> bool {
     )
 }
 
+// A local REALITY target can serve the panel itself even with no proxy users.
+pub(super) fn serves_local_reality(entry: &Value) -> bool {
+    entry["type"] == "vless"
+        && entry["tls"]["reality"]["handshake"]["server"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(['/', '@']))
+}
+
 pub(super) fn supports(entry: &Value) -> bool {
     supports_user_patches(entry)
         || matches!(
