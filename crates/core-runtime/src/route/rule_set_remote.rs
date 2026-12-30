@@ -9,19 +9,10 @@ use tokio::sync::Mutex;
 
 use serde_json::Value;
 
-use super::super::cache_file::{BUCKET_RULE_SET, SharedCacheFile, saved_binary};
 use super::super::http_client::HttpClient;
 use super::super::logging;
 use super::rule_set::RuleSet;
 use crate::route::Router;
-
-/// `sha256` over the (tag-expanded) URL, as the reference keys the cache.
-fn url_hash(url: &str) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(url.as_bytes());
-    hasher.finalize().into()
-}
 
 fn sha256_digest(data: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -51,6 +42,13 @@ pub fn default_tsrs_cache_path(tag: &str) -> std::path::PathBuf {
     {
         std::env::temp_dir().join(format!("tachyon-rulesets/{tag}.tsrs"))
     }
+}
+
+pub(super) fn panel_tsrs_cache_path(tag: &str, url: &str) -> String {
+    let key = sha256_digest(format!("{tag}\0{url}").as_bytes());
+    default_tsrs_cache_path(&hex_encode(&key))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Reference default: 24h when `update_interval` is absent.
@@ -149,13 +147,8 @@ impl RemoteRuleSet {
             .map_err(|e| io::Error::other(format!("open tsrs: {e}")))
     }
 
-    /// `RemoteRuleSet.StartContext`: cache file, then initial path, then the
-    /// first fetch. A cache entry saved from a different URL is refetched.
-    pub async fn start(
-        &mut self,
-        router: &Router,
-        cache: Option<&SharedCacheFile>,
-    ) -> io::Result<()> {
+    /// Prefer the local TSRS cache and the initial path before a first fetch.
+    pub async fn start(&mut self, router: &Router) -> io::Result<()> {
         let mut loaded = false;
         let tsrs_path = self.tsrs_cache_path();
         let use_mmap = self.spec.mmap || self.spec.mode.should_use_mmap();
@@ -180,20 +173,6 @@ impl RemoteRuleSet {
             }
         }
 
-        #[allow(clippy::collapsible_if)]
-        if !loaded {
-            if let Some(cache) = cache {
-                match self.restore_from_cache(cache) {
-                    Ok(true) => loaded = true,
-                    Ok(false) => {}
-                    Err(error) => {
-                        logging::warn(format_args!(
-                            "restore cached rule-set, will refetch: {error}"
-                        ));
-                    }
-                }
-            }
-        }
         #[allow(clippy::collapsible_if)]
         if !loaded {
             if let Some(path) = &self.spec.initial_path {
@@ -257,73 +236,16 @@ impl RemoteRuleSet {
             }
         }
         if !loaded {
-            self.fetch(router, true, cache).await.map_err(|error| {
+            self.fetch(router, true).await.map_err(|error| {
                 io::Error::other(format!("initial rule-set: {}: {error}", self.tag()))
             })?;
         }
         Ok(())
     }
 
-    /// Load a cached copy; `Ok(false)` when there is nothing usable.
-    fn restore_from_cache(&mut self, cache: &SharedCacheFile) -> io::Result<bool> {
-        let raw = {
-            let guard = cache.lock().expect("cache file");
-            guard.get(BUCKET_RULE_SET, self.tag().as_bytes())
-        };
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let saved = saved_binary::unmarshal(&raw)
-            .ok_or_else(|| io::Error::other("malformed cached rule-set"))?;
-        if !saved.url_hash.is_empty() && saved.url_hash != url_hash(&self.spec.url) {
-            logging::info(format_args!(
-                "cached rule-set was downloaded from another URL, will refetch"
-            ));
-            return Ok(false);
-        }
-        let rules = parse_payload(&saved.content, self.spec.format.as_deref())?;
-        self.set.replace_rules(rules);
-        self.etag = if saved.last_etag.is_empty() {
-            None
-        } else {
-            Some(saved.last_etag)
-        };
-        self.last_updated =
-            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(saved.last_updated));
-        logging::info(format_args!("restored rule-set {} from cache", self.tag()));
-        Ok(true)
-    }
-
-    fn save_to_cache(&self, cache: &SharedCacheFile, content: &[u8]) {
-        let saved = saved_binary::SavedBinary {
-            last_updated: self
-                .last_updated
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or_else(saved_binary::now_unix),
-            content: content.to_vec(),
-            last_etag: self.etag.clone().unwrap_or_default(),
-            url_hash: url_hash(&self.spec.url),
-        };
-        let mut guard = cache.lock().expect("cache file");
-        guard.put(
-            BUCKET_RULE_SET,
-            self.tag().as_bytes(),
-            saved_binary::marshal(&saved),
-        );
-        if let Err(error) = guard.flush() {
-            logging::error(format_args!("save rule-set cache: {error}"));
-        }
-    }
-
     /// `RemoteRuleSet.fetch`: conditional GET, 304 keeps the current rules.
     /// Supports incremental binary delta updates (`.delta`) and zero-copy mmap.
-    pub async fn fetch(
-        &mut self,
-        router: &Router,
-        is_start: bool,
-        cache: Option<&SharedCacheFile>,
-    ) -> io::Result<()> {
+    pub async fn fetch(&mut self, router: &Router, is_start: bool) -> io::Result<()> {
         let tsrs_path = self.tsrs_cache_path();
         let use_mmap = self.spec.mmap || self.spec.mode.should_use_mmap();
 
@@ -415,11 +337,8 @@ impl RemoteRuleSet {
             .await?;
         match response.status {
             200 => {}
-            304 => {
+            304 if !is_start && self.etag.is_some() => {
                 self.last_updated = Some(std::time::SystemTime::now());
-                if let Some(cache) = cache {
-                    self.touch_cache(cache);
-                }
                 logging::info(format_args!("update rule-set {}: not modified", self.tag()));
                 return Ok(());
             }
@@ -427,8 +346,6 @@ impl RemoteRuleSet {
                 return Err(io::Error::other(format!("unexpected status: {status}")));
             }
         }
-        let _ = is_start;
-
         if response.body.starts_with(b"TSRS") {
             let already_identical = tsrs_path.exists()
                 && std::fs::read(&tsrs_path).is_ok_and(|existing| existing == response.body);
@@ -448,6 +365,8 @@ impl RemoteRuleSet {
                 "updated rule-set {} via TSRS binary",
                 self.tag()
             ));
+        } else if self.spec.format.as_deref() == Some("tsrs") {
+            return Err(io::Error::other("expected a TSRS rule-set"));
         } else {
             let rules = parse_payload(&response.body, self.spec.format.as_deref())?;
             if use_mmap {
@@ -476,34 +395,8 @@ impl RemoteRuleSet {
             self.etag = Some(etag.to_string());
         }
         self.last_updated = Some(std::time::SystemTime::now());
-        if let Some(cache) = cache {
-            self.save_to_cache(cache, &response.body);
-        }
         logging::info(format_args!("updated rule-set {}", self.tag()));
         Ok(())
-    }
-
-    /// 304 keeps the content; only the timestamp moves (reference behaviour).
-    fn touch_cache(&self, cache: &SharedCacheFile) {
-        let raw = {
-            let guard = cache.lock().expect("cache file");
-            guard.get(BUCKET_RULE_SET, self.tag().as_bytes())
-        };
-        let Some(mut saved) = raw.as_deref().and_then(saved_binary::unmarshal) else {
-            return;
-        };
-        saved.last_updated = self
-            .last_updated
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or_else(saved_binary::now_unix);
-        saved.url_hash = url_hash(&self.spec.url);
-        let mut guard = cache.lock().expect("cache file");
-        guard.put(
-            BUCKET_RULE_SET,
-            self.tag().as_bytes(),
-            saved_binary::marshal(&saved),
-        );
     }
 }
 
@@ -528,30 +421,24 @@ impl RemoteRegistry {
 
     /// Fetch every remote set once; a failure aborts the start unless
     /// `TACHYON_RULESET_SOFT_START` asks for the set to be filled later.
-    pub async fn start_all(
-        &self,
-        router: &Arc<Router>,
-        cache: Option<&SharedCacheFile>,
-    ) -> anyhow::Result<()> {
-        self.start_all_with(router, cache, soft_start_enabled())
-            .await
+    pub async fn start_all(&self, router: &Arc<Router>) -> anyhow::Result<()> {
+        self.start_all_with(router, soft_start_enabled()).await
     }
 
-    async fn start_all_with(
+    pub(crate) async fn start_all_with(
         &self,
         router: &Arc<Router>,
-        cache: Option<&SharedCacheFile>,
         soft: bool,
     ) -> anyhow::Result<()> {
         for set in &self.sets {
-            if let Err(error) = set.lock().await.start(router, cache).await {
+            if let Err(error) = set.lock().await.start(router).await {
                 if !soft {
                     return Err(error.into());
                 }
                 logging::warn(format_args!(
                     "{error}: starting with an empty rule-set, retrying in the background"
                 ));
-                let handle = spawn_recovery(Arc::clone(set), Arc::clone(router), cache.cloned());
+                let handle = spawn_recovery(Arc::clone(set), Arc::clone(router));
                 router.track_background_task(handle);
             }
         }
@@ -559,28 +446,27 @@ impl RemoteRegistry {
     }
 
     /// Periodic refresh; the task ends with the process or when aborted on reload.
-    pub fn spawn_updaters(&self, router: Arc<Router>, cache: Option<SharedCacheFile>) {
+    pub fn spawn_updaters(&self, router: Arc<Router>) {
         for set in &self.sets {
             let state = Arc::clone(set);
             let router_c = Arc::clone(&router);
-            let cache = cache.clone();
-            let interval = {
-                let guard = set.try_lock().expect("rule-set mutex");
-                if !guard.spec.cache_interval.is_zero() {
-                    guard.spec.cache_interval
-                } else if !guard.spec.update_interval.is_zero() {
-                    guard.spec.update_interval
-                } else {
-                    DEFAULT_UPDATE_INTERVAL
-                }
-            };
             let handle = tokio::spawn(async move {
+                let interval = {
+                    let guard = state.lock().await;
+                    if !guard.spec.cache_interval.is_zero() {
+                        guard.spec.cache_interval
+                    } else if !guard.spec.update_interval.is_zero() {
+                        guard.spec.update_interval
+                    } else {
+                        DEFAULT_UPDATE_INTERVAL
+                    }
+                };
                 let mut ticker = tokio::time::interval(interval);
                 ticker.tick().await;
                 loop {
                     ticker.tick().await;
                     let mut guard = state.lock().await;
-                    if let Err(error) = guard.fetch(&router_c, false, cache.as_ref()).await {
+                    if let Err(error) = guard.fetch(&router_c, false).await {
                         logging::error(format_args!("fetch rule-set {}: {error}", guard.tag()));
                     }
                 }
@@ -595,13 +481,12 @@ impl RemoteRegistry {
 fn spawn_recovery(
     set: Arc<Mutex<RemoteRuleSet>>,
     router: Arc<Router>,
-    cache: Option<SharedCacheFile>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         for delay in RECOVERY_LADDER {
             tokio::time::sleep(delay).await;
             let mut guard = set.lock().await;
-            match guard.fetch(&router, false, cache.as_ref()).await {
+            match guard.fetch(&router, false).await {
                 Ok(()) => {
                     logging::info(format_args!(
                         "recovered rule-set {} after an empty start",
@@ -644,12 +529,12 @@ pub fn parse_payload(data: &[u8], format: Option<&str>) -> io::Result<Vec<Value>
 }
 
 fn parse_source(data: &[u8]) -> io::Result<Vec<Value>> {
-    let value: Value = serde_json::from_slice(data)
+    let mut value: Value = serde_json::from_slice(data)
         .map_err(|error| io::Error::other(format!("decode rule-set source: {error}")))?;
     let rules = value
-        .get("rules")
-        .and_then(Value::as_array)
-        .cloned()
+        .get_mut("rules")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
         .unwrap_or_default();
     Ok(rules)
 }

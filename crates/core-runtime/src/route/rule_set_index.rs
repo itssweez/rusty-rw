@@ -244,7 +244,11 @@ impl Fallbacks {
     }
 
     pub fn matches(&self, ctx: &ConnContext) -> bool {
-        self.rules.iter().any(|rule| rule.matches(ctx))
+        self.matches_with_source(ctx, false)
+    }
+
+    pub(super) fn matches_with_source(&self, ctx: &ConnContext, source: bool) -> bool {
+        self.rules.iter().any(|rule| rule.matches(ctx, source))
     }
 }
 
@@ -297,19 +301,19 @@ impl FallbackRule {
         FallbackRule::Plain(Box::new(PlainRule::compile(object)))
     }
 
-    fn matches(&self, ctx: &ConnContext) -> bool {
+    fn matches(&self, ctx: &ConnContext, source: bool) -> bool {
         match self {
             FallbackRule::Never => false,
-            FallbackRule::Plain(rule) => rule.matches(ctx),
+            FallbackRule::Plain(rule) => rule.matches(ctx, source),
             FallbackRule::Logical {
                 all,
                 inverted,
                 rules,
             } => {
                 let matched = if *all {
-                    !rules.is_empty() && rules.iter().all(|rule| rule.matches(ctx))
+                    !rules.is_empty() && rules.iter().all(|rule| rule.matches(ctx, source))
                 } else {
-                    rules.iter().any(|rule| rule.matches(ctx))
+                    rules.iter().any(|rule| rule.matches(ctx, source))
                 };
                 matched != *inverted
             }
@@ -413,7 +417,7 @@ impl PlainRule {
         rule
     }
 
-    fn matches(&self, ctx: &ConnContext) -> bool {
+    fn matches(&self, ctx: &ConnContext, source: bool) -> bool {
         // Destination criteria (domain or IP)
         if self.has_domains || self.has_dest_ip {
             let mut dest_matched = false;
@@ -430,14 +434,11 @@ impl PlainRule {
                         .iter()
                         .any(|entry| host.contains(entry.as_ref()));
             }
-            if !dest_matched
-                && self.has_dest_ip
-                && let Target::Ip(addr) = &ctx.destination
-            {
-                dest_matched = match addr.ip() {
+            if !dest_matched && self.has_dest_ip {
+                dest_matched = super::rule_set::any_ip(ctx, source, |ip| match ip {
                     IpAddr::V4(v4) => self.dest_v4.contains(v4.into()),
                     IpAddr::V6(v6) => self.dest_v6.contains(v6.into()),
-                };
+                });
             }
             if !dest_matched {
                 return self.inverted;
@@ -599,6 +600,10 @@ impl RuleSetIndex {
 
     /// The pooled part of the set.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
+        self.matches_with_source(ctx, false)
+    }
+
+    pub(super) fn matches_with_source(&self, ctx: &ConnContext, source: bool) -> bool {
         if self.empty {
             return false;
         }
@@ -617,16 +622,11 @@ impl RuleSetIndex {
                 return true;
             }
         }
-        // `ip_cidr` was only consulted for an IP destination; a domain
-        // destination never matched it, and still does not.
-        if let Target::Ip(addr) = &ctx.destination {
-            let hit = match addr.ip() {
-                IpAddr::V4(v4) => self.dest_v4.contains(v4.into()),
-                IpAddr::V6(v6) => self.dest_v6.contains(v6.into()),
-            };
-            if hit {
-                return true;
-            }
+        if super::rule_set::any_ip(ctx, source, |ip| match ip {
+            IpAddr::V4(v4) => self.dest_v4.contains(v4.into()),
+            IpAddr::V6(v6) => self.dest_v6.contains(v6.into()),
+        }) {
+            return true;
         }
         // The other pools only ever take rules with no destination criteria of
         // their own -- `poolable` decides that -- so each of them stands alone
@@ -712,6 +712,23 @@ impl RuleSetIndex {
         self.keywords
             .as_ref()
             .is_some_and(|keywords| keywords.is_match(host))
+    }
+
+    pub(super) fn has_geoip(&self) -> bool {
+        !self.dest_v4.lens.is_empty() || !self.dest_v6.lens.is_empty()
+    }
+
+    /// An absent family must not match an inverted GeoIP filter.
+    pub(super) fn match_geoip(&self, address: IpAddr) -> Option<bool> {
+        match address {
+            IpAddr::V4(ip) if !self.dest_v4.lens.is_empty() => {
+                Some(self.dest_v4.contains(ip.into()))
+            }
+            IpAddr::V6(ip) if !self.dest_v6.lens.is_empty() => {
+                Some(self.dest_v6.contains(ip.into()))
+            }
+            _ => None,
+        }
     }
 
     /// Whether an address falls inside an indexed destination prefix.

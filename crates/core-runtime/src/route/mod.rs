@@ -3,7 +3,9 @@
 
 pub mod mmap_set;
 pub mod neighbor;
+pub(crate) mod panel;
 pub mod process;
+mod reverse;
 pub mod rule;
 pub mod rule_set;
 pub mod rule_set_index;
@@ -11,7 +13,6 @@ pub mod rule_set_remote;
 pub mod sniff;
 mod sniff_quic;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -29,25 +30,15 @@ pub use rule::{
 };
 
 use crate::dns::{self, QueryMeta};
-use crate::inbound::Conn;
+use crate::inbound::{AnyStream, Conn};
 use crate::logging;
-use crate::outbound::anytls::AnyTls;
 use crate::outbound::block::Block;
-use crate::outbound::chain::Chain;
 use crate::outbound::direct::Direct;
-use crate::outbound::fptn::Fptn;
 use crate::outbound::hysteria2::Hysteria2;
 use crate::outbound::masque::Masque;
-use crate::outbound::mieru::Mieru;
-use crate::outbound::naive::Naive;
-use crate::outbound::openvpn::OpenVpn;
-use crate::outbound::proxy::{HttpOut, Selector, Socks};
+use crate::outbound::proxy::{HttpOut, Socks};
 use crate::outbound::secure::{Trojan, Vless};
 use crate::outbound::shadowsocks::stream::Shadowsocks;
-use crate::outbound::shadowtls::ShadowTls;
-use crate::outbound::snell::Snell;
-use crate::outbound::tailscale::Tailscale;
-use crate::outbound::tuic::Tuic;
 use crate::outbound::urltest::Urltest;
 use crate::outbound::vmess::Vmess;
 use crate::outbound::wireguard::WireGuard;
@@ -58,6 +49,37 @@ pub enum Decision {
     Outbound(usize),
     HijackDns,
 }
+
+/// A denied UDP flow has no upstream socket. Freedom drains for a fixed
+/// duration, whereas a silent blackhole drains until inactivity.
+pub(crate) enum UdpDial {
+    Socket(tokio::net::UdpSocket),
+    /// The peer inside the tunnel, distinct from the local UDP bridge.
+    Tunnel(tokio::net::UdpSocket, SocketAddr),
+    Blocked(Duration),
+    Blackhole,
+}
+
+impl UdpDial {
+    pub(crate) fn into_socket(self) -> io::Result<tokio::net::UdpSocket> {
+        match self {
+            Self::Socket(socket) | Self::Tunnel(socket, _) => Ok(socket),
+            _ => Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "blocked by outbound",
+            )),
+        }
+    }
+}
+
+/// Preserve the actual peer or a finalRules block through Freedom detours.
+#[derive(Default)]
+pub(crate) struct DialInfo {
+    pub peer: Option<SocketAddr>,
+    pub blocked: bool,
+}
+
+pub(crate) type TrackedDial<'a> = (&'a ConnContext, &'a mut DialInfo);
 
 /// Sniff outcome recorded on the context for duplicate-skip logic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +93,9 @@ pub enum SniffError {
 pub struct ConnContext {
     pub inbound: Option<String>,
     pub source: SocketAddr,
+    pub local: Option<SocketAddr>,
+    pub vless_route: Option<u16>,
+    pub http_attrs: Option<Arc<HashMap<String, String>>>,
     pub destination: Target,
     pub origin_destination: Option<Target>,
     pub network: &'static str,
@@ -80,6 +105,8 @@ pub struct ConnContext {
     pub client: Option<String>,
     pub destination_addresses: Vec<IpAddr>,
     pub fakeip: bool,
+    pub dns_outbound: Option<Arc<str>>,
+    pub watched: bool,
     pub sniff_prefix: Vec<u8>,
     pub sniff_error: Option<SniffError>,
     pub sniffer_names: Vec<String>,
@@ -87,9 +114,8 @@ pub struct ConnContext {
     pub sniff_timeout: Option<Duration>,
     pub ip_version: Option<u8>,
     pub route_original_destination: Option<Target>,
-    /// Clash connection view: `(<rule> => <action>, <evidence>)` of the rule that produced
-    /// the decision.
-    pub matched_rule: Option<(String, String)>,
+    /// Effective target of the recorded Freedom chain, retained for policy rechecks.
+    pub freedom_redirect: Option<Box<Target>>,
     /// `route.find_neighbor`: the client's hardware address, when the
     /// neighbour tables know it.
     pub source_mac: Option<neighbor::MacAddr>,
@@ -109,6 +135,9 @@ impl Default for ConnContext {
     fn default() -> Self {
         Self {
             inbound: None,
+            local: None,
+            vless_route: None,
+            http_attrs: None,
             source: SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
             destination: Target::Ip(SocketAddr::new(
                 IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -122,13 +151,15 @@ impl Default for ConnContext {
             client: None,
             destination_addresses: Vec::new(),
             fakeip: false,
+            dns_outbound: None,
+            watched: false,
             sniff_prefix: Vec::new(),
             sniff_error: None,
             sniffer_names: Vec::new(),
             sniff_timeout: None,
             ip_version: None,
             route_original_destination: None,
-            matched_rule: None,
+            freedom_redirect: None,
             source_mac: None,
             source_hostname: None,
             process: None,
@@ -159,8 +190,11 @@ impl ConnContext {
 
 pub enum Outbound {
     Direct(Direct),
-    Desync(crate::outbound::desync::Desync),
+    Loopback(String),
+    Portal(crate::outbound::secure::Portal),
+    Freedom(crate::outbound::freedom::Freedom),
     Block(Block),
+    Dns(Arc<str>),
     Socks(Socks),
     Http(HttpOut),
     Shadowsocks(Shadowsocks),
@@ -168,34 +202,31 @@ pub enum Outbound {
     Trojan(Trojan),
     Vmess(Vmess),
     Hysteria2(Hysteria2),
-    Fptn(Fptn),
-    Masque(Masque),
-    Snell(Snell),
-    Mieru(Mieru),
-    Tuic(Tuic),
+    Masque(Arc<Masque>),
     WireGuard(WireGuard),
-    OpenVpn(OpenVpn),
-    Naive(Naive),
-    AnyTls(AnyTls),
     Urltest(Urltest),
-    Selector(Selector),
-    Chain(Chain),
-    ShadowTls(ShadowTls),
-    Tailscale(Tailscale),
 }
 
 impl Outbound {
     pub async fn connect(&self, router: &Router, target: &Target) -> io::Result<Conn> {
         match self {
-            Outbound::Direct(direct) => direct
-                .connect(target)
-                .await
-                .map(|s| Conn::Plain(Box::new(s))),
-            Outbound::Desync(desync) => desync.connect(target).await,
-            Outbound::Block(block) => block
-                .connect(target)
-                .await
-                .map(|s| Conn::Plain(Box::new(s))),
+            Outbound::Urltest(urltest) => urltest.connect(router, target).await,
+            _ => self.connect_peer(target, None).await,
+        }
+    }
+
+    pub(crate) async fn connect_peer(
+        &self,
+        target: &Target,
+        tracked: Option<TrackedDial<'_>>,
+    ) -> io::Result<Conn> {
+        match self {
+            Outbound::Direct(direct) => direct.connect(target, tracked).await.map(Conn::Plain),
+            Outbound::Freedom(f) => f.connect(target, tracked).await.map(Conn::Plain),
+            Outbound::Portal(p) => p.connect(target).await.map(Conn::Plain),
+            Outbound::Loopback(_) => Err(io::Error::other("loopback requires routing")),
+            Outbound::Dns(_) => Err(io::Error::other("dns: outbound requires a DNS query")),
+            Outbound::Block(block) => block.connect().map(Conn::Plain),
             Outbound::Socks(socks) => socks.connect(target).await.map(Conn::Plain),
             Outbound::Http(http) => http.connect(target).await.map(Conn::Plain),
             Outbound::Shadowsocks(ss) => ss
@@ -206,20 +237,9 @@ impl Outbound {
             Outbound::Trojan(trojan) => trojan.connect(target).await.map(Conn::Plain),
             Outbound::Vmess(vmess) => vmess.connect(target).await.map(Conn::Plain),
             Outbound::Hysteria2(hy2) => hy2.connect(target).await.map(Conn::Plain),
-            Outbound::Fptn(fptn) => fptn.connect(target).await.map(Conn::Plain),
             Outbound::Masque(masque) => masque.connect(target).await.map(Conn::Plain),
-            Outbound::Snell(snell) => snell.connect(target).await.map(Conn::Plain),
-            Outbound::Mieru(mieru) => mieru.connect(target).await.map(Conn::Plain),
-            Outbound::Tuic(tuic) => tuic.connect(target).await.map(Conn::Plain),
             Outbound::WireGuard(wg) => wg.connect(target).await.map(Conn::Plain),
-            Outbound::OpenVpn(ovpn) => ovpn.connect(target).await.map(Conn::Plain),
-            Outbound::Naive(naive) => naive.connect(target).await.map(Conn::Plain),
-            Outbound::AnyTls(anytls) => anytls.connect(target).await.map(Conn::Plain),
-            Outbound::Urltest(urltest) => urltest.connect(router, target).await,
-            Outbound::Selector(selector) => selector.connect(router, target).await,
-            Outbound::Chain(chain) => chain.connect(router, target).await,
-            Outbound::ShadowTls(stls) => stls.connect(target).await.map(Conn::Plain),
-            Outbound::Tailscale(ts) => ts.connect(target).await.map(Conn::Plain),
+            Outbound::Urltest(_) => Err(io::Error::other("proxy hop must be a concrete outbound")),
         }
     }
 
@@ -230,33 +250,43 @@ impl Outbound {
         target: &Target,
     ) -> io::Result<tokio::net::UdpSocket> {
         match self {
-            Outbound::Direct(direct) => direct.connect_udp(target).await,
-            Outbound::Desync(desync) => desync.connect_udp(target).await,
+            Outbound::Urltest(urltest) => urltest.connect_udp(router, target).await,
+            _ => self.connect_udp_peer(target).await,
+        }
+    }
+
+    pub(crate) async fn connect_udp_peer(
+        &self,
+        target: &Target,
+    ) -> io::Result<tokio::net::UdpSocket> {
+        self.connect_udp_flow(target, None).await?.into_socket()
+    }
+
+    pub(crate) async fn connect_udp_flow(
+        &self,
+        target: &Target,
+        inbound: Option<&str>,
+    ) -> io::Result<UdpDial> {
+        let socket = match self {
+            Outbound::Direct(direct) => return direct.connect_udp(target, inbound).await,
+            Outbound::Freedom(f) => return f.connect_udp(target, inbound).await,
+            Outbound::Portal(p) => p.connect_udp(target).await,
             Outbound::Socks(socks) => socks.connect_udp(target).await,
+            Outbound::Shadowsocks(ss) => ss.connect_udp(target).await,
             Outbound::Hysteria2(hy2) => hy2.connect_udp(target).await,
-            Outbound::Fptn(fptn) => fptn.connect_udp(target).await,
             Outbound::Masque(masque) => masque.connect_udp(target).await,
             Outbound::Vless(vless) => vless.connect_udp(target).await,
             Outbound::Vmess(vmess) => vmess.connect_udp(target).await,
             Outbound::Trojan(trojan) => trojan.connect_udp(target).await,
-            Outbound::Snell(snell) => snell.connect_udp(target).await,
-            Outbound::Mieru(mieru) => mieru.connect_udp(target).await,
-            Outbound::Tuic(tuic) => tuic.connect_udp(target).await,
-            Outbound::WireGuard(wg) => wg.connect_udp(target).await,
-            Outbound::OpenVpn(ovpn) => ovpn.connect_udp(target).await,
-            Outbound::Naive(naive) => naive.connect_udp(target).await,
-            Outbound::AnyTls(anytls) => anytls.connect_udp(target).await,
-            Outbound::Block(_) => Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "blocked by outbound",
-            )),
-            Outbound::Selector(selector) => selector.connect_udp(router, target).await,
-            Outbound::Urltest(urltest) => urltest.connect_udp(router, target).await,
-            Outbound::Chain(chain) => chain.connect_udp(router, target).await,
-            Outbound::ShadowTls(stls) => stls.connect_udp(target).await,
-            Outbound::Tailscale(ts) => ts.connect_udp(target).await,
+            Outbound::WireGuard(wg) => {
+                let (sock, peer) = wg.connect_udp(target).await?;
+                return Ok(UdpDial::Tunnel(sock, peer));
+            }
+            Outbound::Block(Block::Silent) => return Ok(UdpDial::Blackhole),
+            Outbound::Block(block) => block.connect_udp().await,
             _ => Err(io::Error::other("udp not supported by this outbound")),
-        }
+        }?;
+        Ok(UdpDial::Socket(socket))
     }
 
     pub fn apply_dial_defaults(
@@ -264,46 +294,42 @@ impl Outbound {
         default_mark: Option<u32>,
         default_interface: Option<&str>,
     ) {
-        let apply = |dial: &mut crate::outbound::dial::DialOptions| {
+        if let Some(dial) = self.dial_mut() {
             if dial.routing_mark.is_none() {
                 dial.routing_mark = default_mark;
             }
             if dial.bind_interface.is_none() {
                 dial.bind_interface = default_interface.map(str::to_string);
             }
-        };
+        }
+    }
 
+    fn dial_mut(&mut self) -> Option<&mut crate::outbound::dial::DialOptions> {
         match self {
-            Outbound::Direct(d) => apply(&mut d.dial),
-            Outbound::Desync(d) => apply(&mut d.dial),
-            Outbound::Vless(v) => apply(&mut v.dial),
-            Outbound::Trojan(t) => apply(&mut t.dial),
-            Outbound::Shadowsocks(s) => apply(&mut s.dial),
-            Outbound::Vmess(m) => apply(&mut m.dial),
-            Outbound::Socks(s) => apply(&mut s.dial),
-            Outbound::Http(h) => apply(&mut h.dial),
-            Outbound::ShadowTls(s) => apply(&mut s.dial),
-            Outbound::Naive(n) => apply(&mut n.dial),
-            Outbound::Snell(s) => apply(&mut s.dial),
-            Outbound::Mieru(m) => apply(&mut m.dial),
-            _ => {}
+            Outbound::Direct(d) => Some(&mut d.dial),
+            Outbound::Freedom(f) => Some(&mut f.direct.dial),
+            Outbound::Vless(v) => Some(&mut v.dial),
+            Outbound::Trojan(t) => Some(&mut t.dial),
+            Outbound::Shadowsocks(s) => Some(&mut s.dial),
+            Outbound::Vmess(m) => Some(&mut m.dial),
+            Outbound::Hysteria2(h) => Some(&mut h.dial),
+            Outbound::Socks(s) => Some(&mut s.dial),
+            Outbound::Http(h) => Some(&mut h.dial),
+            _ => None,
         }
     }
 
     pub fn detour(&self) -> Option<&str> {
         match self {
             Outbound::Direct(d) => d.dial.detour.as_deref(),
-            Outbound::Desync(d) => d.dial.detour.as_deref(),
+            Outbound::Freedom(f) => f.direct.dial.detour.as_deref(),
             Outbound::Vless(v) => v.dial.detour.as_deref(),
             Outbound::Trojan(t) => t.dial.detour.as_deref(),
             Outbound::Shadowsocks(s) => s.dial.detour.as_deref(),
             Outbound::Vmess(m) => m.dial.detour.as_deref(),
+            Outbound::Hysteria2(h) => h.dial.detour.as_deref(),
             Outbound::Socks(s) => s.dial.detour.as_deref(),
             Outbound::Http(h) => h.dial.detour.as_deref(),
-            Outbound::ShadowTls(s) => s.dial.detour.as_deref(),
-            Outbound::Naive(n) => n.dial.detour.as_deref(),
-            Outbound::Snell(s) => s.dial.detour.as_deref(),
-            Outbound::Mieru(m) => m.dial.detour.as_deref(),
             _ => None,
         }
     }
@@ -322,10 +348,7 @@ impl Outbound {
             .ok_or_else(|| anyhow::anyhow!("{at}: must be an object"))?;
         match ty {
             "direct" => Ok(Outbound::Direct(Direct::build(obj, at)?)),
-            "desync" => Ok(Outbound::Desync(crate::outbound::desync::Desync::build(
-                obj, at,
-            )?)),
-            "block" => Ok(Outbound::Block(Block)),
+            "block" => Ok(Outbound::Block(Block::Silent)),
             "socks" => Ok(Outbound::Socks(Socks::build(obj, at)?)),
             "http" => Ok(Outbound::Http(HttpOut::build(obj, at)?)),
             "shadowsocks" => Ok(Outbound::Shadowsocks(Shadowsocks::build(obj, at)?)),
@@ -333,17 +356,7 @@ impl Outbound {
             "trojan" => Ok(Outbound::Trojan(Trojan::build(obj, at)?)),
             "vmess" => Ok(Outbound::Vmess(Vmess::build(obj, at)?)),
             "hysteria2" => Ok(Outbound::Hysteria2(Hysteria2::build(obj, at)?)),
-            "fptn" => Ok(Outbound::Fptn(Fptn::build(obj, at)?)),
             "masque" => Ok(Outbound::Masque(Masque::build(obj, at)?)),
-            "snell" => Ok(Outbound::Snell(Snell::build(obj, at)?)),
-            "mieru" => Ok(Outbound::Mieru(Mieru::build(obj, at)?)),
-            "tuic" => Ok(Outbound::Tuic(Tuic::build(obj, at)?)),
-            "naive" => Ok(Outbound::Naive(Naive::build(obj, at)?)),
-            "anytls" => Ok(Outbound::AnyTls(AnyTls::build(obj, at)?)),
-            "urltest" => Ok(Outbound::Urltest(Urltest::build(obj, at)?)),
-            "selector" => Ok(Outbound::Selector(Selector::build(obj, at)?)),
-            "chain" => Ok(Outbound::Chain(Chain::build(obj, at)?)),
-            "shadowtls" => Ok(Outbound::ShadowTls(ShadowTls::build(obj, at)?)),
             other => Err(anyhow::anyhow!(
                 "{at}: outbound type {other:?} not implemented yet"
             )),
@@ -359,14 +372,14 @@ pub(crate) fn build_rule_sets(
     route: &serde_json::Map<String, Value>,
     clients: &crate::http_client::Registry,
 ) -> anyhow::Result<rule_set::RuleSetRegistry> {
-    let mut registry = rule_set::RuleSetRegistry::new();
-    let mut remotes = rule_set_remote::RemoteRegistry::new();
     let Some(list) = route.get("rule_set").filter(|value| !value.is_null()) else {
-        return Ok(registry);
+        return Ok(Default::default());
     };
     let entries = list
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("route.rule_set: must be an array"))?;
+    let mut registry = rule_set::RuleSetRegistry::new();
+    let mut remotes = rule_set_remote::RemoteRegistry::new();
     for (i, entry) in entries.iter().enumerate() {
         let at = format!("route.rule_set[{i}]");
         let entry = entry
@@ -726,9 +739,64 @@ fn detect_default_interface() -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ProxyHop {
+    inner: std::sync::Weak<RouterInner>,
+    index: usize,
+}
+
+impl PartialEq for ProxyHop {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && self.inner.ptr_eq(&other.inner)
+    }
+}
+
+impl ProxyHop {
+    fn router(&self) -> io::Result<Arc<RouterInner>> {
+        self.inner
+            .upgrade()
+            .ok_or_else(|| io::Error::other("proxy profile retired"))
+    }
+
+    pub(crate) fn connect<'a>(
+        &'a self,
+        target: &'a Target,
+        tracked: Option<TrackedDial<'a>>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send + 'a>> {
+        Box::pin(async move {
+            let router = self.router()?;
+            router.outbounds[self.index]
+                .connect_peer(target, tracked)
+                .await?
+                .into_plain()
+        })
+    }
+
+    pub(crate) async fn connect_udp(&self, target: &Target) -> io::Result<tokio::net::UdpSocket> {
+        self.connect_udp_flow(target, None).await?.into_socket()
+    }
+
+    pub(crate) fn connect_udp_flow<'a>(
+        &'a self,
+        target: &'a Target,
+        inbound: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<UdpDial>> + Send + 'a>> {
+        Box::pin(async move {
+            let router = self.router()?;
+            router.outbounds[self.index]
+                .connect_udp_flow(target, inbound)
+                .await
+        })
+    }
+}
+
 pub struct RouterInner {
+    bridges: Vec<reverse::Endpoint>,
+    http_keys: Vec<String>,
+    panel: bool,
     pub(crate) outbounds: Vec<Outbound>,
     pub(crate) tags: HashMap<String, usize>,
+    outbound_tags: Vec<Option<Box<str>>>,
     pub(crate) default: usize,
     pub(crate) rules: Vec<Rule>,
     pub(crate) defaults: RouteDefaults,
@@ -737,15 +805,12 @@ pub struct RouterInner {
     /// walk per connection is only worth it when something will read it.
     pub(crate) find_process: bool,
     pub(crate) probe_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Clash `DelayHistory` slots, one per outbound: reference keeps a
-    /// single record per proxy, replaced by every successful probe.
-    pub(crate) delay_history: Vec<std::sync::Mutex<Option<(String, u32)>>>,
-    /// Inbound tag -> type, for the `type/tag` of a Clash connection.
-    pub(crate) inbound_types: HashMap<String, String>,
     pub(crate) probe_tls: tokio_rustls::TlsConnector,
 }
 
 pub struct Router {
+    bridge_tasks: std::sync::Mutex<HashMap<reverse::Endpoint, tokio::task::JoinHandle<()>>>,
+    pub(crate) xudp: crate::inbound::xudp::Registry,
     inner: std::sync::RwLock<Arc<RouterInner>>,
 }
 
@@ -791,58 +856,10 @@ impl RouterInner {
         self.probe_tasks.lock().expect("probe tasks").len()
     }
 
-    /// Clash `DelayHistory`: record a successful probe against `index`.
-    pub fn record_delay(&self, index: usize, delay: u32) {
-        let index = self.delay_provenance_index(index);
-        let Some(slot) = self.delay_history.get(index) else {
-            return;
-        };
-        #[cfg(feature = "clash-api")]
-        let ts = crate::clash_api::history_timestamp();
-        #[cfg(not(feature = "clash-api"))]
-        let ts = String::new();
-        *slot.lock().expect("delay history") = Some((ts, delay));
-    }
-
-    /// The stored record behind `index`, groups resolving to their member.
-    pub fn delay_history(&self, index: usize) -> Option<(String, u32)> {
-        self.delay_history
-            .get(self.delay_provenance_index(index))?
-            .lock()
-            .expect("delay history")
-            .clone()
-    }
-
-    /// Walk `now` down through selector/urltest chains to the member that
-    /// holds the record.
-    fn delay_provenance_index(&self, index: usize) -> usize {
-        let mut index = index;
-        for _ in 0..self.outbounds.len() {
-            let now_tag = match self.outbounds.get(index) {
-                Some(Outbound::Selector(selector)) => selector.now(),
-                Some(Outbound::Urltest(urltest)) => urltest.now(),
-                _ => break,
-            };
-            match self.tags.get(now_tag) {
-                Some(&next) if next != index => index = next,
-                _ => break,
-            }
-        }
-        index
-    }
-
     pub(crate) fn build(root: &Value) -> anyhow::Result<Self> {
-        let expanded = core_config::fptn::expand(root).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let root: Cow<'_, Value> = match expanded {
-            Some(value) => Cow::Owned(value),
-            None => Cow::Borrowed(root),
-        };
-        let defaults = RouteDefaults::parse(root.get("route"))?;
-        if let Some(tag) = &defaults.default_domain_resolver {
-            crate::dns::set_default_domain_resolver(Some(tag.clone()));
-        } else {
-            crate::dns::set_default_domain_resolver(None);
-        }
+        let panel = root.get("_node").is_some();
+        let route = if panel { None } else { root.get("route") };
+        let defaults = RouteDefaults::parse(route)?;
         let bind_iface = defaults.bind_interface();
         let empty = Vec::new();
         let outbounds_list = root
@@ -857,68 +874,44 @@ impl RouterInner {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if !tag.is_empty() {
-                if tags.contains_key(&tag) {
-                    anyhow::bail!("duplicate outbound tag: {tag}");
-                }
-                tags.insert(tag, i);
+            let at = format!("outbounds[{i}]");
+            if panel && !tag.is_empty() {
+                panel::check_tag(&tag, &at)?;
             }
-            let mut outbound = Outbound::build(obj, &format!("outbounds[{i}]"))?;
-            outbound.apply_dial_defaults(defaults.default_mark, bind_iface.as_deref());
-            outbounds.push(outbound);
-        }
-        let endpoints_list = root
-            .get("endpoints")
-            .and_then(Value::as_array)
-            .unwrap_or(&empty);
-        for (i, obj) in endpoints_list.iter().enumerate() {
-            let at = format!("endpoints[{i}]");
-            let ty = obj.get("type").and_then(Value::as_str).unwrap_or_default();
-            let map = obj
-                .as_object()
-                .ok_or_else(|| anyhow::anyhow!("{at}: must be an object"))?;
-            let outbound = match ty {
-                "wireguard" => Outbound::WireGuard(WireGuard::build(map, &at)?),
-                "openvpn-client" => Outbound::OpenVpn(OpenVpn::build(map, &at)?),
-                "openconnect" => anyhow::bail!(
-                    "{at}: openconnect client is not implemented yet (config check parity only)"
-                ),
-                "tailscale" => Outbound::Tailscale(Tailscale::build(map, &at)?),
-                _ => anyhow::bail!("{at}: unknown endpoint type: {ty}"),
+            if !tag.is_empty() && tags.insert(tag, i).is_some() {
+                anyhow::bail!("{at}: duplicate outbound tag");
+            }
+            let outbound = if panel {
+                crate::panel::outbound::from_profile(root, obj, &at)?
+            } else {
+                let mut outbound = Outbound::build(obj, &at)?;
+                outbound.apply_dial_defaults(defaults.default_mark, bind_iface.as_deref());
+                outbound
             };
-            let tag = map
-                .get("tag")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if !tag.is_empty() {
-                if tags.contains_key(&tag) {
-                    anyhow::bail!("duplicate outbound tag: {tag}");
-                }
-                tags.insert(tag, outbounds.len());
-            }
             outbounds.push(outbound);
         }
-        for outbound in &mut outbounds {
-            match outbound {
-                Outbound::Selector(selector) => selector.resolve(&tags)?,
-                Outbound::Urltest(urltest) => urltest.resolve(&tags)?,
-                Outbound::Chain(chain) => chain.resolve(&tags)?,
-                _ => {}
-            }
-        }
-
         let mut rules = Vec::new();
+        let mut bridges = Vec::new();
+        let mut http_keys = Vec::new();
         let mut registry = rule_set::RuleSetRegistry::new();
-        if let Some(route) = root.get("route")
-            && let Some(map) = route.as_object()
-        {
+        if panel {
+            let plan = panel::build(root, &mut tags, &mut outbounds)?;
+            rules = plan.rules;
+            bridges = plan.bridges;
+            http_keys = plan.http_keys;
+            registry = plan.registry;
+            for outbound in &outbounds {
+                if let Outbound::Urltest(group) = outbound {
+                    group.resolve(&tags)?;
+                }
+            }
+        } else if let Some(map) = route.and_then(Value::as_object) {
             for key in ROUTE_UNIMPL_FIELDS {
                 if map.get(*key).is_some_and(|v| !v.is_null()) {
                     logging::warn(format_args!("route.{key} is not implemented yet (ignored)"));
                 }
             }
-            registry = build_rule_sets(map, &crate::http_client::Registry::from_config(&root)?)?;
+            registry = build_rule_sets(map, &crate::http_client::Registry::from_config(root)?)?;
             if let Some(list) = map.get("rules").and_then(Value::as_array) {
                 for (i, obj) in list.iter().enumerate() {
                     rules.push(Rule::build_with_rule_sets(
@@ -931,11 +924,7 @@ impl RouterInner {
             }
         }
 
-        let default = match root
-            .get("route")
-            .and_then(|r| r.get("final"))
-            .and_then(Value::as_str)
-        {
+        let default = match route.and_then(|r| r.get("final")).and_then(Value::as_str) {
             Some(final_tag) => {
                 let idx = *tags.get(final_tag).ok_or_else(|| {
                     anyhow::anyhow!("route.final: unknown outbound {final_tag:?}")
@@ -946,8 +935,7 @@ impl RouterInner {
             None => 0,
         };
 
-        let lease_files: Vec<String> = root
-            .get("route")
+        let lease_files: Vec<String> = route
             .and_then(|route| route.get("dhcp_lease_files"))
             .map(|value| match value {
                 Value::String(path) => vec![path.clone()],
@@ -959,35 +947,34 @@ impl RouterInner {
                 _ => Vec::new(),
             })
             .unwrap_or_default();
-        let find_process = root
-            .get("route")
+        let find_process = route
             .and_then(|route| route.get("find_process"))
             .and_then(Value::as_bool)
             == Some(true)
             || rules.iter().any(Rule::needs_process);
         if defaults.find_neighbor
             || rules.iter().any(Rule::needs_neighbor)
-            || neighbor_domain_configured(&root)
+            || neighbor_domain_configured(root)
         {
             let resolver = neighbor::NeighborResolver::new(&lease_files);
             resolver.start();
             neighbor::install(resolver);
         }
-        let delay_history = (0..outbounds.len())
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        let inbound_types = root
-            .get("inbounds")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|inbound| {
-                let tag = inbound.get("tag").and_then(Value::as_str)?;
-                let ty = inbound.get("type").and_then(Value::as_str)?;
-                Some((tag.to_string(), ty.to_string()))
-            })
-            .collect();
+        // Include generated panel aliases and keep untagged slots empty.
+        let mut outbound_tags = vec![None; outbounds.len()];
+        for (tag, &index) in &tags {
+            outbound_tags[index] = Some(tag.as_str().into());
+        }
+        // DNS detours and session rechecks use the empty string for an
+        // unnamed default. Never expose it to rules, balancers or proxy hops.
+        if panel && outbound_tags[default].is_none() {
+            tags.insert(String::new(), default);
+        }
         Ok(RouterInner {
+            outbound_tags,
+            bridges,
+            http_keys,
+            panel,
             outbounds,
             tags,
             default,
@@ -996,15 +983,8 @@ impl RouterInner {
             rule_sets: Some(Arc::new(registry)),
             find_process,
             probe_tasks: std::sync::Mutex::new(Vec::new()),
-            delay_history,
-            inbound_types,
-            probe_tls: crate::tls_client::probe_connector(&root)?,
+            probe_tls: crate::tls_client::probe_connector(root)?,
         })
-    }
-
-    /// The configured type of the inbound tagged `tag`.
-    pub fn inbound_type(&self, tag: &str) -> Option<&str> {
-        self.inbound_types.get(tag).map(String::as_str)
     }
 
     /// Start listening endpoints (e.g. WireGuard server listeners).
@@ -1012,8 +992,6 @@ impl RouterInner {
         for outbound in &self.outbounds {
             if let Outbound::WireGuard(wg) = outbound {
                 wg.start_listen().await?;
-            } else if let Outbound::Tailscale(ts) = outbound {
-                ts.shared().await?;
             }
         }
         Ok(())
@@ -1028,37 +1006,20 @@ impl RouterInner {
         self.tags.get(tag).copied()
     }
 
-    /// (index, tag, outbound) for every built outbound — clash API views.
+    /// (index, tag, outbound) for every built outbound.
     pub fn outbound_table(&self) -> impl Iterator<Item = (usize, &str, &Outbound)> {
-        self.outbounds.iter().enumerate().map(|(i, outbound)| {
-            let tag = self
-                .tags
-                .iter()
-                .find(|(_, idx)| **idx == i)
-                .map(|(t, _)| t.as_str())
-                .unwrap_or("");
-            (i, tag, outbound)
-        })
-    }
-
-    /// Clash view: per rule, the Clash condition items and the
-    /// outbound they select.
-    pub fn clash_rules(&self) -> Vec<(String, String, String)> {
-        self.rules.iter().map(|rule| rule.clash_view()).collect()
+        self.outbounds
+            .iter()
+            .enumerate()
+            .map(|(i, outbound)| (i, self.tag_of(i).unwrap_or_default(), outbound))
     }
 
     pub fn default_tag(&self) -> &str {
-        self.outbound_table()
-            .find(|(i, ..)| *i == self.default)
-            .map(|(_, tag, _)| tag)
-            .unwrap_or("")
+        self.tag_of(self.default).unwrap_or_default()
     }
 
     pub fn tag_of(&self, index: usize) -> Option<&str> {
-        self.tags
-            .iter()
-            .find(|(_, idx)| **idx == index)
-            .map(|(t, _)| t.as_str())
+        self.outbound_tags.get(index)?.as_deref()
     }
 }
 
@@ -1073,50 +1034,117 @@ fn is_direct_or_skip(tag: &str) -> bool {
 }
 
 impl RouterInner {
-    /// Traverse a detour/cascade chain until it reaches the exit hop (terminating
-    /// on a direct/skip hop or end of chain), with cycle detection.
+    // Resolve panel hops once against this immutable profile. A weak link keeps
+    // dialers copied into transport pools from retaining the entire router.
+    fn into_arc(mut self) -> Arc<Self> {
+        if !self.panel {
+            return Arc::new(self);
+        }
+        Arc::new_cyclic(|inner| {
+            for outbound in &mut self.outbounds {
+                if let Some(dial) = outbound.dial_mut()
+                    && let Some(tag) = &dial.detour
+                {
+                    dial.hop = Some(ProxyHop {
+                        inner: inner.clone(),
+                        index: self.tags[tag],
+                    });
+                }
+            }
+            self
+        })
+    }
+
+    pub(crate) fn detour_index(&self, outbound: &Outbound) -> Option<usize> {
+        let tag = outbound.detour()?;
+        if self.panel {
+            return self.index_of(tag);
+        }
+        let index = self.index_of(tag)?;
+        (!is_direct_or_skip(tag) && !self.outbounds[index].is_direct()).then_some(index)
+    }
+
+    pub(crate) fn freedom_redirect(
+        &self,
+        mut index: usize,
+        target: &Target,
+    ) -> Option<Box<Target>> {
+        let mut redirected = None;
+        // Only consecutive Freedom hops carry the user's destination.
+        for _ in 0..64 {
+            let Some(outbound) = self.outbounds.get(index) else {
+                break;
+            };
+            match outbound {
+                Outbound::Freedom(f) => {
+                    if let Some(next) = f.redirect(redirected.as_ref().unwrap_or(target)) {
+                        redirected = Some(next);
+                    }
+                }
+                Outbound::Direct(_) => {}
+                _ => break,
+            }
+            let Some(next) = self.detour_index(outbound) else {
+                break;
+            };
+            index = next;
+        }
+        redirected.map(Box::new)
+    }
+
+    // A panel balancer can advance on every dial. Keep the chosen member for accounting.
+    pub(crate) fn resolve_peer(&self, index: usize) -> io::Result<(&Outbound, Option<usize>)> {
+        let exit = self.resolve_detour_chain(index)?;
+        let outbound = self
+            .outbounds
+            .get(exit)
+            .ok_or_else(|| io::Error::other("outbound index out of range"))?;
+        Ok((outbound, (self.panel && index != exit).then_some(exit)))
+    }
+
+    // Indices belong to this table, even when a reload overlaps the dial.
+    pub(crate) fn connect_index<'a>(
+        self: Arc<Self>,
+        index: usize,
+        target: &'a Target,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
+        Box::pin(async move {
+            let (outbound, _) = self.resolve_peer(index)?;
+            outbound.connect_peer(target, None).await
+        })
+    }
+
+    pub(crate) fn connect_udp_index<'a>(
+        self: Arc<Self>,
+        index: usize,
+        target: &'a Target,
+    ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + 'a>> {
+        Box::pin(async move {
+            let (outbound, _) = self.resolve_peer(index)?;
+            outbound.connect_udp_peer(target).await
+        })
+    }
+
+    /// Resolve groups and native cascades. Panel dialers own their next hop.
     pub fn resolve_detour_chain(&self, mut index: usize) -> io::Result<usize> {
+        // Panel groups only contain concrete exits, validated at build time.
+        if self.panel {
+            return match self.outbounds.get(index) {
+                Some(Outbound::Urltest(group)) => group
+                    .next_index()
+                    .ok_or_else(|| io::Error::other("no available balancer member")),
+                Some(_) => Ok(index),
+                None => Err(io::Error::other("outbound index out of range")),
+            };
+        }
         let mut visited = std::collections::HashSet::new();
-        visited.insert(index);
         for _ in 0..64 {
             let Some(outbound) = self.outbounds.get(index) else {
                 return Err(io::Error::other("outbound index out of range"));
             };
-            let next = match outbound {
-                Outbound::Selector(selector) => {
-                    let member = selector.now();
-                    self.index_of(member)
-                }
-                Outbound::Urltest(urltest) => {
-                    let member = urltest.now();
-                    self.index_of(member)
-                }
-                Outbound::Chain(chain) => chain.members().last().copied(),
-                _ => {
-                    if let Some(detour) = outbound.detour() {
-                        if is_direct_or_skip(detour) {
-                            None
-                        } else if let Some(target_idx) = self.index_of(detour) {
-                            if let Some(target) = self.outbounds.get(target_idx) {
-                                if target.is_direct() {
-                                    None
-                                } else {
-                                    Some(target_idx)
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-            };
-            match next {
+            match self.detour_index(outbound) {
                 Some(next_idx) => {
-                    if !visited.insert(next_idx) {
+                    if !visited.insert(index) {
                         return Err(io::Error::other("detour cycle detected"));
                     }
                     index = next_idx;
@@ -1127,37 +1155,43 @@ impl RouterInner {
         Err(io::Error::other("detour chain exceeded max depth 64"))
     }
 
-    /// Switch a `selector` group to one of its members (clash `PUT /proxies`).
-    pub fn select_member(&self, group_tag: &str, member: &str) -> Result<bool, SelectError> {
-        let index = self.index_of(group_tag).ok_or(SelectError::NotFound)?;
-        let Some(outbound) = self.outbounds.get(index) else {
-            return Err(SelectError::NotFound);
-        };
-        match outbound {
-            Outbound::Selector(selector) => {
-                let old_member = selector.now().to_string();
-                if selector.select(member) {
-                    if selector.interrupt_exist_connections() && old_member != member {
-                        let old_last_hop = if let Some(old_idx) = self.index_of(&old_member) {
-                            self.resolve_detour_chain(old_idx)
-                                .ok()
-                                .and_then(|idx| self.tag_of(idx))
-                                .unwrap_or(&old_member)
-                                .to_string()
-                        } else {
-                            old_member.clone()
-                        };
-                        crate::clash_state::close_by_tag(&old_last_hop);
-                        crate::clash_state::close_by_tag(&old_member);
-                        crate::clash_state::close_by_tag(group_tag);
-                    }
-                    Ok(true)
-                } else {
-                    Err(SelectError::NotMember)
-                }
-            }
-            _ => Err(SelectError::NotSelector),
+    // Keep only requested attributes for route rechecks, never the request body.
+    pub(crate) fn http_attrs(&self, bytes: &[u8]) -> Option<Arc<HashMap<String, String>>> {
+        if self.http_keys.is_empty() {
+            return None;
         }
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let mut headers = std::str::from_utf8(&bytes[..end]).ok()?.lines();
+        let mut request = headers.next()?.split_ascii_whitespace();
+        let method = request.next();
+        let path = request.next();
+        let values = self
+            .http_keys
+            .iter()
+            .filter_map(|key| {
+                let value = match key.as_str() {
+                    ":method" => method,
+                    ":path" => path,
+                    _ => headers
+                        .clone()
+                        .rev()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                        .map(|(_, v)| v.trim()),
+                }?;
+                Some((key.clone(), value.to_owned()))
+            })
+            .collect();
+        Some(Arc::new(values))
+    }
+
+    pub(crate) async fn route_packet(
+        &self,
+        ctx: &mut ConnContext,
+        datagrams: &[&[u8]],
+    ) -> io::Result<Decision> {
+        self.walk::<tokio::net::TcpStream>(None, Some(datagrams), ctx)
+            .await
     }
 
     pub async fn route_walk<S>(
@@ -1182,13 +1216,43 @@ impl RouterInner {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        prepare(ctx, self.find_process)?;
+        prepare(ctx, self.find_process, self.panel)?;
+        let mut result = self.walk_once(client.as_deref_mut(), datagrams, ctx).await;
+        let mut original = None;
+        let mut depth = 0;
+        while let Ok(Decision::Outbound(index)) = result
+            && let Outbound::Loopback(tag) = &self.outbounds[index]
+        {
+            if depth == 64 || ctx.inbound.as_ref() == Some(tag) {
+                result = Err(io::Error::other("loopback routing cycle"));
+                break;
+            }
+            original.get_or_insert_with(|| ctx.inbound.take());
+            ctx.inbound = Some(tag.clone());
+            depth += 1;
+            result = self.walk_once(client.as_deref_mut(), datagrams, ctx).await;
+        }
+        // Statistics and later route rechecks belong to the physical listener.
+        if let Some(inbound) = original {
+            ctx.inbound = inbound;
+        }
+        result
+    }
+
+    async fn walk_once<S>(
+        &self,
+        mut client: Option<&mut S>,
+        datagrams: Option<&[&[u8]]>,
+        ctx: &mut ConnContext,
+    ) -> io::Result<Decision>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         for (i, rule) in self.rules.iter().enumerate() {
             if !rule.matches(ctx) {
                 continue;
             }
             let action = rule.action();
-            ctx.matched_rule = Some(rule.clash_match(ctx));
             logging::debug(format_args!(
                 "route: match[{i}] {} => {}",
                 ctx.destination,
@@ -1200,11 +1264,61 @@ impl RouterInner {
             }
 
             match action {
-                Action::Sniff { sniffer, timeout } => {
+                Action::Sniff {
+                    fake_dns,
+                    route_only,
+                    sniffer,
+                    timeout,
+                    override_protocols,
+                    exclude,
+                } => {
+                    let missing = *fake_dns != rule::FakeDns::Disabled
+                        && prepare_dns(
+                            ctx,
+                            exclude.as_ref(),
+                            *fake_dns == rule::FakeDns::WithSniffing,
+                        )?;
+                    if *fake_dns != rule::FakeDns::Disabled && sniffer.is_empty() && !missing {
+                        continue;
+                    }
+                    let original_domain = ctx.domain.take();
                     if let Some(c) = client.as_deref_mut() {
                         sniff::action_sniff(c, ctx, sniffer, *timeout).await;
+                        if !self.http_keys.is_empty()
+                            && ctx.http_attrs.is_none()
+                            && matches!(ctx.protocol.as_deref(), Some("http" | "dns"))
+                        {
+                            ctx.http_attrs = self.http_attrs(&ctx.sniff_prefix);
+                        }
                     } else if let Some(datagrams) = datagrams {
                         sniff::action_sniff_packet(datagrams, ctx, sniffer, *timeout);
+                    }
+                    // Panel protocol rules may sniff more than destOverride permits.
+                    let selected = ctx
+                        .protocol
+                        .as_ref()
+                        .is_some_and(|p| override_protocols.contains(p));
+                    if ctx.domain.is_none()
+                        || (self.panel && !selected && !missing)
+                        || exclude.as_ref().is_some_and(|rule| rule.matches(ctx))
+                    {
+                        ctx.domain = original_domain;
+                    } else if let Some(name) = &ctx.domain
+                        && (missing || (selected && !route_only))
+                    {
+                        if missing {
+                            ctx.origin_destination = Some(ctx.destination.clone());
+                            ctx.fakeip = true;
+                        }
+                        ctx.destination = Target::Domain(name.clone(), ctx.destination.port());
+                        ctx.destination_addresses.clear();
+                        ctx.ip_version = None;
+                    }
+                    if missing && !ctx.fakeip {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "missing fakeip record",
+                        ));
                     }
                 }
                 Action::Resolve(res) => {
@@ -1219,8 +1333,15 @@ impl RouterInner {
             }
 
             match action {
-                Action::Route { outbound, .. } => {
-                    return Ok(Decision::Outbound(self.outbound_index(outbound)?));
+                Action::Route {
+                    outbound, watched, ..
+                } => {
+                    ctx.watched = *watched;
+                    let index = self.outbound_index(outbound)?;
+                    if matches!(self.outbounds[index], Outbound::Block(_)) {
+                        crate::clash_state::record_blocked(ctx, outbound);
+                    }
+                    return Ok(self.decision(ctx, index));
                 }
                 Action::Bypass { outbound, .. } if !outbound.is_empty() => {
                     return Ok(Decision::Outbound(self.outbound_index(outbound)?));
@@ -1236,7 +1357,17 @@ impl RouterInner {
                 _ => {}
             }
         }
-        Ok(Decision::Outbound(self.default))
+        ctx.watched = false;
+        Ok(self.decision(ctx, self.default))
+    }
+
+    fn decision(&self, ctx: &mut ConnContext, index: usize) -> Decision {
+        if let Outbound::Dns(tag) = &self.outbounds[index] {
+            ctx.dns_outbound = Some(tag.clone());
+            Decision::HijackDns
+        } else {
+            Decision::Outbound(index)
+        }
     }
 
     fn outbound_index(&self, tag: &str) -> io::Result<usize> {
@@ -1248,27 +1379,34 @@ impl RouterInner {
 impl Router {
     pub fn new(root: &Value) -> anyhow::Result<Arc<Router>> {
         let inner = RouterInner::build(root)?;
+        dns::set_default_domain_resolver(inner.defaults.default_domain_resolver.clone());
         let router = Arc::new(Router {
-            inner: std::sync::RwLock::new(Arc::new(inner)),
+            bridge_tasks: Default::default(),
+            xudp: Default::default(),
+            inner: std::sync::RwLock::new(inner.into_arc()),
         });
-        let inner_ref = router.inner();
-        for outbound in &inner_ref.outbounds {
-            if let Outbound::Urltest(urltest) = outbound {
-                let handle = urltest.spawn(Arc::clone(&router));
-                inner_ref
-                    .probe_tasks
-                    .lock()
-                    .expect("probe tasks")
-                    .push(handle);
-            } else if let Outbound::WireGuard(wg) = outbound {
-                wg.attach_router(Arc::clone(&router));
-            }
-        }
+        router.start_background(&router.inner());
         Ok(router)
     }
 
     pub fn inner(&self) -> Arc<RouterInner> {
         self.inner.read().expect("router inner lock").clone()
+    }
+
+    pub(crate) fn check_route(&self, selected: &Arc<RouterInner>) -> io::Result<()> {
+        self.guard_route(selected).map(drop)
+    }
+
+    pub(crate) fn guard_route(
+        &self,
+        selected: &Arc<RouterInner>,
+    ) -> io::Result<std::sync::RwLockReadGuard<'_, Arc<RouterInner>>> {
+        let current = self.inner.read().expect("router inner lock");
+        if Arc::ptr_eq(selected, &current) {
+            Ok(current)
+        } else {
+            Err(io::Error::other("route changed during connection setup"))
+        }
     }
 
     pub fn rule_sets(&self) -> Arc<rule_set::RuleSetRegistry> {
@@ -1284,7 +1422,15 @@ impl Router {
     }
 
     pub fn take_probe_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
-        self.inner().take_probe_tasks()
+        let mut tasks = self.inner().take_probe_tasks();
+        tasks.extend(
+            self.bridge_tasks
+                .lock()
+                .expect("bridge tasks")
+                .drain()
+                .map(|(_, task)| task),
+        );
+        tasks
     }
 
     pub fn track_background_task(&self, handle: tokio::task::JoinHandle<()>) {
@@ -1293,14 +1439,7 @@ impl Router {
 
     pub fn background_tasks_count(&self) -> usize {
         self.inner().background_tasks_count()
-    }
-
-    pub fn record_delay(&self, index: usize, delay: u32) {
-        self.inner().record_delay(index, delay);
-    }
-
-    pub fn delay_history(&self, index: usize) -> Option<(String, u32)> {
-        self.inner().delay_history(index)
+            + self.bridge_tasks.lock().expect("bridge tasks").len()
     }
 
     pub fn default_index(&self) -> usize {
@@ -1315,14 +1454,6 @@ impl Router {
         self.inner().default_tag().to_string()
     }
 
-    pub fn clash_rules(&self) -> Vec<(String, String, String)> {
-        self.inner().clash_rules()
-    }
-
-    pub fn select_member(&self, group_tag: &str, member: &str) -> Result<bool, SelectError> {
-        self.inner().select_member(group_tag, member)
-    }
-
     pub fn start_endpoints<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
@@ -1334,7 +1465,9 @@ impl Router {
         &'a self,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
-        self.connect_index(self.default_index(), target)
+        let inner = self.inner();
+        let index = inner.default_index();
+        inner.connect_index(index, target)
     }
 
     pub fn resolve_detour_chain(&self, index: usize) -> io::Result<usize> {
@@ -1346,14 +1479,7 @@ impl Router {
         index: usize,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<Conn>> + Send + 'a>> {
-        let inner = self.inner();
-        Box::pin(async move {
-            let exit_idx = inner.resolve_detour_chain(index)?;
-            let Some(outbound) = inner.outbounds.get(exit_idx) else {
-                return Err(io::Error::other("outbound index out of range"));
-            };
-            outbound.connect(self, target).await
-        })
+        self.inner().connect_index(index, target)
     }
 
     pub fn connect_udp_index<'a>(
@@ -1361,14 +1487,7 @@ impl Router {
         index: usize,
         target: &'a Target,
     ) -> Pin<Box<dyn Future<Output = io::Result<tokio::net::UdpSocket>> + Send + 'a>> {
-        let inner = self.inner();
-        Box::pin(async move {
-            let exit_idx = inner.resolve_detour_chain(index)?;
-            let Some(outbound) = inner.outbounds.get(exit_idx) else {
-                return Err(io::Error::other("outbound index out of range"));
-            };
-            outbound.connect_udp(self, target).await
-        })
+        self.inner().connect_udp_index(index, target)
     }
 
     pub async fn route<S>(&self, client: &mut S, ctx: &mut ConnContext) -> io::Result<Decision>
@@ -1391,9 +1510,7 @@ impl Router {
         ctx: &mut ConnContext,
         datagrams: &[&[u8]],
     ) -> io::Result<Decision> {
-        self.inner()
-            .walk::<tokio::net::TcpStream>(None, Some(datagrams), ctx)
-            .await
+        self.inner().route_packet(ctx, datagrams).await
     }
 
     pub fn build_inner(root: &Value) -> anyhow::Result<RouterInner> {
@@ -1403,75 +1520,62 @@ impl Router {
     pub async fn apply_inner(self: &Arc<Self>, mut new_inner: RouterInner) -> anyhow::Result<()> {
         let old_inner = self.inner();
 
-        // A new control stream for an unchanged identity would replace the old
-        // stream, and a second UDP bind would fail. Preserve the whole endpoint.
+        // Preserve the selected member across balancer reloads.
         for (tag, &old_idx) in &old_inner.tags {
-            if let Some(Outbound::Tailscale(old)) = old_inner.outbounds.get(old_idx) {
-                let inherited = match new_inner
-                    .tags
-                    .get(tag)
-                    .and_then(|index| new_inner.outbounds.get_mut(*index))
-                {
-                    Some(Outbound::Tailscale(new)) => new.inherit(old),
-                    _ => false,
-                };
-                if !inherited {
-                    old.shutdown().await;
-                }
-            }
-        }
-
-        // 1. Preserve delay history by tag across reloads
-        for (tag, &old_idx) in &old_inner.tags {
-            if let Some(hist) = old_inner.delay_history(old_idx)
-                && let Some(&new_idx) = new_inner.tags.get(tag)
-                && let Some(slot) = new_inner.delay_history.get(new_idx)
-            {
-                *slot.lock().expect("delay history") = Some(hist);
-            }
-        }
-
-        // 2. Preserve selector and urltest selections and latencies
-        for (tag, &old_idx) in &old_inner.tags {
-            if let Some(Outbound::Selector(old_sel)) = old_inner.outbounds.get(old_idx)
-                && let Some(&new_idx) = new_inner.tags.get(tag)
-                && let Some(Outbound::Selector(new_sel)) = new_inner.outbounds.get(new_idx)
-            {
-                let _ = new_sel.select(old_sel.now());
-            } else if let Some(Outbound::Urltest(old_url)) = old_inner.outbounds.get(old_idx)
+            if let Some(Outbound::Urltest(old_url)) = old_inner.outbounds.get(old_idx)
                 && let Some(&new_idx) = new_inner.tags.get(tag)
                 && let Some(Outbound::Urltest(new_url)) = new_inner.outbounds.get(new_idx)
             {
                 let _ = new_url.select(old_url.now());
-                new_url.copy_latencies_from(old_url);
+            } else if let Some(Outbound::Portal(old)) = old_inner.outbounds.get(old_idx)
+                && let Some(&new_idx) = new_inner.tags.get(tag)
+                && let Some(Outbound::Portal(new)) = new_inner.outbounds.get_mut(new_idx)
+            {
+                new.reuse(old);
             }
         }
 
-        // 3. Stop old urltest probe tasks
+        // Stop old urltest probe tasks
         let old_tasks = old_inner.take_probe_tasks();
         for task in old_tasks {
             task.abort();
         }
 
-        // 4. Atomically install new inner router
-        let new_inner = Arc::new(new_inner);
+        // Atomically install new inner router
+        dns::set_default_domain_resolver(new_inner.defaults.default_domain_resolver.clone());
+        let new_inner = new_inner.into_arc();
         *self.inner.write().expect("router inner lock") = Arc::clone(&new_inner);
 
-        // 5. Spawn new urltest probe tasks using self (Arc<Router>)
-        for outbound in &new_inner.outbounds {
-            if let Outbound::Urltest(urltest) = outbound {
-                let handle = urltest.spawn(Arc::clone(self));
-                new_inner
-                    .probe_tasks
-                    .lock()
-                    .expect("probe tasks")
-                    .push(handle);
-            } else if let Outbound::WireGuard(wg) = outbound {
-                wg.attach_router(Arc::clone(self));
+        self.start_background(&new_inner);
+        Ok(())
+    }
+
+    fn start_background(self: &Arc<Self>, inner: &Arc<RouterInner>) {
+        // Unlike probes, a live bridge owns established TCP and UDP sessions.
+        {
+            let mut tasks = self.bridge_tasks.lock().expect("bridge tasks");
+            tasks.retain(|bridge, task| {
+                if inner.bridges.contains(bridge) {
+                    return true;
+                }
+                task.abort();
+                false
+            });
+            for bridge in &inner.bridges {
+                tasks
+                    .entry(bridge.clone())
+                    .or_insert_with(|| bridge.spawn(self.clone()));
             }
         }
-
-        Ok(())
+        for outbound in &inner.outbounds {
+            if let Outbound::Urltest(urltest) = outbound
+                && urltest.needs_probe()
+            {
+                inner.track_background_task(urltest.spawn(Arc::clone(inner)));
+            } else if let Outbound::WireGuard(wg) = outbound {
+                wg.attach_router(self.clone());
+            }
+        }
     }
 
     pub async fn reload(self: &Arc<Self>, root: &Value) -> anyhow::Result<()> {
@@ -1480,28 +1584,31 @@ impl Router {
     }
 }
 
-/// `PUT /proxies/{name}` failure classes (reference clash API messages).
-#[derive(Debug, PartialEq, Eq)]
-pub enum SelectError {
-    NotFound,
-    NotSelector,
-    NotMember,
-}
-
-/// FakeIP reverse mapping + ip_version before the rule walk.
-fn prepare(ctx: &mut ConnContext, want_process: bool) -> io::Result<()> {
+/// A stale FakeDNS address may still be recoverable from the payload.
+fn prepare_dns(ctx: &mut ConnContext, exclude: Option<&Rule>, fallback: bool) -> io::Result<bool> {
     if let Target::Ip(addr) = ctx.destination
         && let Some(dns) = dns::current()
     {
         if let Some(domain) = dns.fakeip_domain(addr.ip()) {
+            let original = ctx.domain.replace(domain);
+            let excluded = exclude.is_some_and(|rule| rule.matches(ctx));
+            let domain = std::mem::replace(&mut ctx.domain, original).unwrap();
+            if excluded {
+                return Ok(false);
+            }
             ctx.origin_destination = Some(ctx.destination.clone());
             ctx.destination = Target::Domain(domain, addr.port());
             ctx.fakeip = true;
+            ctx.ip_version = None;
+            ctx.destination_addresses.clear();
             logging::debug(format_args!(
                 "route: found fakeip domain: {}",
                 ctx.destination
             ));
         } else if dns.is_fakeip(addr.ip()) {
+            if fallback {
+                return Ok(true);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "missing fakeip record",
@@ -1513,6 +1620,14 @@ fn prepare(ctx: &mut ConnContext, want_process: bool) -> io::Result<()> {
             ctx.domain = Some(domain.clone());
             logging::debug(format_args!("route: found reverse mapped domain: {domain}"));
         }
+    }
+    Ok(false)
+}
+
+fn prepare(ctx: &mut ConnContext, want_process: bool, panel: bool) -> io::Result<()> {
+    // A panel listener opts into FakeDNS through sniffing.destOverride.
+    if !panel {
+        prepare_dns(ctx, None, false)?;
     }
     // `route.find_neighbor`: the client's own identity, for the
     // `source_mac_address` / `source_hostname` rule items
@@ -1601,7 +1716,9 @@ async fn action_resolve(ctx: &mut ConnContext, action: &ResolveAction) -> io::Re
     if ctx.ip_version.is_none() && !addrs.is_empty() {
         ctx.ip_version = Some(if addrs[0].is_ipv6() { 6 } else { 4 });
     }
-    if let Some(&ip) = addrs.first() {
+    if !action.route_only
+        && let Some(&ip) = addrs.first()
+    {
         if ctx.domain.is_none()
             && let Target::Domain(ref h, _) = ctx.destination
         {
@@ -1622,11 +1739,14 @@ fn is_doh_request(buf: &[u8]) -> bool {
     buf.starts_with(b"GET ") || buf.starts_with(b"POST ") || buf.starts_with(b"HEAD ")
 }
 
+fn hijack_resolver() -> io::Result<Arc<dns::DnsService>> {
+    dns::current().ok_or_else(|| io::Error::other("hijack-dns: dns service not configured"))
+}
+
 async fn handle_doh_request<S>(
     client: &mut S,
     buf: &mut Vec<u8>,
     ctx: &ConnContext,
-    dns: &Arc<crate::dns::DnsService>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1739,7 +1859,9 @@ where
             source: Some(ctx.source.ip()),
             network: Some("tcp".to_string()),
         };
-        let resp = dns.exchange(&meta, &query_bytes, true).await?;
+        let resp = hijack_resolver()?
+            .exchange(&meta, &query_bytes, true)
+            .await?;
 
         let conn_header = if is_close { "close" } else { "keep-alive" };
         let resp_head = format!(
@@ -1759,8 +1881,6 @@ pub async fn hijack_dns<S>(client: &mut S, ctx: &ConnContext) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let dns =
-        dns::current().ok_or_else(|| io::Error::other("hijack-dns: dns service not configured"))?;
     let mut buf = ctx.sniff_prefix.clone();
     let mut chunk = vec![0u8; 4096];
 
@@ -1777,10 +1897,15 @@ where
             }
         }
     }
-    if is_doh_request(&buf) {
-        return handle_doh_request(client, &mut buf, ctx, &dns).await;
+    if ctx.dns_outbound.is_none() && is_doh_request(&buf) {
+        return handle_doh_request(client, &mut buf, ctx).await;
     }
 
+    let meta = QueryMeta {
+        inbound: ctx.inbound.clone(),
+        source: Some(ctx.source.ip()),
+        network: Some("tcp".to_string()),
+    };
     loop {
         while buf.len() < 2 {
             match tokio::time::timeout(DNS_HIJACK_TIMEOUT, client.read(&mut chunk)).await {
@@ -1796,7 +1921,8 @@ where
             }
         }
         let len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
-        if len < 12 {
+        // A DNS outbound can skip a malformed frame and read the next question.
+        if len < 12 && ctx.dns_outbound.is_none() {
             return Err(io::Error::other("hijack-dns: bad query length"));
         }
         while buf.len() < 2 + len {
@@ -1817,18 +1943,18 @@ where
                 }
             }
         }
-        let query = buf[2..2 + len].to_vec();
+        // The same connection can outlive a DNS policy reload.
+        let resp = hijack_resolver()?
+            .exchange_outbound(
+                ctx.dns_outbound.as_deref(),
+                &ctx.destination,
+                &meta,
+                &buf[2..2 + len],
+            )
+            .await?;
         buf.drain(..2 + len);
-
-        let meta = QueryMeta {
-            inbound: ctx.inbound.clone(),
-            source: Some(ctx.source.ip()),
-            network: Some("tcp".to_string()),
-        };
-        let resp = dns.exchange(&meta, &query, true).await?;
-        let mut framed = Vec::with_capacity(2 + resp.len());
-        framed.extend_from_slice(&(resp.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&resp);
-        client.write_all(&framed).await?;
+        let Some(mut resp) = resp else { continue };
+        dns::codec::prefix_length(&mut resp)?;
+        client.write_all(&resp).await?;
     }
 }

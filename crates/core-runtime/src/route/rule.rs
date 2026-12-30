@@ -1,6 +1,8 @@
 //! Route rule build + match: default/logical rules, group semantics,
 //! all matchers used by real configs, and rule actions.
 
+mod panel;
+
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -63,15 +65,24 @@ pub enum TargetOverride {
 
 #[derive(Debug, Clone)]
 pub struct ResolveAction {
+    pub route_only: bool,
     pub server: Option<String>,
     pub strategy: Option<crate::dns::Strategy>,
     pub timeout: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakeDns {
+    Disabled,
+    MetadataOnly,
+    WithSniffing,
 }
 
 #[derive(Debug, Clone)]
 pub enum Action {
     Route {
         outbound: String,
+        watched: bool,
         opts: RouteOptions,
     },
     RouteOptions(RouteOptions),
@@ -87,7 +98,11 @@ pub enum Action {
     },
     HijackDns,
     Sniff {
+        fake_dns: FakeDns,
+        route_only: bool,
         sniffer: Vec<String>,
+        override_protocols: Vec<String>,
+        exclude: Option<Rule>,
         timeout: Duration,
     },
     Resolve(ResolveAction),
@@ -105,54 +120,6 @@ impl Action {
         }
     }
 
-    /// Reference `RuleAction.String()` for `GET /rules` and the `rule` field
-    /// of `/connections`.
-    pub fn clash_view(&self) -> String {
-        match self {
-            Action::Route { outbound, opts } | Action::Bypass { outbound, opts }
-                if !outbound.is_empty() =>
-            {
-                let mut parts = vec![outbound.clone()];
-                parts.extend(opts.descriptions());
-                format!("{}({})", self.type_name(), parts.join(","))
-            }
-            Action::Route { .. } => "route()".to_string(),
-            Action::Bypass { .. } => "bypass()".to_string(),
-            Action::RouteOptions(opts) => {
-                format!("route-options({})", opts.descriptions().join(","))
-            }
-            Action::Direct => "direct".to_string(),
-            Action::Reject { method, .. } => match method {
-                RejectMethod::Default => "reject".to_string(),
-                RejectMethod::Drop => "reject(drop)".to_string(),
-                RejectMethod::Reply => "reject(reply)".to_string(),
-            },
-            Action::HijackDns => "hijack-dns".to_string(),
-            Action::Sniff { sniffer, timeout } => {
-                let mut parts = sniffer.clone();
-                if !timeout.is_zero() {
-                    parts.push(go_duration_string(*timeout));
-                }
-                if parts.is_empty() {
-                    "sniff".to_string()
-                } else {
-                    format!("sniff({})", parts.join(","))
-                }
-            }
-            Action::Resolve(action) => {
-                let mut parts: Vec<String> = action.server.iter().cloned().collect();
-                if let Some(name) = action.strategy.and_then(strategy_name) {
-                    parts.push(name.to_string());
-                }
-                if parts.is_empty() {
-                    "resolve".to_string()
-                } else {
-                    format!("resolve({})", parts.join(","))
-                }
-            }
-        }
-    }
-
     pub fn type_name(&self) -> &'static str {
         match self {
             Action::Route { .. } => "route",
@@ -163,76 +130,6 @@ impl Action {
             Action::HijackDns => "hijack-dns",
             Action::Sniff { .. } => "sniff",
             Action::Resolve(_) => "resolve",
-        }
-    }
-}
-
-impl RouteOptions {
-    /// `RuleActionRouteOptions.Descriptions`, limited to the options this
-    /// core carries. `udp-timeout` is a bare flag there too.
-    fn descriptions(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        match &self.override_address {
-            Some(TargetOverride::Ip(ip)) => out.push(format!("override-address={ip}")),
-            Some(TargetOverride::Domain(host)) => out.push(format!("override-address={host}")),
-            None => {}
-        }
-        if let Some(port) = self.override_port.filter(|p| *p > 0) {
-            out.push(format!("override-port={port}"));
-        }
-        if self.udp_disable_domain_unmapping == Some(true) {
-            out.push("udp-disable-domain-unmapping".into());
-        }
-        if self.udp_timeout.is_some_and(|t| !t.is_zero()) {
-            out.push("udp-timeout".into());
-        }
-        if self.tls_fragment == Some(true) {
-            out.push("tls-fragment".into());
-        }
-        if self.tls_record_fragment == Some(true) {
-            out.push("tls-record-fragment".into());
-        }
-        out
-    }
-}
-
-/// `option.DomainStrategy` names; `as_is` prints nothing.
-fn strategy_name(strategy: crate::dns::Strategy) -> Option<&'static str> {
-    use crate::dns::Strategy;
-    match strategy {
-        Strategy::AsIs => None,
-        Strategy::PreferIPv4 => Some("prefer_ipv4"),
-        Strategy::PreferIPv6 => Some("prefer_ipv6"),
-        Strategy::IPv4Only => Some("ipv4_only"),
-        Strategy::IPv6Only => Some("ipv6_only"),
-    }
-}
-
-/// Go `time.Duration.String()`: `0s`, `300ms`, `1.5µs`, `1m30s`, `1h0m0s`.
-fn go_duration_string(d: Duration) -> String {
-    fn fixed(value: u128, digits: u32) -> String {
-        let scale = 10u128.pow(digits);
-        let (int, rem) = (value / scale, value % scale);
-        if rem == 0 {
-            return int.to_string();
-        }
-        let frac = format!("{rem:0width$}", width = digits as usize);
-        format!("{int}.{}", frac.trim_end_matches('0'))
-    }
-    let ns = d.as_nanos();
-    match ns {
-        0 => "0s".to_string(),
-        1..1_000 => format!("{ns}ns"),
-        1_000..1_000_000 => format!("{}\u{b5}s", fixed(ns, 3)),
-        1_000_000..1_000_000_000 => format!("{}ms", fixed(ns, 6)),
-        _ => {
-            let seconds = format!("{}s", fixed(ns % 60_000_000_000, 9));
-            let minutes = ns / 60_000_000_000;
-            match (minutes / 60, minutes % 60) {
-                (0, 0) => seconds,
-                (0, m) => format!("{m}m{seconds}"),
-                (h, m) => format!("{h}h{m}m{seconds}"),
-            }
         }
     }
 }
@@ -275,8 +172,7 @@ pub struct DefaultRule {
     has_items: bool,
     /// The rule sets this rule consults (empty when it has no `rule_set`).
     rule_sets: Vec<std::sync::Arc<super::rule_set::RuleSet>>,
-    /// The `rule_set` tags as configured, for the description.
-    rule_set_tags: Vec<String>,
+    rule_set_ip_cidr_match_source: bool,
     invert: bool,
     action: Action,
 }
@@ -289,10 +185,15 @@ enum PlainItem {
     },
     Network(Vec<String>),
     AuthUser(Vec<String>),
+    UserRegex(regex::RegexSet),
+    ExcludedIps(Box<panel::ExcludedIps>),
+    LocalIp(Box<Rule>),
+    LocalPort(Vec<PortItem>),
+    LocalOs(bool),
+    VlessRoute(Vec<PortItem>),
+    HttpAttrs(Vec<(String, Regex)>),
     Protocol(Vec<String>),
     Client(Vec<String>),
-    /// The clash mode in force, as set through the controller.
-    ClashMode(Vec<String>),
     /// The client's hardware address, from the neighbour tables.
     SourceMac(Vec<super::neighbor::MacAddr>),
     /// The client's DHCP hostname, from the neighbour tables.
@@ -321,9 +222,7 @@ enum AddressItem {
 #[derive(Debug, Clone)]
 enum PortItem {
     Ports(Vec<u16>),
-    /// The parsed ranges, and the strings they came from: the reference
-    /// describes a range the way the config wrote it (`:3000`, `10:`).
-    Ranges(Vec<(u16, u16)>, Vec<String>),
+    Ranges(Vec<(u16, u16)>),
 }
 
 #[derive(Debug, Clone)]
@@ -350,96 +249,6 @@ fn is_process_item(item: &PlainItem) -> bool {
 struct IpCidrItem {
     prefixes: Vec<IpPrefix>,
     is_private: bool,
-}
-
-/// Reference item descriptions: one value inline, up to three in brackets,
-/// longer lists truncated with `...`.
-fn field_list(name: &str, values: &[String]) -> String {
-    match values.len() {
-        0 => String::new(),
-        1 => format!("{name}={}", values[0]),
-        len if len <= 3 => format!("{name}=[{}]", values.join(" ")),
-        _ => format!("{name}=[{}...]", values[..3].join(" ")),
-    }
-}
-
-/// Merge per-value `name=value` pairs of one category back into the reference
-/// bracket form (`domain=[a b]`, or `domain_suffix=[...]` when mixed).
-fn collapse_fields(parts: &[String]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
-    for part in parts {
-        let Some((name, value)) = part.split_once('=') else {
-            continue;
-        };
-        match &mut current {
-            Some((active, values)) if active == name => values.push(value.to_string()),
-            _ => {
-                if let Some((name, values)) = current.take() {
-                    out.push(field_list(&name, &values));
-                }
-                current = Some((name.to_string(), vec![value.to_string()]));
-            }
-        }
-    }
-    if let Some((name, values)) = current {
-        out.push(field_list(&name, &values));
-    }
-    out.join(" ")
-}
-
-/// `port=` / `port_range=` (or the `source_` pair), as the reference items
-/// describe themselves.
-fn port_description(source: bool, item: &PortItem) -> String {
-    let prefix = if source { "source_" } else { "" };
-    match item {
-        PortItem::Ports(ports) => {
-            let values: Vec<String> = ports.iter().map(u16::to_string).collect();
-            field_list(&format!("{prefix}port"), &values)
-        }
-        PortItem::Ranges(_, raw) => field_list(&format!("{prefix}port_range"), raw),
-    }
-}
-
-fn wrap_invert(invert: bool, payload: &str) -> String {
-    if invert {
-        format!("!({payload})")
-    } else {
-        payload.to_string()
-    }
-}
-
-/// A plain item's place in the reference order and its description. Ranks
-/// under 10 go before the domain items, the rest after the ports.
-fn plain_description(item: &PlainItem) -> Option<(u8, String)> {
-    let described = match item {
-        PlainItem::Inbound(list) => (0, field_list("inbound", list)),
-        PlainItem::IpVersion { is_v6 } => (1, format!("ip_version={}", if *is_v6 { 6 } else { 4 })),
-        PlainItem::Network(list) => (2, field_list("network", list)),
-        PlainItem::AuthUser(list) => (3, field_list("auth_user", list)),
-        PlainItem::Protocol(list) => (4, field_list("protocol", list)),
-        PlainItem::Client(list) => (5, field_list("client", list)),
-        PlainItem::ProcessName(list) => (10, field_list("process_name", list)),
-        PlainItem::ProcessPath(list) => (11, field_list("process_path", list)),
-        PlainItem::ProcessPathRegex(list) => {
-            let values: Vec<String> = list.iter().map(|re| re.as_str().into()).collect();
-            (12, field_list("process_path_regex", &values))
-        }
-        PlainItem::User(list) => (13, field_list("user", list)),
-        PlainItem::UserId(list) => {
-            let values: Vec<String> = list.iter().map(|n| n.to_string()).collect();
-            (14, field_list("user_id", &values))
-        }
-        PlainItem::ClashMode(list) => (15, field_list("clash_mode", list)),
-        PlainItem::SourceMac(list) => {
-            let values: Vec<String> = list.iter().map(super::neighbor::mac_string).collect();
-            (16, field_list("source_mac_address", &values))
-        }
-        PlainItem::SourceHostname(list) => (17, field_list("source_hostname", list)),
-        // package_name* and friends never match and carry no description
-        PlainItem::Unsupported => return None,
-    };
-    Some(described)
 }
 
 impl Rule {
@@ -506,7 +315,6 @@ impl Rule {
         let mut dest_address = Vec::new();
         let mut dest_ip_cidr = Vec::new();
         let mut dest_port = Vec::new();
-        let mut rule_set_tags: Vec<String> = Vec::new();
 
         if let Some(v) = string_list(map, "inbound", at)? {
             plain.push(PlainItem::Inbound(v));
@@ -597,13 +405,13 @@ impl Rule {
             source_port.push(PortItem::Ports(v));
         }
         if let Some(v) = string_list(map, "source_port_range", at)? {
-            source_port.push(PortItem::Ranges(parse_ranges(&v, at)?, v));
+            source_port.push(PortItem::Ranges(parse_ranges(&v, at)?));
         }
         if let Some(v) = port_list(map, "port", at)? {
             dest_port.push(PortItem::Ports(v));
         }
         if let Some(v) = string_list(map, "port_range", at)? {
-            dest_port.push(PortItem::Ranges(parse_ranges(&v, at)?, v));
+            dest_port.push(PortItem::Ranges(parse_ranges(&v, at)?));
         }
 
         const UNSUPPORTED: &[&str] = &[
@@ -619,9 +427,6 @@ impl Rule {
             "default_interface_address",
             "preferred_by",
         ];
-        if let Some(v) = string_list(map, "clash_mode", at)? {
-            plain.push(PlainItem::ClashMode(v));
-        }
         // the neighbour tables answer these two, so they need `find_neighbor`
         // (or a `local` server with `neighbor_domain`) to be running
         if let Some(v) = string_list(map, "source_mac_address", at)? {
@@ -668,9 +473,7 @@ impl Rule {
             }
         }
 
-        if let Some(v) = string_list(map, "rule_set", at)? {
-            rule_set_tags = v;
-        }
+        let rule_set_tags = string_list(map, "rule_set", at)?.unwrap_or_default();
         let rule_sets = registry.resolve(&rule_set_tags)?;
 
         let invert = map.get("invert").and_then(Value::as_bool).unwrap_or(false);
@@ -691,7 +494,11 @@ impl Rule {
             dest_port,
             has_items,
             rule_sets,
-            rule_set_tags,
+            rule_set_ip_cidr_match_source: map
+                .get("rule_set_ip_cidr_match_source")
+                .or_else(|| map.get("rule_set_ipcidr_match_source"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             invert,
             action,
         })))
@@ -735,164 +542,6 @@ impl Rule {
         }
     }
 
-    /// Reference `GET /rules` entry: `(type, payload, proxy)` where payload
-    /// is the rule's `String()`.
-    pub fn clash_view(&self) -> (String, String, String) {
-        let kind = match self {
-            Rule::Default(_) => "default",
-            Rule::Logical(_) => "logical",
-        };
-        (
-            kind.to_string(),
-            self.description(),
-            self.action().clash_view(),
-        )
-    }
-
-    /// `rule.String()`: items for a default rule; for a logical one the
-    /// subrules joined by ` && ` / ` || `, unparenthesised.
-    fn description(&self) -> String {
-        match self {
-            Rule::Default(r) => r.item_description(),
-            Rule::Logical(r) => {
-                let op = match r.mode {
-                    LogicalMode::And => " && ",
-                    LogicalMode::Or => " || ",
-                };
-                let inner: Vec<String> = r.rules.iter().map(Rule::description).collect();
-                wrap_invert(r.invert, &inner.join(op))
-            }
-        }
-    }
-
-    /// The `rule` field of a `/connections` entry: `<rule> => <action>`.
-    pub fn clash_primary(&self) -> String {
-        format!("{} => {}", self.description(), self.action().clash_view())
-    }
-
-    /// Capture destination and criterion evidence from the rule that actually matched,
-    /// before route actions can change the connection metadata.
-    pub fn clash_match(&self, ctx: &ConnContext) -> (String, String) {
-        let rule = self.clash_primary();
-        let mut evidence = Vec::new();
-        self.matched_destination(ctx, &mut evidence);
-        evidence.dedup();
-        (rule, evidence.join("; "))
-    }
-
-    fn matched_destination(&self, ctx: &ConnContext, evidence: &mut Vec<String>) {
-        if !self.matches(ctx) {
-            return;
-        }
-        match self {
-            Rule::Default(rule) if !rule.invert => {
-                for set in &rule.rule_sets {
-                    if set.matches(ctx) {
-                        for tag in set.tags() {
-                            evidence.push(format!("rule_set={tag}"));
-                        }
-                    }
-                }
-                if let Some(host) = domain_host(ctx) {
-                    for item in &rule.dest_address {
-                        let (kind, values): (&str, Vec<&str>) = match item {
-                            DomainItem::Exact(list) => (
-                                "domain",
-                                list.iter()
-                                    .filter(|value| value.as_str() == host.as_ref())
-                                    .map(String::as_str)
-                                    .collect(),
-                            ),
-                            DomainItem::Suffix(list) => (
-                                "domain_suffix",
-                                list.iter()
-                                    .filter(|value| domain_suffix_match(&host, value))
-                                    .map(String::as_str)
-                                    .collect(),
-                            ),
-                            DomainItem::Keyword(list) => (
-                                "domain_keyword",
-                                list.iter()
-                                    .filter(|value| host.contains(value.as_str()))
-                                    .map(String::as_str)
-                                    .collect(),
-                            ),
-                            DomainItem::Regex(list) => (
-                                "domain_regex",
-                                list.iter()
-                                    .filter(|value| value.is_match(&host))
-                                    .map(Regex::as_str)
-                                    .collect(),
-                            ),
-                        };
-                        evidence.extend(values.into_iter().map(|value| format!("{kind}={value}")));
-                    }
-                }
-                for item in &rule.dest_ip_cidr {
-                    if !item.matches(ctx) {
-                        continue;
-                    }
-                    if item.is_private {
-                        evidence.push("ip_cidr=lan".into());
-                    } else {
-                        for prefix in &item.prefixes {
-                            let matched = match ctx.destination {
-                                super::Target::Ip(addr) => prefix.contains(addr.ip()),
-                                _ => ctx
-                                    .destination_addresses
-                                    .iter()
-                                    .any(|ip| prefix.contains(*ip)),
-                            };
-                            if matched {
-                                evidence.push(format!("ip_cidr={}", prefix.to_cidr()));
-                            }
-                        }
-                    }
-                }
-                for item in &rule.dest_port {
-                    if item.matches(ctx.destination.port()) {
-                        evidence.push(port_description(false, item));
-                    }
-                }
-                for item in &rule.source_port {
-                    if item.matches(ctx.source.port()) {
-                        evidence.push(port_description(true, item));
-                    }
-                }
-                for item in &rule.source_address {
-                    if item.matches_source(ctx) {
-                        match item {
-                            AddressItem::Cidr(list) => {
-                                for prefix in list {
-                                    if prefix.contains(ctx.source.ip()) {
-                                        evidence
-                                            .push(format!("source_ip_cidr={}", prefix.to_cidr()));
-                                    }
-                                }
-                            }
-                            AddressItem::IsPrivate => {
-                                evidence.push("source_ip_is_private=true".into())
-                            }
-                        }
-                    }
-                }
-            }
-            Rule::Logical(rule) if !rule.invert => match rule.mode {
-                LogicalMode::And => {
-                    for child in &rule.rules {
-                        child.matched_destination(ctx, evidence);
-                    }
-                }
-                LogicalMode::Or => {
-                    if let Some(child) = rule.rules.iter().find(|child| child.matches(ctx)) {
-                        child.matched_destination(ctx, evidence);
-                    }
-                }
-            },
-            _ => {}
-        }
-    }
-
     pub fn matches(&self, ctx: &ConnContext) -> bool {
         match self {
             Rule::Default(r) => r.matches(ctx),
@@ -923,84 +572,6 @@ impl Rule {
 }
 
 impl DefaultRule {
-    /// `abstractDefaultRule.String`: item descriptions joined by spaces,
-    /// wrapped in `!(...)` for inverted rules.
-    fn item_description(&self) -> String {
-        // `NewDefaultRule` appends items in a fixed order: the connection
-        // items first, then domains, addresses, ports, the process and
-        // neighbour items, and the rule sets last
-        let mut plain: Vec<(u8, String)> =
-            self.plain.iter().filter_map(plain_description).collect();
-        plain.sort_by_key(|(rank, _)| *rank);
-        let (head, tail): (Vec<_>, Vec<_>) = plain.into_iter().partition(|(rank, _)| *rank < 10);
-
-        let mut parts: Vec<String> = head.into_iter().map(|(_, text)| text).collect();
-        let domains: Vec<String> = self
-            .dest_address
-            .iter()
-            .filter_map(|item| match item {
-                DomainItem::Exact(list) => Some(("domain", list.clone())),
-                DomainItem::Suffix(list) => Some(("domain_suffix", list.clone())),
-                DomainItem::Keyword(list) => Some(("domain_keyword", list.clone())),
-                DomainItem::Regex(_) => None,
-            })
-            .flat_map(|(name, list)| {
-                list.into_iter()
-                    .map(|value| format!("{name}={value}"))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        if !domains.is_empty() {
-            parts.push(collapse_fields(&domains));
-        }
-        for item in &self.dest_address {
-            if let DomainItem::Regex(list) = item {
-                let values: Vec<String> = list.iter().map(|re| re.as_str().to_string()).collect();
-                parts.push(field_list("domain_regex", &values));
-            }
-        }
-        for item in &self.source_address {
-            match item {
-                AddressItem::Cidr(list) => {
-                    let values: Vec<String> = list.iter().map(IpPrefix::to_cidr).collect();
-                    parts.push(field_list("source_ip_cidr", &values));
-                }
-                AddressItem::IsPrivate => parts.push("source_ip_is_private=true".to_string()),
-            }
-        }
-        for item in &self.dest_ip_cidr {
-            let values: Vec<String> = item.prefixes.iter().map(IpPrefix::to_cidr).collect();
-            if !values.is_empty() {
-                parts.push(field_list("ip_cidr", &values));
-            }
-            if item.is_private {
-                parts.push("ip_is_private=true".to_string());
-            }
-        }
-        for item in &self.source_port {
-            parts.push(port_description(true, item));
-        }
-        for item in &self.dest_port {
-            parts.push(port_description(false, item));
-        }
-        parts.extend(tail.into_iter().map(|(_, text)| text));
-        // `RuleSetItem.String` brackets every multi-tag list, never truncates
-        let tags: Vec<String> = if !self.rule_set_tags.is_empty() {
-            self.rule_set_tags.clone()
-        } else {
-            self.rule_sets
-                .iter()
-                .flat_map(|set| set.tags().iter().cloned())
-                .collect()
-        };
-        match tags.as_slice() {
-            [] => {}
-            [tag] => parts.push(format!("rule_set={tag}")),
-            tags => parts.push(format!("rule_set=[{}]", tags.join(" "))),
-        }
-        wrap_invert(self.invert, &parts.join(" "))
-    }
-
     fn matches(&self, ctx: &ConnContext) -> bool {
         if !self.has_items {
             // Empty allItems → true, invert ignored (reference Match).
@@ -1062,9 +633,16 @@ impl DefaultRule {
 
         if !self.rule_sets.is_empty() {
             // `RuleSetItem`: any referenced set matching satisfies the item
-            required |= DEST_ADDRESS;
-            if satisfied & DEST_ADDRESS == 0 && self.rule_sets.iter().any(|set| set.matches(ctx)) {
-                satisfied |= DEST_ADDRESS;
+            let source = self.rule_set_ip_cidr_match_source;
+            let group = if source { SOURCE_ADDRESS } else { DEST_ADDRESS };
+            required |= group;
+            if satisfied & group == 0
+                && self
+                    .rule_sets
+                    .iter()
+                    .any(|set| set.matches_with_source(ctx, source))
+            {
+                satisfied |= group;
             }
         }
 
@@ -1104,6 +682,31 @@ impl PlainItem {
                 false
             }
             PlainItem::Network(list) => list.iter().any(|n| n == ctx.network),
+            PlainItem::UserRegex(set) => ctx
+                .auth_user
+                .as_deref()
+                .is_some_and(|s| !s.is_empty() && set.is_match(s)),
+            PlainItem::ExcludedIps(excluded) => excluded.matches(ctx),
+            PlainItem::LocalIp(rule) => ctx.local.is_some_and(|source| {
+                // Unix listeners have no local IP and use port zero.
+                source.port() != 0
+                    && rule.matches(&ConnContext {
+                        source,
+                        ..Default::default()
+                    })
+            }),
+            PlainItem::LocalPort(ports) => ctx
+                .local
+                .is_some_and(|addr| ports.iter().any(|r| r.matches(addr.port()))),
+            PlainItem::LocalOs(matched) => *matched,
+            PlainItem::VlessRoute(ports) => ctx
+                .vless_route
+                .is_some_and(|p| ports.iter().any(|r| r.matches(p))),
+            PlainItem::HttpAttrs(attrs) => ctx.http_attrs.as_deref().is_some_and(|values| {
+                attrs
+                    .iter()
+                    .all(|(key, re)| values.get(key).is_some_and(|value| re.is_match(value)))
+            }),
             PlainItem::AuthUser(list) => ctx
                 .auth_user
                 .as_deref()
@@ -1116,7 +719,6 @@ impl PlainItem {
                 .client
                 .as_deref()
                 .is_some_and(|c| list.iter().any(|i| i == c)),
-            PlainItem::ClashMode(list) => list.iter().any(|mode| mode == crate::clash_mode::get()),
             PlainItem::SourceMac(list) => ctx.source_mac.is_some_and(|mac| list.contains(&mac)),
             PlainItem::SourceHostname(list) => ctx
                 .source_hostname
@@ -1164,7 +766,7 @@ impl PortItem {
     fn matches(&self, port: u16) -> bool {
         match self {
             PortItem::Ports(list) => list.contains(&port),
-            PortItem::Ranges(ranges, _) => ranges.iter().any(|(a, b)| port >= *a && port <= *b),
+            PortItem::Ranges(ranges) => ranges.iter().any(|(a, b)| port >= *a && port <= *b),
         }
     }
 }
@@ -1290,6 +892,9 @@ const ROUTE_ACTION_KEYS: &[&str] = &[
     "method",
     "no_drop",
     "sniffer",
+    "sniff_override",
+    "sniff_exclude",
+    "route_only",
     "timeout",
     "server",
     "strategy",
@@ -1338,6 +943,7 @@ fn build_action(map: &serde_json::Map<String, Value>, at: &str) -> anyhow::Resul
                 .to_string();
             Ok(Action::Route {
                 outbound,
+                watched: false,
                 opts: build_route_options(map, at)?,
             })
         }
@@ -1393,7 +999,15 @@ fn build_action(map: &serde_json::Map<String, Value>, at: &str) -> anyhow::Resul
         "hijack-dns" => Ok(Action::HijackDns),
         "sniff" => {
             let sniffer = string_list(map, "sniffer", at)?.unwrap_or_default();
-            for name in &sniffer {
+            let override_protocols = string_list(map, "sniff_override", at)?.unwrap_or_default();
+            let exclude = if let Some(value) = map.get("sniff_exclude") {
+                let field = format!("{at}.sniff_exclude");
+                reject_nested_action(value, &field)?;
+                Some(Rule::build(value, &field, false)?)
+            } else {
+                None
+            };
+            for name in sniffer.iter().chain(&override_protocols) {
                 if !is_known_sniffer(name) {
                     anyhow::bail!("{at}: unknown sniffer: {name}");
                 }
@@ -1405,7 +1019,14 @@ fn build_action(map: &serde_json::Map<String, Value>, at: &str) -> anyhow::Resul
                 Duration::ZERO,
                 &format!("{at}: timeout"),
             )?;
-            Ok(Action::Sniff { sniffer, timeout })
+            Ok(Action::Sniff {
+                fake_dns: FakeDns::Disabled,
+                route_only: false,
+                sniffer,
+                timeout,
+                override_protocols,
+                exclude,
+            })
         }
         "resolve" => {
             let server = map
@@ -1436,6 +1057,10 @@ fn build_action(map: &serde_json::Map<String, Value>, at: &str) -> anyhow::Resul
                 }
             }
             Ok(Action::Resolve(ResolveAction {
+                route_only: map
+                    .get("route_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 server,
                 strategy,
                 timeout,

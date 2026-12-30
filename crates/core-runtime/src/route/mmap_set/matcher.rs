@@ -99,29 +99,24 @@ impl<'a> MmapView<'a> {
 
     /// Match a live connection context with 0 bytes heap allocation.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
+        self.matches_with_source(ctx, false)
+    }
+
+    pub(crate) fn matches_with_source(&self, ctx: &ConnContext, source: bool) -> bool {
         // 1. Match destination domain
-        if let Some(host) = domain_host(ctx) {
-            #[allow(clippy::collapsible_if)]
-            if self.matches_domain(&host) {
-                return true;
-            }
+        if let Some(host) = domain_host(ctx)
+            && self.matches_domain(&host)
+        {
+            return true;
         }
 
-        // 2. Match destination IP CIDR
-        if let crate::inbound::Target::Ip(addr) = &ctx.destination {
-            #[allow(clippy::collapsible_if)]
-            if self.matches_ip(addr.ip()) {
-                return true;
-            }
+        if crate::route::rule_set::any_ip(ctx, source, |ip| self.matches_ip(ip)) {
+            return true;
         }
 
         // 3. Match destination Port
         let port = ctx.destination.port();
-        if port != 0 && self.matches_port(port) {
-            return true;
-        }
-
-        false
+        port != 0 && self.matches_port(port)
     }
 
     /// Match exact domain, suffix, or keyword.
@@ -221,9 +216,6 @@ impl<'a> MmapView<'a> {
         }
         // partition_point gives first range where start > port
         let idx = self.dest_ports.partition_point(|range| range.start <= port);
-        if idx > 0 && port <= self.dest_ports[idx - 1].end {
-            return true;
-        }
-        false
+        idx > 0 && port <= self.dest_ports[idx - 1].end
     }
 }

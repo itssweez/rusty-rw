@@ -1,5 +1,4 @@
-//! Minimal HTTP/1.1 client for the runtime's own fetches: remote rule-sets,
-//! provider updates and the clash-api UI download. It dials through the router
+//! HTTP/1.1 client for remote rule sets and geodata. It dials through the router
 //! so a `detour` (or the deprecated `download_detour`) reaches the same
 //! outbounds as user traffic.
 //!
@@ -8,6 +7,7 @@
 //! HTTP/1.1 for these fetches unless an `h2` ALPN is forced.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -50,6 +50,9 @@ pub struct Url {
 
 impl Url {
     pub fn parse(raw: &str) -> io::Result<Self> {
+        if raw.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(io::Error::other("invalid URL"));
+        }
         let (scheme, rest) = raw
             .split_once("://")
             .ok_or_else(|| io::Error::other(format!("invalid URL {raw:?}")))?;
@@ -66,11 +69,9 @@ impl Url {
             Some(at) => (&rest[..at], &rest[at..]),
             None => (rest, ""),
         };
-        // strip userinfo and the fragment; the path is kept verbatim
-        let authority = match authority.rsplit_once('@') {
-            Some((_, host)) => host,
-            None => authority,
-        };
+        if authority.contains('@') {
+            return Err(io::Error::other("URL credentials are not supported"));
+        }
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => (
                 host.to_string(),
@@ -108,7 +109,11 @@ impl Url {
     /// Resolve a `Location` header against this URL.
     pub fn join(&self, location: &str) -> io::Result<Url> {
         if location.contains("://") {
-            return Url::parse(location);
+            let next = Url::parse(location)?;
+            if self.secure && !next.secure {
+                return Err(io::Error::other("refusing HTTPS downgrade"));
+            }
+            return Ok(next);
         }
         let base = if self.secure { "https" } else { "http" };
         if let Some(rest) = location.strip_prefix("//") {
@@ -188,9 +193,21 @@ impl HttpClient {
         url: &str,
         extra_headers: &[(String, String)],
     ) -> io::Result<Response> {
+        self.get_limited(&router.inner(), url, extra_headers, MAX_BODY)
+            .await
+    }
+
+    // Keep the approved outbound and TLS verifier across redirects and reloads.
+    pub(crate) async fn get_limited(
+        &self,
+        router: &Arc<crate::route::RouterInner>,
+        url: &str,
+        extra_headers: &[(String, String)],
+        limit: usize,
+    ) -> io::Result<Response> {
         let mut current = Url::parse(url)?;
         for _ in 0..=MAX_REDIRECTS {
-            let response = self.request(router, &current, extra_headers).await?;
+            let response = self.request(router, &current, extra_headers, limit).await?;
             match response.status {
                 301 | 302 | 303 | 307 | 308 => {
                     let Some(location) = response.header("location") else {
@@ -208,24 +225,26 @@ impl HttpClient {
 
     async fn request(
         &self,
-        router: &crate::route::Router,
+        router: &Arc<crate::route::RouterInner>,
         url: &Url,
         extra_headers: &[(String, String)],
+        limit: usize,
     ) -> io::Result<Response> {
-        let host = url.host.clone();
-        let target = Target::Domain(host, url.port);
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.dial(router, &target))
-            .await
-            .map_err(|_| io::Error::other(format!("connect to {} timed out", url.authority())))??;
-
-        let stream: AnyStream = if url.secure {
-            match &self.tls {
-                Some(tls) => Box::new(tls.connect_stream(conn, &[b"http/1.1"]).await?),
-                None => crate::tls_client::wrap_probe_stream(conn, &url.host).await?,
+        let target = Target::Domain(url.host.clone(), url.port);
+        let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let conn = self.dial(router, &target).await?;
+            if !url.secure {
+                return Ok(conn);
             }
-        } else {
-            conn
-        };
+            match &self.tls {
+                Some(tls) => {
+                    Ok(Box::new(tls.connect_stream(conn, &[b"http/1.1"]).await?) as AnyStream)
+                }
+                None => crate::tls_client::wrap_probe(conn, &url.host, &router.probe_tls).await,
+            }
+        })
+        .await
+        .map_err(|_| io::Error::other(format!("connect to {} timed out", url.authority())))??;
 
         let mut head = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sing-box {}\r\nAccept: */*\r\n",
@@ -238,42 +257,55 @@ impl HttpClient {
         }
         head.push_str("Connection: close\r\n\r\n");
 
-        let mut stream = stream;
         tokio::time::timeout(IO_TIMEOUT, async {
             stream.write_all(head.as_bytes()).await?;
             stream.flush().await?;
-            read_response(&mut stream).await
+            read_http(&mut stream, limit, true).await
         })
         .await
         .map_err(|_| io::Error::other(format!("fetching {} timed out", url.path)))?
     }
 
-    async fn dial(&self, router: &crate::route::Router, target: &Target) -> io::Result<AnyStream> {
-        let conn = match &self.detour {
-            Some(tag) => match router.index_of(tag) {
-                Some(index) => router.connect_index(index, target).await,
-                None => {
-                    return Err(io::Error::other(format!(
-                        "http client detour {tag:?} not found"
-                    )));
-                }
-            },
-            None => router.connect(target).await,
-        }?;
-        conn.into_plain()
+    async fn dial(
+        &self,
+        router: &Arc<crate::route::RouterInner>,
+        target: &Target,
+    ) -> io::Result<AnyStream> {
+        let index = match &self.detour {
+            Some(tag) => router
+                .index_of(tag)
+                .ok_or_else(|| io::Error::other(format!("http client detour {tag:?} not found")))?,
+            None => router.default_index(),
+        };
+        Arc::clone(router)
+            .connect_index(index, target)
+            .await?
+            .into_plain()
     }
 }
 
-async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
+// Append directly to the response without carrying an 8 KiB array across each await.
+async fn read_more(stream: &mut AnyStream, buffer: &mut Vec<u8>) -> io::Result<usize> {
+    use bytes::BufMut;
+    stream.read_buf(&mut buffer.limit(8 * 1024)).await
+}
+
+pub(crate) async fn read_response(stream: &mut AnyStream, limit: usize) -> io::Result<Response> {
+    read_http(stream, limit, false).await
+}
+
+async fn read_http(
+    stream: &mut AnyStream,
+    limit: usize,
+    skip_redirect_body: bool,
+) -> io::Result<Response> {
     let mut buffer = Vec::with_capacity(8 * 1024);
-    let mut chunk = [0u8; 8 * 1024];
     // head
     let head_end = loop {
-        let read = stream.read(&mut chunk).await?;
+        let read = read_more(stream, &mut buffer).await?;
         if read == 0 {
             return Err(io::Error::other("connection closed before response head"));
         }
-        buffer.extend_from_slice(&chunk[..read]);
         if let Some(at) = find_head_end(&buffer) {
             break at;
         }
@@ -281,16 +313,14 @@ async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
             return Err(io::Error::other("response head too large"));
         }
     };
-    let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
-    // the head ends with the CRLFCRLF separator itself
-    let rest = buffer[head_end + 4..].to_vec();
+    let head = String::from_utf8_lossy(&buffer[..head_end]);
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or_default();
     let status = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| io::Error::other(format!("bad status line {status_line:?}")))?;
+        .ok_or_else(|| io::Error::other("bad HTTP status line"))?;
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -306,38 +336,55 @@ async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     };
-    let chunked = find("transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
-    let length = find("content-length").and_then(|v| v.parse::<usize>().ok());
+    let encoding = find("transfer-encoding");
+    let length = find("content-length")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| io::Error::other("invalid body length"))
+        })
+        .transpose()?;
+    if encoding.is_some_and(|value| !value.eq_ignore_ascii_case("chunked") || length.is_some()) {
+        return Err(io::Error::other("invalid transfer encoding"));
+    }
 
-    let body = if chunked {
-        decode_chunked(rest, stream).await?
+    buffer.drain(..head_end + 4);
+    // GET with Connection: close only needs Location. Reused connections
+    // must consume the entire response before the next request.
+    let body = if matches!(status, 204 | 304)
+        || skip_redirect_body && matches!(status, 301 | 302 | 303 | 307 | 308)
+    {
+        Vec::new()
+    } else if encoding.is_some() {
+        decode_chunked(buffer, stream, limit).await?
     } else {
-        let mut body = rest;
+        let mut body = buffer;
         if let Some(length) = length {
+            if length > limit {
+                return Err(io::Error::other("response body too large"));
+            }
             while body.len() < length {
-                let read = stream.read(&mut chunk).await?;
+                let read = read_more(stream, &mut body).await?;
                 if read == 0 {
-                    break;
+                    return Err(io::Error::other("truncated HTTP response"));
                 }
-                body.extend_from_slice(&chunk[..read]);
             }
             body.truncate(length);
         } else {
-            loop {
-                if body.len() > MAX_BODY {
-                    return Err(io::Error::other("response body too large"));
-                }
-                let read = stream.read(&mut chunk).await?;
+            while body.len() < limit {
+                let read = read_more(stream, &mut body).await?;
                 if read == 0 {
                     break;
                 }
-                body.extend_from_slice(&chunk[..read]);
+            }
+            // Avoid growing a full archive buffer just to check EOF.
+            if body.len() == limit && stream.read(&mut [0]).await? != 0 {
+                return Err(io::Error::other("response body too large"));
             }
         }
         body
     };
-    if body.len() > MAX_BODY {
+    if body.len() > limit {
         return Err(io::Error::other("response body too large"));
     }
     Ok(Response {
@@ -348,42 +395,69 @@ async fn read_response(stream: &mut AnyStream) -> io::Result<Response> {
 }
 
 /// `transfer-encoding: chunked`: size line, data, CRLF, until a zero chunk.
-async fn decode_chunked(initial: Vec<u8>, stream: &mut AnyStream) -> io::Result<Vec<u8>> {
+async fn decode_chunked(
+    initial: Vec<u8>,
+    stream: &mut AnyStream,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let mut buffer = initial;
-    let mut body = Vec::new();
-    let mut scratch = [0u8; 8 * 1024];
+    let mut body = Vec::with_capacity(8 * 1024);
     loop {
         let (size, start) = loop {
             let Some(at) = find_crlf(&buffer) else {
-                let read = stream.read(&mut scratch).await?;
+                if buffer.len() > 8192 {
+                    return Err(io::Error::other("chunk header too large"));
+                }
+                let read = read_more(stream, &mut buffer).await?;
                 if read == 0 {
                     return Err(io::Error::other("truncated chunked body"));
                 }
-                buffer.extend_from_slice(&scratch[..read]);
                 continue;
             };
-            let line = String::from_utf8_lossy(&buffer[..at]).to_string();
-            let token = line.split(';').next().unwrap_or("").trim().to_string();
-            let size = usize::from_str_radix(&token, 16)
-                .map_err(|_| io::Error::other(format!("bad chunk size {line:?}")))?;
+            let line = String::from_utf8_lossy(&buffer[..at]);
+            let token = line.split(';').next().unwrap_or("").trim();
+            let size =
+                usize::from_str_radix(token, 16).map_err(|_| io::Error::other("bad chunk size"))?;
             break (size, at + 2);
         };
         if size == 0 {
+            // Consume trailers before reusing a persistent connection.
+            while find_head_end(&buffer[start - 2..]).is_none() {
+                if buffer.len() - start > 8192 {
+                    return Err(io::Error::other("chunk trailers too large"));
+                }
+                let read = read_more(stream, &mut buffer).await?;
+                if read == 0 {
+                    return Err(io::Error::other("truncated chunk trailers"));
+                }
+            }
             return Ok(body);
         }
-        let needed = start + size + 2;
-        while buffer.len() < needed {
-            let read = stream.read(&mut scratch).await?;
-            if read == 0 {
-                return Err(io::Error::other("truncated chunked body"));
-            }
-            buffer.extend_from_slice(&scratch[..read]);
-        }
-        body.extend_from_slice(&buffer[start..start + size]);
-        buffer.drain(..needed);
-        if body.len() > MAX_BODY {
+        if size > limit - body.len() {
             return Err(io::Error::other("response body too large"));
         }
+        // A server can send the whole archive as a single chunk. Keep only the
+        // framing and a small read buffer alongside the decoded body.
+        buffer.drain(..start);
+        let mut left = size;
+        while left > 0 {
+            if buffer.is_empty() && read_more(stream, &mut buffer).await? == 0 {
+                return Err(io::Error::other("truncated chunked body"));
+            }
+            let n = left.min(buffer.len());
+            body.extend_from_slice(&buffer[..n]);
+            buffer.drain(..n);
+            left -= n;
+        }
+        while buffer.len() < 2 {
+            if read_more(stream, &mut buffer).await? == 0 {
+                return Err(io::Error::other("truncated chunked body"));
+            }
+        }
+        if !buffer.starts_with(b"\r\n") {
+            return Err(io::Error::other("invalid chunk terminator"));
+        }
+        buffer.drain(..2);
     }
 }
 

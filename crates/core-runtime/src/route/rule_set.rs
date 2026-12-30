@@ -35,6 +35,22 @@ struct RuleSetBody {
     mmap: Option<Arc<super::mmap_set::MmapRuleSet>>,
 }
 
+/// Shared by the pooled, logical and mmap matchers. A route-only resolve
+/// keeps the hostname as destination and stores all answers on the context.
+pub(super) fn any_ip(
+    ctx: &ConnContext,
+    source: bool,
+    matches: impl Fn(std::net::IpAddr) -> bool,
+) -> bool {
+    if source {
+        return matches(ctx.source.ip());
+    }
+    match &ctx.destination {
+        Target::Ip(addr) => matches(addr.ip()),
+        Target::Domain(..) => ctx.destination_addresses.iter().copied().any(matches),
+    }
+}
+
 impl RuleSet {
     pub fn new(tags: Vec<String>, rules: Vec<Value>) -> Self {
         let count = rules.len();
@@ -78,17 +94,29 @@ impl RuleSet {
     /// simple rules answer from the compiled pools or direct mmap tables;
     /// `logical` and `invert` rules from the compiled fallback tree.
     pub fn matches(&self, ctx: &ConnContext) -> bool {
+        self.matches_with_source(ctx, false)
+    }
+
+    pub(super) fn matches_with_source(&self, ctx: &ConnContext, source: bool) -> bool {
         self.with(|body| {
-            if let Some(mmap) = &body.mmap {
-                mmap.matches(ctx) || body.fallbacks.matches(ctx)
-            } else {
-                body.index.matches(ctx) || body.fallbacks.matches(ctx)
-            }
+            let matched = match &body.mmap {
+                Some(mmap) => mmap.view().matches_with_source(ctx, source),
+                None => body.index.matches_with_source(ctx, source),
+            };
+            matched || body.fallbacks.matches_with_source(ctx, source)
         })
     }
 
     pub fn rule_count(&self) -> usize {
         self.with(|body| body.count)
+    }
+
+    pub(super) fn has_geoip(&self) -> bool {
+        self.with(|body| body.index.has_geoip())
+    }
+
+    pub(crate) fn match_geoip(&self, ip: std::net::IpAddr) -> Option<bool> {
+        self.with(|body| body.index.match_geoip(ip))
     }
 
     pub fn mmap(&self) -> Option<Arc<super::mmap_set::MmapRuleSet>> {
@@ -188,11 +216,19 @@ impl RuleSetIndexClone {
     }
 }
 
+/// Only scheduled archives from this router generation may use its outbound.
+#[derive(Debug)]
+pub(crate) struct Archives {
+    pub outbound: String,
+    pub urls: HashMap<String, String>,
+}
+
 /// The tag → set registry built from `route.rule_set`.
 #[derive(Debug, Default)]
 pub struct RuleSetRegistry {
     sets: HashMap<String, Arc<RuleSet>>,
-    remotes: Option<Arc<tokio::sync::Mutex<super::rule_set_remote::RemoteRegistry>>>,
+    pub(crate) remotes: super::rule_set_remote::RemoteRegistry,
+    pub(crate) archives: Option<Archives>,
 }
 
 impl RuleSetRegistry {
@@ -216,29 +252,13 @@ impl RuleSetRegistry {
 
     /// Remote sets fetch during start; the registry keeps their state.
     pub fn attach_remotes(&mut self, remotes: super::rule_set_remote::RemoteRegistry) {
-        if !remotes.is_empty() {
-            self.remotes = Some(Arc::new(tokio::sync::Mutex::new(remotes)));
-        }
+        self.remotes = remotes;
     }
 
     /// `RemoteRuleSet.StartContext` for every remote set, then the updaters.
-    pub async fn start_remote(
-        &self,
-        router: &Arc<crate::route::Router>,
-        cache: Option<crate::cache_file::SharedCacheFile>,
-    ) -> anyhow::Result<()> {
-        let Some(remotes) = &self.remotes else {
-            return Ok(());
-        };
-        remotes
-            .lock()
-            .await
-            .start_all(router, cache.as_ref())
-            .await?;
-        remotes
-            .lock()
-            .await
-            .spawn_updaters(Arc::clone(router), cache);
+    pub async fn start_remote(&self, router: &Arc<crate::route::Router>) -> anyhow::Result<()> {
+        self.remotes.start_all(router).await?;
+        self.remotes.spawn_updaters(Arc::clone(router));
         Ok(())
     }
 
@@ -351,15 +371,11 @@ fn match_default(rule: &serde_json::Map<String, Value>, ctx: &ConnContext) -> bo
     }
 
     // 5. Network criteria
-    if rule.contains_key("network")
-        && !list(rule.get("network"))
-            .iter()
-            .any(|entry| *entry == ctx.network)
-    {
-        return false;
+    match rule.get("network") {
+        None => true,
+        Some(Value::Array(entries)) => entries.iter().any(|entry| entry == ctx.network),
+        Some(entry) => entry == ctx.network,
     }
-
-    true
 }
 
 /// `badoption.Listable[uint16]`: the SRS container stores numbers.
