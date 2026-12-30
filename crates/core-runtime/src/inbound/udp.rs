@@ -27,7 +27,7 @@ use crate::route::{ConnContext, Decision, Outbound, Router, UdpDial};
 /// Idle timeout for an outbound UDP flow (sing-box `C.UDPTimeout` family;
 /// route-options `udp_timeout` is applied per-flow when present).
 pub(crate) const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(120);
-const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Xray samples the whole carrier once per interval, independently of its UDP flows.
 #[derive(Default, Clone)]
@@ -1167,7 +1167,10 @@ impl UdpHub {
     }
 
     pub(super) fn mux_finished(&self) -> bool {
-        self.is_idle()
+        // Keep a pending sniff from publishing a flow between the idle
+        // check and the check of its opening gate. Same lock order as sweep.
+        let flows = self.flows.read().expect("flows");
+        !flows.values().any(|flow| flow.active())
             && self.held.lock().expect("held").is_empty()
             && self
                 .opening

@@ -24,7 +24,7 @@ use tokio::net::{TcpListener, UdpSocket};
 
 use super::tls::ServerTls;
 use super::transport::{Accepted, Transport};
-use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, UdpHub};
+use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, StopHub, UdpHub};
 use crate::inbound::{
     AnyRead, AnyStream, AnyWrite, ClientConn, Target, drive_authenticated, parse_listen,
 };
@@ -179,7 +179,7 @@ impl Accounts {
     }
 }
 
-type Hubs = HashMap<[u8; 16], (Account, super::udp::StopHub)>;
+type Hubs = HashMap<[u8; 16], (Account, StopHub)>;
 
 enum UdpState {
     Aead(Hubs),
@@ -437,9 +437,15 @@ async fn serve_udp(
                 cleanup.reset_immediately();
                 continue;
             }
-            _ = cleanup.tick(), if draining => {
-                hubs.retain(|_, (_, hub)| !hub.0.is_idle());
-                if hubs.is_empty() { return; }
+            _ = cleanup.tick(), if draining || !hubs.is_empty() => {
+                if draining {
+                    hubs.retain(|_, (_, hub)| !hub.0.is_idle());
+                    if hubs.is_empty() { return; }
+                } else {
+                    // Release each idle user's sweep task, keeping pending sniffs.
+                    hubs.retain(|_, (_, hub)| !hub.0.mux_finished());
+                    cleanup.reset_after(super::udp::SWEEP_INTERVAL);
+                }
                 continue;
             }
             received = sock.recv_from(&mut buf) => received,
@@ -489,7 +495,7 @@ async fn serve_udp(
                 local,
                 None,
             );
-            (user, super::udp::StopHub(hub))
+            (user, StopHub(hub))
         });
         let Ok(Some(key)) = hub.0.target_key(&destination) else {
             continue;
