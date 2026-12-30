@@ -66,8 +66,7 @@ pub fn validate(config: &Value) -> Result<()> {
     Ok(())
 }
 
-fn report(entry: Flight, seconds: u64, blocked: bool) -> Value {
-    let now = Timestamp::now();
+fn report(entry: Flight, seconds: u64, blocked: bool, now: Timestamp) -> Value {
     let until = Timestamp::from_millisecond(now.as_millisecond() + seconds as i64 * 1000)
         .unwrap_or(Timestamp::MAX);
     json!({
@@ -109,11 +108,11 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
         .collect();
     let watched = config["includeRuleTags"].is_array();
     let whitelist: HashSet<_> = whitelist.into_iter().collect();
-    // Bound a stalled hook to one Flight queue, independently of nft and disk.
+    // Bound a stalled hook to one report page, independently of nft and disk.
     let mut workers = tokio::task::JoinSet::new();
     let hook = config["webhookUrl"].as_str().map(|url| {
         let url = url.to_owned();
-        let (tx, mut rx) = mpsc::channel::<Value>(clash_state::FLIGHT_LIMIT);
+        let (tx, mut rx) = mpsc::channel::<Value>(clash_state::FLIGHT_PAGE);
         workers.spawn(async move {
             while let Some(item) = rx.recv().await {
                 if let Err(e) = hooks::webhook(&url, &item).await {
@@ -177,6 +176,7 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
         }
         // One atomic transaction per Flight batch, including repeated sources.
         let result = nft::block(&blocked, seconds).await;
+        let now = Timestamp::now();
         if let Err(e) = &result {
             eprintln!("Torrent Blocker failed to block IPs: {e}");
         } else {
@@ -185,10 +185,16 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
                 clash_state::kick_ips(&blocked);
             }
         }
-        let mut page = selected
+        let mut pending = selected
             .into_iter()
-            .map(|entry| report(entry, seconds, result.is_ok()))
-            .collect::<Vec<_>>();
+            .map(|entry| report(entry, seconds, result.is_ok(), now));
+        let mut next_page = || {
+            pending
+                .by_ref()
+                .take(clash_state::FLIGHT_PAGE)
+                .collect::<Vec<_>>()
+        };
+        let mut page = next_page();
         // Finish a started block and publish its report even on reconfiguration.
         while !page.is_empty() {
             let Ok((saved, items)) =
@@ -209,15 +215,15 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
                 page = items;
                 continue;
             }
-            if let Some(tx) = &hook {
-                for item in items {
-                    if tx.try_send(item).is_err() {
-                        eprintln!("Torrent Blocker webhook queue full");
-                        break;
-                    }
+            // Drop this page before allocating the next, even without a webhook.
+            for item in items {
+                let Some(tx) = &hook else { break };
+                if tx.try_send(item).is_err() {
+                    eprintln!("Torrent Blocker webhook queue full");
+                    break;
                 }
             }
-            break;
+            page = next_page();
         }
         if stopping {
             break;

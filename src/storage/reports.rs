@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-const LIMIT: usize = 1024;
+const LIMIT: usize = core_runtime::clash_state::FLIGHT_PAGE;
 
 struct Reports {
     dir: PathBuf,

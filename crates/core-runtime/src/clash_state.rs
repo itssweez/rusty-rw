@@ -218,7 +218,9 @@ pub fn user_ips() -> HashMap<String, LastSeen> {
     users
 }
 
-pub const FLIGHT_LIMIT: usize = 1024;
+// Allow two report pages to accumulate while nft or the disk stalls.
+pub const FLIGHT_PAGE: usize = 1024;
+const FLIGHT_LIMIT: usize = 2 * FLIGHT_PAGE;
 static FLIGHT_BATCH: Notify = Notify::const_new();
 
 pub async fn wait_for_flight_batch() {
@@ -272,8 +274,7 @@ fn record(ctx: &ConnContext, outbound: &str) {
         auth_user: user.clone(),
         outbound: report_tag(Some(ctx), outbound),
     });
-    // Leave half the queue available while the consumer applies the batch.
-    if records.len() == FLIGHT_LIMIT / 2 {
+    if records.len() == FLIGHT_PAGE / 2 {
         FLIGHT_BATCH.notify_one();
     }
 }
