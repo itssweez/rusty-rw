@@ -131,6 +131,7 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
         tokio::select! {
             biased;
             _=&mut stop=>break,
+            _=clash_state::wait_for_flight_batch()=>{}
             _=timer.tick()=>{}
         }
         let entries = clash_state::take_flights();

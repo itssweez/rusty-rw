@@ -219,6 +219,11 @@ pub fn user_ips() -> HashMap<String, LastSeen> {
 }
 
 pub const FLIGHT_LIMIT: usize = 1024;
+static FLIGHT_BATCH: Notify = Notify::const_new();
+
+pub async fn wait_for_flight_batch() {
+    FLIGHT_BATCH.notified().await;
+}
 
 pub struct Flight {
     pub seq: u64,
@@ -267,6 +272,10 @@ fn record(ctx: &ConnContext, outbound: &str) {
         auth_user: user.clone(),
         outbound: report_tag(Some(ctx), outbound),
     });
+    // Leave half the queue available while the consumer applies the batch.
+    if records.len() == FLIGHT_LIMIT / 2 {
+        FLIGHT_BATCH.notify_one();
+    }
 }
 
 pub fn record_blocked(ctx: &ConnContext, outbound: &str) {
