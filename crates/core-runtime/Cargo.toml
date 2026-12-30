@@ -7,20 +7,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-default = ["full"]
-full = [
-    "clash-api",
-    "core-config/full",
-]
-clash-api = []
-allocstat = []
-
 [dependencies]
-argon2.workspace = true
-core-config = { path = "../core-config", default-features = false }
+core-config = { path = "../core-config" }
 core-crypto = { path = "../core-crypto" }
-core-experimental = { path = "../core-experimental" }
 core-tls = { path = "../core-tls" }
 serde.workspace = true
 serde_json.workspace = true
@@ -42,9 +31,8 @@ base64.workspace = true
 blake2.workspace = true
 bytes.workspace = true
 cfb-mode.workspace = true
-chacha20 = "0.9"
 chacha20poly1305.workspace = true
-ml-kem.workspace = true
+ml-kem = { workspace = true, features = ["deterministic"] }
 ctr.workspace = true
 subtle.workspace = true
 rand_core.workspace = true
@@ -58,8 +46,6 @@ if-addrs.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
 http.workspace = true
-# raw DEFLATE for the external_ui bundle; miniz_oxide keeps it pure Rust
-flate2.workspace = true
 md-5.workspace = true
 quinn.workspace = true
 regex.workspace = true
@@ -79,26 +65,7 @@ tokio = { version = "1", features = [
     "time",
 ] }
 socket2 = { version = "0.6", features = ["all"] }
-blowfish = "0.10"
-cast5 = "0.12"
-des = "0.9"
-ripemd = "0.1"
-aria = "0.2"
-camellia = "0.2"
-sm4 = "0.6"
-kisaseed = "0.1.3"
-# pure rust: no c toolchain, which the no-c rule and the musl cross build
-# both require. Only the block codec is used.
-lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 lru.workspace = true
-# Two `cipher` generations coexist: aes 0.8 / kisaseed use 0.4, while
-# aria / camellia / cast5 / des / sm4 use 0.5 (inout API).
-cipher = "0.4"
-cipher05 = { package = "cipher", version = "0.5" }
-# 64-bit atomics on mips32: std::sync::atomic::AtomicU64 does not exist
-# there and the mips build dies on the import. On every target that has
-# native LL/SC for 64 bits this is the same type std uses, so nothing
-# changes for aarch64/x86_64/armv6.
 portable-atomic = "1"
 
 [target.'cfg(unix)'.dependencies]
