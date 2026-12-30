@@ -1,4 +1,8 @@
 use base64::Engine as _;
+use chacha20poly1305::{
+    XChaCha20Poly1305,
+    aead::{AeadInPlace, KeyInit},
+};
 use std::io;
 
 use crate::blake3;
@@ -18,6 +22,7 @@ pub enum Method {
     Aes128Gcm,
     Aes256Gcm,
     ChaCha20Poly1305,
+    XChaCha20Poly1305,
     Blake3Aes128Gcm,
     Blake3Aes256Gcm,
     Blake3ChaCha20Poly1305,
@@ -29,6 +34,7 @@ impl Method {
             "aes-128-gcm" => Some(Method::Aes128Gcm),
             "aes-256-gcm" => Some(Method::Aes256Gcm),
             "chacha20-ietf-poly1305" => Some(Method::ChaCha20Poly1305),
+            "xchacha20-ietf-poly1305" => Some(Method::XChaCha20Poly1305),
             "2022-blake3-aes-128-gcm" => Some(Method::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Some(Method::Blake3Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Some(Method::Blake3ChaCha20Poly1305),
@@ -41,6 +47,7 @@ impl Method {
             Method::Aes128Gcm | Method::Blake3Aes128Gcm => 16,
             Method::Aes256Gcm
             | Method::ChaCha20Poly1305
+            | Method::XChaCha20Poly1305
             | Method::Blake3Aes256Gcm
             | Method::Blake3ChaCha20Poly1305 => 32,
         }
@@ -66,6 +73,7 @@ impl Method {
 pub(crate) enum Cipher {
     Aes(Box<Gcm>),
     ChaCha(Box<ChaChaPoly>),
+    XChaCha(Box<XChaCha20Poly1305>),
 }
 
 impl Cipher {
@@ -75,6 +83,9 @@ impl Cipher {
             | Method::Blake3Aes128Gcm
             | Method::Aes256Gcm
             | Method::Blake3Aes256Gcm => Cipher::Aes(Box::new(Gcm::new(key))),
+            Method::XChaCha20Poly1305 => {
+                Cipher::XChaCha(Box::new(XChaCha20Poly1305::new(key.into())))
+            }
             Method::ChaCha20Poly1305 | Method::Blake3ChaCha20Poly1305 => {
                 Cipher::ChaCha(Box::new(ChaChaPoly::new(key)))
             }
@@ -88,11 +99,15 @@ impl Cipher {
     /// Seal `buf[from..]` in place and append its tag. What comes before `from`
     /// is left alone, so a whole run of chunks can be built in one buffer.
     pub(crate) fn seal_at(&self, counter: u64, buf: &mut Vec<u8>, from: usize) -> io::Result<()> {
-        let nonce = counter_nonce(counter);
+        let nonce = counter_nonce::<12>(counter);
         let body = &mut buf[from..];
         let tag: [u8; 16] = match self {
             Cipher::Aes(cipher) => cipher.seal(&nonce, &[], body),
             Cipher::ChaCha(cipher) => cipher.seal(&nonce, &[], body),
+            Cipher::XChaCha(cipher) => cipher
+                .encrypt_in_place_detached(&counter_nonce::<24>(counter).into(), &[], body)
+                .map_err(|_| io::Error::other("chunk seal failed"))?
+                .into(),
         };
         buf.extend_from_slice(&tag);
         Ok(())
@@ -107,10 +122,18 @@ impl Cipher {
         let split = block.len() - 16;
         let (data, tag) = block.split_at_mut(split);
         let tag: [u8; 16] = (&*tag).try_into().expect("tag is 16 bytes");
-        let nonce = counter_nonce(counter);
+        let nonce = counter_nonce::<12>(counter);
         let ok = match self {
             Cipher::Aes(cipher) => cipher.open(&nonce, &[], data, &tag),
             Cipher::ChaCha(cipher) => cipher.open(&nonce, &[], data, &tag),
+            Cipher::XChaCha(cipher) => cipher
+                .decrypt_in_place_detached(
+                    &counter_nonce::<24>(counter).into(),
+                    &[],
+                    data,
+                    &tag.into(),
+                )
+                .is_ok(),
         };
         if ok {
             Ok(())
@@ -123,34 +146,35 @@ impl Cipher {
     }
 
     pub(crate) fn open(&self, counter: u64, buf: &mut Vec<u8>) -> io::Result<()> {
-        if buf.len() < 16 {
-            return Err(io::Error::other("chunk too short"));
-        }
-        let split = buf.len() - 16;
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&buf[split..]);
-        buf.truncate(split);
-        let nonce = counter_nonce(counter);
-        let ok = match self {
-            Cipher::Aes(cipher) => cipher.open(&nonce, &[], buf, &tag),
-            Cipher::ChaCha(cipher) => cipher.open(&nonce, &[], buf, &tag),
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chunk auth failed",
-            ))
-        }
+        self.open_slice(counter, buf)?;
+        buf.truncate(buf.len() - AEAD_TAG);
+        Ok(())
     }
 }
 
-/// 12-byte little-endian operation counter.
-fn counter_nonce(counter: u64) -> [u8; 12] {
-    let mut nonce = [0u8; 12];
+/// Little-endian operation counter, 24 bytes for XChaCha and 12 otherwise.
+fn counter_nonce<const N: usize>(counter: u64) -> [u8; N] {
+    let mut nonce = [0u8; N];
     nonce[..8].copy_from_slice(&counter.to_le_bytes());
     nonce
+}
+
+pub(crate) fn seal_datagram(
+    method: Method,
+    key: &[u8],
+    address: &[u8],
+    body: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let salt = method.salt_len();
+    out.clear();
+    out.reserve(salt + address.len() + body.len() + AEAD_TAG);
+    out.resize(salt, 0);
+    random_bytes(out)?;
+    let (subkey, len) = derive_subkey(method, key, out);
+    out.extend_from_slice(address);
+    out.extend_from_slice(body);
+    Cipher::new(method, &subkey[..len]).seal_at(0, out, salt)
 }
 
 /// OpenSSL EVP_BytesToKey with MD5 (legacy password-to-key derivation).
@@ -168,22 +192,30 @@ pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     out
 }
 
-fn blake3_subkey(key: &[u8], salt: &[u8]) -> ([u8; 32], usize) {
-    let mut hash = blake3::Hasher::new_derive_key("shadowsocks 2022 session subkey");
+pub(crate) fn user_id(key: &[u8]) -> [u8; 16] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(key);
+    hash.finalize().as_bytes()[..16].try_into().unwrap()
+}
+
+fn blake3_subkey(context: &str, key: &[u8], salt: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key(context);
     hash.update(key);
     hash.update(salt);
-    let derived = hash.finalize();
-    let derived = derived.as_bytes();
-    let mut out = [0u8; 32];
-    out[..key.len()].copy_from_slice(&derived[..key.len()]);
-    (out, key.len())
+    hash.finalize().into()
+}
+
+pub(crate) fn identity_subkey(server: &[u8], salt: &[u8]) -> [u8; 32] {
+    blake3_subkey("shadowsocks 2022 identity subkey", server, salt)
 }
 
 /// The session subkey on the stack — 16 to 32 bytes, so a connection setup
 /// allocates nothing. Returns `(key, len)`; keys never exceed 32 bytes.
 pub fn derive_subkey(method: Method, master_key: &[u8], salt: &[u8]) -> ([u8; 32], usize) {
     if method.is_2022() {
-        blake3_subkey(master_key, salt)
+        let mut key = blake3_subkey("shadowsocks 2022 session subkey", master_key, salt);
+        key[master_key.len()..].fill(0);
+        (key, master_key.len())
     } else {
         let hk = Hkdf::<Sha1>::new(Some(salt), master_key);
         let mut out = [0u8; 32];
@@ -200,6 +232,23 @@ pub fn master_key(method: Method, password: &str) -> io::Result<Vec<u8>> {
     } else {
         Ok(evp_bytes_to_key(password.as_bytes(), method.key_len()))
     }
+}
+
+pub(crate) fn decode_go_base64(data: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::{alphabet, engine::general_purpose};
+    // Go's base64.StdEncoding ignores CR/LF and allows nonzero trailing bits.
+    const DECODER: general_purpose::GeneralPurpose = general_purpose::GeneralPurpose::new(
+        &alphabet::STANDARD,
+        general_purpose::PAD.with_decode_allow_trailing_bits(true),
+    );
+    let compact;
+    let encoded = if data.contains(['\r', '\n']) {
+        compact = data.replace(['\r', '\n'], "");
+        compact.as_str()
+    } else {
+        data
+    };
+    DECODER.decode(encoded)
 }
 
 /// Standard base64 with padding, as the reference decodes it: a length that is

@@ -5,48 +5,210 @@
 //! `sing-shadowsocks/shadowaead.Service.newConnection` and
 //! `shadowaead_2022.Service.newConnection`.
 //!
-//! TCP only, one method and one password. The multi-user (`users`), relay
-//! (`destinations`) and `managed` shapes are refused by name, and with them the
-//! UDP packet commands.
+//! Legacy AEAD authenticates with each configured key. For 2022 AES the
+//! identity header selects a key before the payload is authenticated.
 
+pub(crate) mod udp2022;
+
+use super::proxy::UserTable;
+use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
+use tokio::sync::watch;
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, UdpSocket};
 
 use super::tls::ServerTls;
+use super::transport::{Accepted, Transport};
 use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, UdpHub};
 use crate::inbound::{
-    AnyRead, AnyStream, AnyWrite, ClientConn, Target, drive_framed, network_includes_udp,
-    parse_listen,
+    AnyRead, AnyStream, AnyWrite, ClientConn, Target, drive_authenticated, parse_listen,
 };
 use crate::logging;
 use crate::outbound::shadowsocks::crypto::{
-    AEAD_TAG, Cipher, Method, derive_subkey, master_key, random_bytes,
+    AEAD_TAG, Cipher, Method, derive_subkey, identity_subkey, master_key, random_bytes, user_id,
 };
 use crate::outbound::urltest::parse_duration;
 use crate::route::Router;
 
 /// The 2022 head carries the client's clock; the reference allows 30 seconds.
-const TIMESTAMP_WINDOW_SECS: i64 = 30;
+pub(crate) const TIMESTAMP_WINDOW_SECS: u64 = 30;
+
+#[derive(Clone, PartialEq)]
+struct Account {
+    name: Option<String>,
+    key: Arc<Vec<u8>>,
+}
+
+struct Accounts {
+    uot: bool,
+    method: Method,
+    server: Option<Vec<u8>>,
+    users: HashMap<[u8; 16], Account>,
+}
+
+pub(crate) fn check_users(obj: &Value, at: &str) -> anyhow::Result<()> {
+    accounts(obj, at).map(|_| ())
+}
+
+fn accounts(obj: &Value, at: &str) -> anyhow::Result<Accounts> {
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .and_then(Method::parse)
+        .ok_or_else(|| anyhow::anyhow!("{at}: method not implemented"))?;
+    let key = |entry: &Value| -> anyhow::Result<Vec<u8>> {
+        let password = entry
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|pw| !pw.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("{at}: missing password"))?;
+        let key = master_key(method, password)?;
+        anyhow::ensure!(
+            key.len() == method.key_len(),
+            "{at}: the 2022 pre-shared key must be {} bytes, got {}",
+            method.key_len(),
+            key.len()
+        );
+        Ok(key)
+    };
+    let Some(list) = obj.get("users") else {
+        return Ok(Accounts {
+            uot: false,
+            method,
+            server: None,
+            users: HashMap::from([(
+                [0; 16],
+                Account {
+                    name: None,
+                    key: Arc::new(key(obj)?),
+                },
+            )]),
+        });
+    };
+    let list = list
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{at}: empty user list"))?;
+    let server = if method.is_2022() {
+        anyhow::ensure!(
+            method != Method::Blake3ChaCha20Poly1305 && obj.get("password").is_some(),
+            "{at}: multi-user 2022 requires AES and a server password"
+        );
+        Some(key(obj)?)
+    } else {
+        None
+    };
+    let mut users = HashMap::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let key = key(entry)?;
+        let name = entry
+            .get("email")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| i.to_string());
+        let id = user_id(&key);
+        let user = Account {
+            name: Some(name),
+            key: Arc::new(key),
+        };
+        anyhow::ensure!(
+            users.insert(id, user).is_none(),
+            "{at}.users[{i}]: duplicate password"
+        );
+    }
+    Ok(Accounts {
+        uot: obj["uot"] == true,
+        method,
+        server,
+        users,
+    })
+}
+
+impl Accounts {
+    /// Each attempt needs the original encrypted bytes, including after an
+    /// authentication failure. Scratch space is reused for every candidate.
+    fn open(
+        &self,
+        salt: &[u8],
+        encrypted: &[u8],
+        scratch: &mut [u8],
+    ) -> io::Result<([u8; 16], Account, Cipher)> {
+        for (id, account) in &self.users {
+            let (key, len) = derive_subkey(self.method, &account.key, salt);
+            let cipher = Cipher::new(self.method, &key[..len]);
+            scratch.copy_from_slice(encrypted);
+            if cipher.open_slice(0, scratch).is_ok() {
+                return Ok((*id, account.clone(), cipher));
+            }
+        }
+        Err(io::Error::other("invalid shadowsocks header"))
+    }
+
+    fn identity(&self, salt: &[u8], mut block: [u8; 16]) -> io::Result<([u8; 16], Account)> {
+        use aes::cipher::{BlockDecrypt, KeyInit};
+        let id = if let Some(server) = &self.server {
+            let key = identity_subkey(server, salt);
+            if server.len() == 16 {
+                aes::Aes128::new((&key[..16]).into()).decrypt_block((&mut block).into());
+            } else {
+                aes::Aes256::new((&key).into()).decrypt_block((&mut block).into());
+            }
+            block
+        } else {
+            [0; 16]
+        };
+        let user = self
+            .users
+            .get(&id)
+            .ok_or_else(|| io::Error::other("unknown shadowsocks account"))?;
+        Ok((id, user.clone()))
+    }
+}
+
+type Hubs = HashMap<[u8; 16], (Account, super::udp::StopHub)>;
+
+enum UdpState {
+    Aead(Hubs),
+    Modern(udp2022::Server),
+}
 
 pub struct Shadowsocks {
-    listener: TcpListener,
+    connections: super::Connections,
+    drain: tokio::sync::oneshot::Receiver<super::udp::Drain>,
+    listener: Option<Arc<TcpListener>>,
+    proxy_protocol: bool,
     udp_socket: Option<Arc<UdpSocket>>,
+    udp_state: Option<Arc<tokio::sync::Mutex<UdpState>>>,
     tag: String,
     router: Arc<Router>,
     method: Method,
-    master_key: Arc<Vec<u8>>,
+    users: watch::Sender<Accounts>,
     tls: Option<Arc<ServerTls>>,
+    transport: Option<Arc<Transport>>,
     udp_timeout: std::time::Duration,
 }
 
 impl Shadowsocks {
+    pub(crate) fn users(&self) -> UserTable {
+        UserTable::new(&self.users, accounts, |t| &t.users, |t| &mut t.users)
+    }
+
     pub async fn bind(obj: &Value, router: Arc<Router>) -> anyhow::Result<Self> {
+        Self::bind_with(obj, router, &mut Default::default())
+    }
+
+    pub(crate) fn bind_with(
+        obj: &Value,
+        router: Arc<Router>,
+        sockets: &mut super::Sockets,
+    ) -> anyhow::Result<Self> {
         let object = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("inbound: must be an object"))?;
@@ -57,7 +219,6 @@ impl Shadowsocks {
             .to_string();
         let at = format!("inbound[{tag}]");
         for (field, why) in [
-            ("users", "multi-user shadowsocks servers"),
             ("destinations", "shadowsocks relays"),
             ("managed", "managed shadowsocks servers"),
         ] {
@@ -65,106 +226,160 @@ impl Shadowsocks {
                 anyhow::bail!("{at}: {why} are not implemented by this server");
             }
         }
-        let method = object
-            .get("method")
-            .and_then(Value::as_str)
-            .and_then(Method::parse)
-            .ok_or_else(|| anyhow::anyhow!("{at}: method not implemented"))?;
-        let password = object
-            .get("password")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("{at}: missing password"))?;
-        let key = master_key(method, password).map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
-        // the 2022 family takes a pre-shared key of the method's own length and
-        // refuses anything else, the way `shadowaead_2022.NewService` does
-        if method.is_2022() && key.len() != method.key_len() {
-            anyhow::bail!(
-                "{at}: the 2022 pre-shared key must be {} bytes, got {}",
-                method.key_len(),
-                key.len()
-            );
-        }
+        let users = sockets.sessions.users(|| accounts(obj, &at))?;
+        let method = users.borrow().method;
         let listen = parse_listen(object, &at)?;
-        let listener = super::bind_tcp(std::net::SocketAddr::from(listen))
-            .map_err(|e| anyhow::anyhow!("{at}: bind {}:{}: {e}", listen.0, listen.1))?;
-        let want_udp = network_includes_udp(object);
-        let udp_socket = if want_udp {
-            Some(Arc::new(
-                super::bind_udp(std::net::SocketAddr::from(listen)).map_err(|e| {
-                    anyhow::anyhow!("{at}: udp bind {}:{}: {e}", listen.0, listen.1)
-                })?,
-            ))
-        } else {
-            None
-        };
+        let (listener, udp_socket) = sockets.pair(SocketAddr::from(listen), object)?;
         let udp_timeout = parse_duration(
             object.get("udp_timeout"),
             DEFAULT_UDP_TIMEOUT,
             &format!("{at}: udp_timeout"),
         )?;
         Ok(Self {
+            connections: sockets.sessions.connections(),
+            drain: sockets.drain_request(),
             listener,
+            proxy_protocol: object
+                .get("proxy_protocol")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            udp_state: udp_socket.as_ref().map(|sock| {
+                sockets.udp_state(|| {
+                    tokio::sync::Mutex::new(
+                        if matches!(method, Method::Blake3Aes128Gcm | Method::Blake3Aes256Gcm) {
+                            UdpState::Modern(udp2022::Server::new(
+                                sock,
+                                router.clone(),
+                                udp_timeout,
+                                &users.borrow(),
+                            ))
+                        } else {
+                            UdpState::Aead(HashMap::new())
+                        },
+                    )
+                })
+            }),
             udp_socket,
             tag,
             router,
             method,
-            master_key: Arc::new(key),
+            users,
             tls: ServerTls::from_inbound(obj, &at)?,
+            transport: Transport::from_inbound(obj, &at)?.map(Arc::new),
             udp_timeout,
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        match &self.listener {
+            Some(tcp) => tcp.local_addr(),
+            None => self.udp_socket.as_ref().expect("UDP listener").local_addr(),
+        }
     }
 
     pub async fn serve(self) {
         let Self {
+            connections,
+            drain,
             listener,
+            proxy_protocol,
             udp_socket,
+            udp_state,
             tag,
             router,
             method,
-            master_key,
+            users,
             tls,
+            transport,
             udp_timeout,
         } = self;
         // The UDP half is joined into this future, not spawned beside it: a
         // task that outlives `serve` holds the port bound, and the next start
         // gets `EADDRINUSE` (issue #5).
-        let (udp_router, udp_key, udp_tag) = (router.clone(), master_key.clone(), tag.clone());
+        let (udp_router, udp_users, udp_tag) = (router.clone(), users.subscribe(), tag.clone());
+        let retire = &tokio::sync::Notify::new();
         let udp = async move {
             let Some(udp) = udp_socket else {
                 std::future::pending::<()>().await;
                 return;
             };
-            let hub = UdpHub::new(udp_router, udp_timeout, DatagramFrame::Shadowsocks);
-            serve_udp(udp, method, udp_key, hub, udp_tag).await;
+            let state = udp_state.unwrap();
+            // The receive loop owns the table until the port is handed back.
+            match &mut *state.lock().await {
+                UdpState::Modern(server) => {
+                    udp2022::serve(server, udp, udp_users, udp_tag, retire).await
+                }
+                UdpState::Aead(hubs) => {
+                    serve_udp(
+                        hubs,
+                        udp,
+                        udp_users,
+                        udp_router,
+                        udp_timeout,
+                        udp_tag,
+                        retire,
+                    )
+                    .await
+                }
+            }
         };
         let tcp = async move {
+            let Some(listener) = listener else {
+                return std::future::pending::<()>().await;
+            };
+            let mut connections = connections.lock().await;
             loop {
                 match listener.accept().await {
-                    Ok((stream, peer)) => {
+                    Ok((mut stream, peer)) => {
                         let _ = stream.set_nodelay(true);
-                        let master_key = Arc::clone(&master_key);
+                        let users = users.subscribe();
                         let tag = tag.clone();
                         let router = Arc::clone(&router);
                         let tls = tls.clone();
-                        tokio::spawn(async move {
-                            let local = stream.local_addr().unwrap_or(peer);
-                            let result = match tls {
-                                Some(tls) => match tls.accept(stream).await {
-                                    Ok(stream) => {
-                                        handle(stream, peer, local, method, master_key, tag, router)
-                                            .await
-                                    }
-                                    Err(err) => Err(err),
-                                },
-                                None => {
-                                    handle(stream, peer, local, method, master_key, tag, router)
-                                        .await
-                                }
+                        let transport = transport.clone();
+                        while connections.try_join_next().is_some() {}
+                        connections.spawn(async move {
+                            let Some(peer) =
+                                super::proxy_protocol::source(&mut stream, peer, proxy_protocol)
+                                    .await
+                            else {
+                                return;
                             };
+                            let local = stream.local_addr().unwrap_or(peer);
+                            let result = async {
+                                if let Some(transport) = transport {
+                                    let stream: AnyStream = match tls {
+                                        Some(tls) => Box::new(
+                                            tls.accept_from(stream, Some((peer, local))).await?,
+                                        ),
+                                        None => Box::new(stream),
+                                    };
+                                    let Accepted::Once(stream, forwarded) =
+                                        transport.accept(stream).await.map_err(io::Error::other)?
+                                    else {
+                                        return Err(io::Error::other(
+                                            "shadowsocks: expected WebSocket",
+                                        ));
+                                    };
+                                    handle(
+                                        stream,
+                                        forwarded.unwrap_or(peer),
+                                        local,
+                                        method,
+                                        users,
+                                        tag,
+                                        router,
+                                    )
+                                    .await
+                                } else if let Some(tls) = tls {
+                                    let stream =
+                                        tls.accept_from(stream, Some((peer, local))).await?;
+                                    handle(stream, peer, local, method, users, tag, router).await
+                                } else {
+                                    handle(stream, peer, local, method, users, tag, router).await
+                                }
+                            }
+                            .await;
                             if let Err(err) = result {
                                 logging::debug(format_args!("shadowsocks {peer}: {err}"));
                             }
@@ -176,28 +391,49 @@ impl Shadowsocks {
                 }
             }
         };
-        tokio::select! {
-            _ = udp => {}
-            _ = tcp => {}
-        }
+        super::udp::serve_pair(tcp, udp, drain, retire).await;
     }
 }
 
 async fn serve_udp(
+    hubs: &mut Hubs,
     sock: Arc<UdpSocket>,
-    method: Method,
-    master_key: Arc<Vec<u8>>,
-    hub: Arc<UdpHub>,
+    mut users: watch::Receiver<Accounts>,
+    router: Arc<Router>,
+    timeout: std::time::Duration,
     tag: String,
+    retire: &tokio::sync::Notify,
 ) {
+    let mut draining = false;
+    let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut buf = vec![0u8; 65535];
-    let reply = Reply::Shadowsocks {
-        socket: Arc::downgrade(&sock),
-        method,
-        master_key: Arc::clone(&master_key),
-    };
+    let mut scratch = vec![0u8; 65535];
+    let local = sock.local_addr().ok();
+    let method = users.borrow().method;
+    let salt_len = method.salt_len();
+    hubs.retain(|id, (user, _)| users.borrow().users.get(id) == Some(user));
     loop {
-        let (n, peer) = match sock.recv_from(&mut buf).await {
+        let datagram = tokio::select! {
+            biased;
+            changed = users.changed() => {
+                if changed.is_err() { return; }
+                let table = users.borrow_and_update();
+                hubs.retain(|id, (user, _)| table.users.get(id) == Some(user));
+                continue;
+            }
+            _ = retire.notified(), if !draining => {
+                draining = true;
+                cleanup.reset_immediately();
+                continue;
+            }
+            _ = cleanup.tick(), if draining => {
+                hubs.retain(|_, (_, hub)| !hub.0.is_idle());
+                if hubs.is_empty() { return; }
+                continue;
+            }
+            received = sock.recv_from(&mut buf) => received,
+        };
+        let (n, peer) = match datagram {
             Ok(res) => res,
             Err(e) => {
                 logging::debug(format_args!("shadowsocks udp recv: {e}"));
@@ -205,40 +441,52 @@ async fn serve_udp(
             }
         };
         let packet = &mut buf[..n];
-        let salt_len = method.salt_len();
         if packet.len() < salt_len + 16 + 7 {
             continue;
         }
-        let (salt, encrypted) = packet.split_at_mut(salt_len);
-        let subkey = derive_subkey(method, &master_key, salt);
-        let cipher = Cipher::new(method, &subkey.0[..subkey.1]);
-        if cipher.open_slice(0, encrypted).is_err() {
+        let (salt, encrypted) = packet.split_at(salt_len);
+        let Ok((id, user, _)) =
+            users
+                .borrow()
+                .open(salt, encrypted, &mut scratch[..encrypted.len()])
+        else {
             continue;
-        }
-        let plaintext = &encrypted[..encrypted.len() - 16];
+        };
+        let plaintext = &scratch[..encrypted.len() - AEAD_TAG];
         let (destination, addr_len) = match decode_target(plaintext) {
             Ok(r) => r,
             Err(_) => continue,
         };
         let payload = &plaintext[addr_len..];
 
-        let dest_addr = match destination {
-            Target::Ip(addr) => addr,
-            Target::Domain(ref host, port) => {
-                if let Ok(mut addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
-                    if let Some(addr) = addrs.next() {
-                        addr
-                    } else {
-                        continue;
-                    }
-                } else {
-                    continue;
-                }
-            }
+        if users.borrow().users.get(&id) != Some(&user) || draining && !hubs.contains_key(&id) {
+            continue;
+        }
+        let reply = Reply::Shadowsocks {
+            socket: Arc::downgrade(&sock),
+            method,
+            master_key: Arc::clone(&user.key),
         };
-
+        let (_, hub) = hubs.entry(id).or_insert_with(|| {
+            let hub = UdpHub::with_metadata(
+                router.clone(),
+                timeout,
+                DatagramFrame::Shadowsocks,
+                user.name.clone(),
+                local,
+                None,
+            );
+            (user, super::udp::StopHub(hub))
+        });
+        let Ok(Some(key)) = hub.0.target_key(&destination) else {
+            continue;
+        };
+        if draining && !hub.0.has_active_flow(peer, key.addr) {
+            continue;
+        }
         let _ = hub
-            .handle(reply.clone(), peer, dest_addr, payload, &tag)
+            .0
+            .handle_routed(reply, peer, key.addr, payload, &tag, &destination)
             .await;
     }
 }
@@ -257,23 +505,41 @@ async fn handle<S>(
     peer: SocketAddr,
     local: SocketAddr,
     method: Method,
-    master_key: Arc<Vec<u8>>,
+    mut users: watch::Receiver<Accounts>,
     tag: String,
     router: Arc<Router>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut salt = vec![0u8; method.salt_len()];
-    stream.read_exact(&mut salt).await?;
-    let subkey = derive_subkey(method, &master_key, &salt);
-    let mut cipher = Cipher::new(method, &subkey.0[..subkey.1]);
-    let mut counter = 0u64;
-    let head = if method.is_2022() {
-        read_2022_head(&mut stream, &mut cipher, &mut counter).await?
-    } else {
-        read_legacy_head(&mut stream, &mut cipher, &mut counter).await?
-    };
+    let (salt, id, user, cipher, head) = super::before(super::handshake_deadline(), async {
+        let mut salt = vec![0u8; method.salt_len()];
+        stream.read_exact(&mut salt).await?;
+        let (id, user, cipher, head) = if method.is_2022() {
+            let mut identity = [0; 16];
+            if users.borrow().server.is_some() {
+                stream.read_exact(&mut identity).await?;
+            }
+            let (id, user) = users.borrow().identity(&salt, identity)?;
+            let (key, len) = derive_subkey(method, &user.key, &salt);
+            let mut cipher = Cipher::new(method, &key[..len]);
+            let head = read_2022_head(&mut stream, &mut cipher).await?;
+            (id, user, cipher, head)
+        } else {
+            let mut length = [0; 2 + AEAD_TAG];
+            let mut decoded = [0; 2 + AEAD_TAG];
+            stream.read_exact(&mut length).await?;
+            let (id, user, mut cipher) = users.borrow().open(&salt, &length, &mut decoded)?;
+            let len = u16::from_be_bytes([decoded[0], decoded[1]]);
+            if len == 0 || len > method.max_chunk() {
+                return Err(io::Error::other("invalid chunk length"));
+            }
+            let head = read_legacy_head(&mut stream, &mut cipher, len as usize).await?;
+            (id, user, cipher, head)
+        };
+        Ok((salt, id, user, cipher, head))
+    })
+    .await?;
 
     let (read_half, write_half) = tokio::io::split(stream);
     // whatever the head already decrypted is the first thing the reader hands
@@ -296,7 +562,7 @@ where
         write: ServerWriter {
             inner: Box::new(write_half) as AnyWrite,
             method,
-            master_key,
+            master_key: user.key.clone(),
             request_salt: salt,
             // the response salt is only drawn once there is something to send,
             // which is what the reference does
@@ -306,18 +572,36 @@ where
             consumed: 0,
         },
     });
+    use crate::outbound::uot::{UOT_LEGACY_MAGIC, UOT_MAGIC};
+    if let Target::Domain(host, _) = &head.destination
+        && matches!(host.as_str(), UOT_MAGIC | UOT_LEGACY_MAGIC)
+        && users.borrow().uot
+        && let Some(name) = &user.name
+    {
+        tokio::select! {
+            biased;
+            _ = users.wait_for(|table| !table.uot || table.users.get(&id) != Some(&user)) => return Ok(()),
+            _ = crate::clash_state::carrier_kicked(name, peer.ip()) => return Ok(()),
+            result = super::proxy::relay_uot(framed, peer, local, &tag, router, name, host == UOT_MAGIC) => return result,
+        }
+    }
     logging::info(format_args!(
         "shadowsocks inbound connection to {}",
         head.destination
     ));
-    drive_framed(
+    let relay = drive_authenticated(
         ClientConn::framed(framed, local),
         peer,
         head.destination,
         &tag,
         &router,
-    )
-    .await
+        user.name.clone(),
+    );
+    tokio::select! {
+        biased;
+        _ = users.wait_for(|table| table.users.get(&id) != Some(&user)) => Ok(()),
+        result = relay => result,
+    }
 }
 
 /// `[type=0][epoch u64][varLen u16]`, then `varLen` bytes holding the address,
@@ -325,27 +609,24 @@ where
 /// behind them. Neither block carries a length prefix: the 2022 client seals
 /// them straight off the session key (`shadowio.Writer.Encrypt`), and only what
 /// follows them is chunked.
-async fn read_2022_head<S>(
-    stream: &mut S,
-    cipher: &mut Cipher,
-    counter: &mut u64,
-) -> io::Result<Head>
+async fn read_2022_head<S>(stream: &mut S, cipher: &mut Cipher) -> io::Result<Head>
 where
     S: AsyncRead + Unpin,
 {
-    let fixed = read_sealed(stream, cipher, counter, 11).await?;
+    let mut counter = 0;
+    let fixed = read_sealed(stream, cipher, &mut counter, 11).await?;
     if fixed.first() != Some(&0) {
         return Err(io::Error::other("bad header type"));
     }
     let epoch = i64::from_be_bytes(fixed[1..9].try_into().expect("8 bytes"));
-    if (now_secs() - epoch).abs() > TIMESTAMP_WINDOW_SECS {
+    if now_secs().abs_diff(epoch) > TIMESTAMP_WINDOW_SECS {
         return Err(io::Error::other("bad timestamp"));
     }
     let var_len = usize::from(u16::from_be_bytes([fixed[9], fixed[10]]));
     if var_len < 2 {
         return Err(io::Error::other("bad header"));
     }
-    let var = read_sealed(stream, cipher, counter, var_len).await?;
+    let var = read_sealed(stream, cipher, &mut counter, var_len).await?;
     let (destination, at) = decode_target(&var)?;
     let padding_len = var
         .get(at..at + 2)
@@ -359,31 +640,28 @@ where
     Ok(Head {
         destination,
         prefix: var[at + 2 + padding_len..].to_vec(),
-        counter: *counter,
+        counter,
     })
 }
 
 /// The legacy head is the bare address; the client puts it in the first chunk.
-async fn read_legacy_head<S>(
-    stream: &mut S,
-    cipher: &mut Cipher,
-    counter: &mut u64,
-) -> io::Result<Head>
+async fn read_legacy_head<S>(stream: &mut S, cipher: &mut Cipher, len: usize) -> io::Result<Head>
 where
     S: AsyncRead + Unpin,
 {
-    let first = read_chunk(stream, cipher, counter).await?;
+    let mut counter = 1;
+    let first = read_sealed(stream, cipher, &mut counter, len).await?;
     let (destination, at) = decode_target(&first)?;
     Ok(Head {
         destination,
         prefix: first[at..].to_vec(),
-        counter: *counter,
+        counter,
     })
 }
 
 /// SOCKS5-style address with the port last, as `SocksaddrSerializer` reads it.
 /// Returns the target and how many bytes it took.
-fn decode_target(buf: &[u8]) -> io::Result<(Target, usize)> {
+pub(crate) fn decode_target(buf: &[u8]) -> io::Result<(Target, usize)> {
     let short = || io::Error::new(io::ErrorKind::UnexpectedEof, "short address");
     match buf.first() {
         Some(0x01) => {
@@ -426,32 +704,11 @@ fn decode_target(buf: &[u8]) -> io::Result<(Target, usize)> {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
-}
-
-/// One chunk: a sealed length followed by a sealed payload, the counters
-/// running 0, 1, 2, ... over the two halves.
-async fn read_chunk<S>(
-    stream: &mut S,
-    cipher: &mut Cipher,
-    counter: &mut u64,
-) -> io::Result<Vec<u8>>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut sealed = vec![0u8; 2 + AEAD_TAG];
-    stream.read_exact(&mut sealed).await?;
-    cipher.open(*counter, &mut sealed)?;
-    *counter += 1;
-    let len = usize::from(u16::from_be_bytes([sealed[0], sealed[1]]));
-    if len == 0 {
-        return Err(io::Error::other("zero-length chunk"));
-    }
-    read_sealed(stream, cipher, counter, len).await
 }
 
 /// A block sealed straight off the session key, with no length in front of it.

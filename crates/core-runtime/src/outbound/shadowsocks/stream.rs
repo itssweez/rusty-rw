@@ -4,8 +4,15 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::crypto::{AEAD_TAG, Cipher, Method, derive_subkey, master_key, random_bytes};
-use crate::inbound::{AnyRead, AnyStream, AnyWrite, Target};
+use super::crypto::{
+    AEAD_TAG, Cipher, Method, decode_go_base64, derive_subkey, identity_subkey, master_key,
+    random_bytes, user_id,
+};
+use crate::inbound::shadowsocks::{TIMESTAMP_WINDOW_SECS, now_secs, udp2022::HeaderKey};
+use crate::inbound::{AnyRead, AnyWrite, Target};
+
+mod udp;
+mod uot;
 
 /// Read buffer floor: on single-worker router runtimes, 48 KiB easily fits
 /// several records while staying cache-resident on in-order Cortex-A55 cores.
@@ -55,12 +62,20 @@ fn read_buf(method: Method) -> usize {
     (usize::from(method.max_chunk()) + BLOCK_OVERHEAD).max(default_read_buf())
 }
 
-/// shadowsocks outbound: AEAD (2017) and AEAD-2022 ciphers over TCP.
+pub(super) struct Identity {
+    server: Vec<u8>,
+    pub(super) id: [u8; 16],
+    pub(super) udp: HeaderKey,
+}
+
+/// Shadowsocks outbound, AEAD (2017) and AEAD-2022.
 pub struct Shadowsocks {
     server: String,
     port: u16,
     method: Method,
     master_key: Arc<Vec<u8>>,
+    identity: Option<Arc<Identity>>,
+    uot_version: Option<u8>,
     pub dial: crate::outbound::dial::DialOptions,
     tls: Option<crate::tls_client::TlsOptions>,
 }
@@ -86,8 +101,34 @@ impl Shadowsocks {
             .get("password")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("{at}: missing password"))?;
-        let key =
-            master_key(method, password).map_err(|e| anyhow::anyhow!("{at}: bad password: {e}"))?;
+        let decode = |password: &str| -> anyhow::Result<_> {
+            if !method.is_2022() {
+                return Ok(master_key(method, password)?);
+            }
+            // Xray only falls back to raw bytes on a decoding error, never a length error.
+            let len = method.key_len();
+            match decode_go_base64(password) {
+                Ok(key) if key.len() == len => Ok(key),
+                Err(_) if password.len() == len && !password.contains([':', '\r', '\n', '\0']) => {
+                    Ok(password.as_bytes().to_vec())
+                }
+                _ => anyhow::bail!("{at}: invalid Shadowsocks key"),
+            }
+        };
+        let (key, identity) = if matches!(method, Method::Blake3Aes128Gcm | Method::Blake3Aes256Gcm)
+            && let Some((server, user)) = password.split_once(':')
+        {
+            let server = decode(server)?;
+            let key = decode(user)?;
+            let identity = Identity {
+                id: user_id(&key),
+                udp: HeaderKey::new(&server),
+                server,
+            };
+            (key, Some(Arc::new(identity)))
+        } else {
+            (decode(password)?, None)
+        };
         // TLS wraps the whole shadowsocks session, salt and head included, the
         // way the reference dials it: `tls` is a container on the outbound and
         // not a separate transport.
@@ -97,6 +138,8 @@ impl Shadowsocks {
             port,
             method,
             master_key: Arc::new(key),
+            identity,
+            uot_version: crate::outbound::uot::version(obj.get("udp_over_tcp"), at)?,
             dial: crate::outbound::dial::DialOptions::parse(obj)?,
             tls,
         })
@@ -106,22 +149,10 @@ impl Shadowsocks {
         &self,
         target: &Target,
     ) -> io::Result<(SsReader<AnyRead>, SsWriter<AnyWrite>)> {
-        let tcp = crate::outbound::dial::connect_tcp(&self.server, self.port, &self.dial).await?;
-        let mut stream: AnyStream = match &self.tls {
-            Some(tls) => match tls.wrap_with_defaults(tcp, &[]).await {
-                Err(e)
-                    if crate::tls_client::is_tls13_unsupported(&e) && tls.reality().is_none() =>
-                {
-                    tls.mark_tls12(&self.server, self.port);
-                    let tcp =
-                        crate::outbound::dial::connect_tcp(&self.server, self.port, &self.dial)
-                            .await?;
-                    tls.wrap_with_defaults(tcp, &[]).await?
-                }
-                res => res?,
-            },
-            None => Box::new(tcp),
-        };
+        let mut stream = self
+            .dial
+            .connect_stream(&self.server, self.port, self.tls.as_ref(), &[])
+            .await?;
         let mut salt = vec![0u8; self.method.salt_len()];
         random_bytes(&mut salt)?;
         let subkey = derive_subkey(self.method, &self.master_key, &salt);
@@ -130,6 +161,17 @@ impl Shadowsocks {
 
         let mut out = Vec::with_capacity(salt.len() + 256);
         out.extend_from_slice(&salt);
+        if let Some(identity) = &self.identity {
+            use aes::cipher::{BlockEncrypt, KeyInit};
+            let key = identity_subkey(&identity.server, &salt);
+            let mut id = identity.id;
+            if identity.server.len() == 16 {
+                aes::Aes128::new((&key[..16]).into()).encrypt_block((&mut id).into());
+            } else {
+                aes::Aes256::new((&key).into()).encrypt_block((&mut id).into());
+            }
+            out.extend_from_slice(&id);
+        }
         let mut writer_counter = 0u64;
         let mut addr = crate::outbound::proxy::encode_target(target)?;
         if is_2022 {
@@ -376,6 +418,10 @@ impl<R: tokio::io::AsyncRead + Unpin> SsReader<R> {
                 if chunk[0] != 0x01 {
                     return Err(io::Error::other("bad response header type"));
                 }
+                let timestamp = i64::from_be_bytes(chunk[1..9].try_into().unwrap());
+                if now_secs().abs_diff(timestamp) > TIMESTAMP_WINDOW_SECS {
+                    return Err(io::Error::other("bad response timestamp"));
+                }
                 if chunk[9..9 + salt_len] != self.request_salt[..] {
                     return Err(io::Error::other("response salt mismatch"));
                 }
@@ -383,6 +429,10 @@ impl<R: tokio::io::AsyncRead + Unpin> SsReader<R> {
                     chunk[header_len - 2],
                     chunk[header_len - 1],
                 ]));
+                // Xray omits the entire initial payload block, including its tag, when empty.
+                if payload_len == 0 {
+                    return self.take_chunk().await;
+                }
                 self.take_payload(payload_len).await
             }
             ReaderState::ChunksAfterSalt => {
