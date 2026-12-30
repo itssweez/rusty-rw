@@ -6,6 +6,7 @@ use anyhow::{Result, ensure};
 use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::num::Wrapping;
 use std::os::fd::AsRawFd;
@@ -17,7 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const PAGE: usize = 1024 * 1024;
 const PENDING: u64 = 1 << 63;
 type Key = (Option<String>, Option<String>, Option<String>);
-static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
+type Rows = HashMap<Key, Arc<Row>>;
+static LOG: OnceLock<Log> = OnceLock::new();
 
 // Offline import on the migration script's staging copy only. The LMDB
 // transaction identifies which side of a supervisor reset was already saved.
@@ -44,7 +46,7 @@ pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
         "expected staging copy of traffic LMDB"
     );
     let pending: Option<Pending> = serde_json::from_reader(input)?;
-    let mut log = Log::open(&root.join("traffic/core.counters"))?;
+    let log = Log::open(&root.join("traffic/core.counters"))?;
     let state = log.header().load(Acquire);
     let id = state & !PENDING;
     let mut bank = id;
@@ -71,11 +73,12 @@ pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
                     1 => packet_key(&tag, true),
                     _ => packet_key(&tag, false),
                 };
-                if !log.rows.contains_key(&key) {
-                    let row = log.storage.as_mut().unwrap().allocate(&key)?;
-                    log.rows.insert(key.clone(), Arc::new(row));
+                let mut rows = log.rows(&key);
+                if !rows.contains_key(&key) {
+                    let row = log.storage.as_ref().unwrap().allocator().allocate(&key)?;
+                    rows.insert(key.clone(), Arc::new(row));
                 }
-                let record = log.rows[&key].data();
+                let record = rows[&key].data();
                 for (dir, count) in [bytes.uplink, bytes.downlink].into_iter().enumerate() {
                     record.raw[dir][0].fetch_add(count, Relaxed);
                 }
@@ -83,7 +86,7 @@ pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
         }
     }
     log.header().store(bank, Release);
-    log.storage.unwrap().file.sync_all()?;
+    log.storage.as_ref().unwrap().allocator().file.sync_all()?;
     Ok(())
 }
 
@@ -97,18 +100,13 @@ pub fn open_traffic(path: &Path) -> Result<()> {
 }
 
 fn install(log: Log) -> Result<()> {
-    ensure!(
-        LOG.set(Mutex::new(log)).is_ok(),
-        "traffic journal already open"
-    );
+    ensure!(LOG.set(log).is_ok(), "traffic journal already open");
     Ok(())
 }
 
 // Library tests can relay traffic without opening a persistent journal.
-fn log() -> std::sync::MutexGuard<'static, Log> {
-    LOG.get_or_init(|| Mutex::new(Log::default()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+fn log() -> &'static Log {
+    LOG.get_or_init(Log::default)
 }
 
 pub(super) fn attach(meta: &ConnMeta, blocked: bool) -> Writer {
@@ -336,16 +334,38 @@ impl Row {
     }
 }
 
-#[derive(Default)]
 struct Log {
     storage: Option<Storage>,
     header: AtomicU64,
-    rows: HashMap<Key, Arc<Row>>,
+    hash: RandomState,
+    // About 390 rows per lock at 50k users, no per-shard file or page.
+    shards: [Mutex<Rows>; 128],
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            storage: None,
+            header: AtomicU64::new(0),
+            hash: RandomState::new(),
+            shards: std::array::from_fn(|_| Mutex::default()),
+        }
+    }
 }
 
 struct Storage {
-    file: File,
     first: Arc<Page>,
+    allocator: Mutex<Allocator>,
+}
+
+impl Storage {
+    fn allocator(&self) -> std::sync::MutexGuard<'_, Allocator> {
+        self.allocator.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+struct Allocator {
+    file: File,
     tail: Arc<Page>,
     next: usize,
     free: HashMap<usize, Vec<Space>>,
@@ -370,14 +390,13 @@ impl Log {
         let size = metadata.len();
         ensure!(size % PAGE as u64 == 0, "truncated traffic journal");
         let first = Page::map(&file, 0, size == 0)?;
-        let mut storage = Storage {
+        let mut storage = Allocator {
             file,
             tail: first.clone(),
-            first,
             next: 8,
             free: HashMap::new(),
         };
-        let mut rows = HashMap::new();
+        let mut log = Self::default();
         for start in (0..size).step_by(PAGE) {
             if start != 0 {
                 storage.tail = Page::map(&storage.file, start, false)?;
@@ -413,6 +432,7 @@ impl Log {
                         )
                     };
                     let key = serde_json::from_slice(bytes)?;
+                    let mut rows = log.rows(&key);
                     ensure!(
                         rows.insert(key, Arc::new(Row::Mapped(space))).is_none(),
                         "duplicate traffic key"
@@ -421,15 +441,15 @@ impl Log {
                 storage.next += span;
             }
         }
-        Ok(Self {
-            storage: Some(storage),
-            rows,
-            ..Default::default()
-        })
+        log.storage = Some(Storage {
+            first,
+            allocator: Mutex::new(storage),
+        });
+        Ok(log)
     }
 }
 
-impl Storage {
+impl Allocator {
     fn allocate(&mut self, key: &Key) -> Result<Row> {
         let key = serde_json::to_vec(key)?;
         ensure!(
@@ -457,12 +477,18 @@ impl Storage {
 }
 
 impl Log {
-    fn writer(&mut self, key: Key) -> Writer {
-        let row = if let Some(row) = self.rows.get(&key) {
+    fn rows(&self, key: &Key) -> std::sync::MutexGuard<'_, Rows> {
+        let index = self.hash.hash_one(key) as usize % self.shards.len();
+        self.shards[index].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn writer(&self, key: Key) -> Writer {
+        let mut rows = self.rows(&key);
+        let row = if let Some(row) = rows.get(&key) {
             row.clone()
         } else {
-            let row = Arc::new(match &mut self.storage {
-                Some(storage) => storage.allocate(&key).unwrap_or_else(|err| {
+            let row = Arc::new(match &self.storage {
+                Some(storage) => storage.allocator().allocate(&key).unwrap_or_else(|err| {
                     crate::logging::error(format_args!(
                         "traffic journal unavailable for new counter: {err}"
                     ));
@@ -470,7 +496,7 @@ impl Log {
                 }),
                 None => Row::Volatile(Box::default()),
             });
-            self.rows.insert(key, row.clone());
+            rows.insert(key, row.clone());
             row
         };
         Writer {
@@ -485,14 +511,10 @@ impl Log {
             .map_or(&self.header, |s| s.first.header())
     }
 
-    fn collect(&mut self, stats: &mut Stats, reset: bool, group: &Group) -> Option<u64> {
-        let (header, mut free) = match &mut self.storage {
-            Some(storage) => (storage.first.header(), Some(&mut storage.free)),
-            None => (&self.header, None),
-        };
-        let id = header.load(Acquire);
+    fn collect(&self, stats: &mut Stats, reset: bool, group: &Group) -> Option<u64> {
+        let id = self.header().load(Acquire);
         let current = (id & 1) as usize;
-        self.rows.retain(|(user, inbound, outbound), row| {
+        let mut retain = |(user, inbound, outbound): &Key, row: &mut Arc<Row>| {
             // Check before sampling. The final writer may finish during this poll.
             let idle = Arc::get_mut(row).is_some();
             let data = row.data();
@@ -528,9 +550,14 @@ impl Log {
             let [up, down] = delta;
             if !unread {
                 if idle {
-                    if let (Row::Mapped(space), Some(free)) = (&**row, &mut free) {
+                    if let (Row::Mapped(space), Some(storage)) = (&**row, &self.storage) {
                         data.layout.store((space.size as u64) << 32, Release);
-                        free.entry(space.size).or_default().push(space.clone());
+                        let mut allocator = storage.allocator();
+                        allocator
+                            .free
+                            .entry(space.size)
+                            .or_default()
+                            .push(space.clone());
                     }
                     return false;
                 }
@@ -557,7 +584,13 @@ impl Log {
                 }
             }
             true
-        });
+        };
+        // POLLS serializes resets through commit. New rows in visited shards
+        // start with both banks zero, so either outcome preserves their bytes.
+        for shard in &self.shards {
+            let mut rows = shard.lock().unwrap_or_else(|e| e.into_inner());
+            rows.retain(&mut retain);
+        }
         reset.then_some(id ^ 1)
     }
 }
