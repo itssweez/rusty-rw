@@ -7,6 +7,7 @@ use portable_atomic::AtomicU64;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::num::Wrapping;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -213,19 +214,20 @@ struct Record {
 
 impl Record {
     fn totals(&self, dir: usize) -> [u64; 4] {
-        let mut totals = [0u64; 4];
-        for (mask, raw) in self.raw[dir].iter().enumerate() {
-            let bytes = raw.load(Relaxed);
-            if bytes == 0 {
-                continue;
-            }
-            for (counter, flag) in totals.iter_mut().zip([0, 1, 2, 4]) {
-                if mask & flag == 0 {
-                    *counter = counter.wrapping_add(bytes);
-                }
-            }
-        }
-        totals
+        // Sample each mask once. Bits 1, 2 and 4 exclude user, inbound and
+        // outbound respectively. Keep the sums branchless even under -Oz.
+        let load = |mask: usize| Wrapping(self.raw[dir][mask].load(Relaxed));
+        let all = load(0);
+        let no_user = load(1);
+        let no_in = load(2);
+        let no_out = load(4);
+        let in_only = load(5);
+        let user_only = load(6);
+        let outbound = all + no_user + no_in + load(3);
+        let inbound = all + no_user + no_out + in_only;
+        let user = all + no_in + no_out + user_only;
+        let total = outbound + no_out + in_only + user_only + load(7);
+        [total.0, user.0, inbound.0, outbound.0]
     }
 }
 
@@ -543,7 +545,15 @@ impl Log {
                     && !tag.is_empty()
                     && (up[i] != 0 || down[i] != 0)
                 {
-                    map.entry(tag.to_owned()).or_default().add(up[i], down[i]);
+                    // Many users share the same two tags. Only allocate those
+                    // strings on first use, keeping a single lookup for users.
+                    if i != 1
+                        && let Some(counter) = map.get_mut(tag)
+                    {
+                        counter.add(up[i], down[i]);
+                    } else {
+                        map.entry(tag.to_owned()).or_default().add(up[i], down[i]);
+                    }
                 }
             }
             true
