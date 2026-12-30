@@ -13,10 +13,15 @@ use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch};
 #[derive(Clone)]
 pub struct Control {
     requests: mpsc::Sender<Request>,
-    ready: watch::Receiver<Option<Tags>>,
+    ready: watch::Receiver<Option<Status>>,
     profile: watch::Receiver<()>,
     geo: watch::Receiver<Option<Arc<Geo>>>,
     gate: Arc<Mutex<()>>,
+}
+
+struct Status {
+    tags: Tags,
+    healthy: bool,
 }
 
 struct Geo {
@@ -53,7 +58,11 @@ async fn refresh(current: Option<Arc<Geo>>, gate: Arc<Mutex<()>>) -> Result<Cand
 }
 
 enum Action {
-    Start(Value, watch::Receiver<Option<Tags>>, Option<Box<Candidate>>),
+    Start(
+        Value,
+        watch::Receiver<Option<Status>>,
+        Option<Box<Candidate>>,
+    ),
     Sync(Value),
     Nft(String, Value),
     Stop,
@@ -67,11 +76,15 @@ struct Request {
 
 impl Control {
     pub fn ready(&self) -> bool {
-        !self.requests.is_closed() && self.ready.borrow().is_some()
+        !self.requests.is_closed() && self.ready.borrow().as_ref().is_some_and(|s| s.healthy)
     }
 
     pub fn tags(&self) -> Tags {
-        self.ready.borrow().clone().unwrap_or_default()
+        self.ready
+            .borrow()
+            .as_ref()
+            .map(|s| s.tags.clone())
+            .unwrap_or_default()
     }
 
     // A slow upload started before a revocation must not restore the old access list.
@@ -160,10 +173,17 @@ async fn stop(active: &mut Option<BoxInstance>) {
 }
 
 // Poll on the runtime's block_on thread. No network worker owns a configuration lock.
-pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> + Send + 'static) {
+pub fn channel(
+    disable_hash_check: bool,
+) -> (
+    Control,
+    oneshot::Sender<()>,
+    impl Future<Output = ()> + Send + 'static,
+) {
+    let (shutdown, mut closing) = oneshot::channel();
     // At most one waiting profile while another is being applied.
     let (requests, mut queue) = mpsc::channel::<Request>(1);
-    let (status, ready) = watch::channel(None::<Tags>);
+    let (status, ready) = watch::channel(None::<Status>);
     // Parallel patches share a profile, but cannot cross a full resynchronization.
     let (synced, profile) = watch::channel(());
     let (geo_tx, geo) = watch::channel(None::<Arc<Geo>>);
@@ -174,8 +194,27 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
         let mut accepted = Value::Null;
         let mut plugins = Plugins::new();
         let mut timer = Box::pin(refresh(None, cache.clone()));
+        // Bound retries on a busy port without scanning listeners on every user change.
+        let mut recovery = tokio::time::interval(std::time::Duration::from_secs(1));
+        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let request = tokio::select! {
+                _ = &mut closing => break,
+                _ = recovery.tick(), if active.is_some() => {
+                    let result = active.as_mut().unwrap().recover_listeners().await;
+                    status.send_if_modified(|status| {
+                        let Some(current) = status else { return false };
+                        if current.healthy == result.is_ok() {
+                            return false;
+                        }
+                        current.healthy = result.is_ok();
+                        if let Err(e) = result {
+                            eprintln!("listener recovery: {e:#}");
+                        }
+                        true
+                    });
+                    continue;
+                }
                 item = queue.recv() => match item {
                     Some(request) => request,
                     None => break,
@@ -235,7 +274,7 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                     // A disconnected request cannot cancel an accepted update. Shutdown can.
                     let result = tokio::select! {
                         biased;
-                        _ = status.closed() => break,
+                        _ = &mut closing => break,
                         result = async {
                             let root = plugins.prepare(profile, paths.clone(), active.is_none())?;
                             core_runtime::apply_prepared(&mut active, root, mode).await
@@ -266,7 +305,10 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                             timer.set(refresh(Some(current), cache.clone()));
                         }
                         tags.listeners(active.as_ref().unwrap());
-                        status.send_replace(Some(tags));
+                        status.send_replace(Some(Status {
+                            tags,
+                            healthy: true,
+                        }));
                     } else if active.is_none() && status.borrow().is_some() {
                         accepted = Value::Null;
                         status.send_replace(None);
@@ -293,7 +335,10 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                         stop(&mut active).await;
                     } else {
                         status.send_modify(|tags| {
-                            tags.as_mut().unwrap().listeners(active.as_ref().unwrap())
+                            tags.as_mut()
+                                .unwrap()
+                                .tags
+                                .listeners(active.as_ref().unwrap())
                         });
                         // Only a full start supplies hashes for the complete profile.
                         accepted["hashes"] = Value::Null;
@@ -334,6 +379,7 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
             ready,
             profile,
         },
+        shutdown,
         owner,
     )
 }

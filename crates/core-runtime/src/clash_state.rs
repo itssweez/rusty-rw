@@ -8,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use portable_atomic::AtomicU64;
 use serde::Serialize;
-use serde_json::{Value, json};
 
 use tokio::sync::Notify;
 
@@ -114,10 +113,6 @@ impl Counter {
 
 #[derive(Default, Serialize)]
 pub struct Stats {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    batch: Option<String>,
-    replayed: bool,
-    total: Counter,
     pub inbounds: HashMap<String, Counter>,
     pub outbounds: HashMap<String, Counter>,
     pub users: HashMap<String, Counter>,
@@ -168,10 +163,6 @@ fn registry() -> &'static Mutex<Registry> {
     REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
 }
 
-pub fn stats(reset: bool, ack: Option<&str>) -> Stats {
-    journal::poll(reset, ack)
-}
-
 pub type LastSeen = BTreeMap<IpAddr, u64>;
 
 fn see(ips: &mut LastSeen, session: &Shared) {
@@ -204,15 +195,6 @@ pub fn user_activity(user: &str, ips: bool) -> (usize, Option<LastSeen>) {
     (sessions.len(), Some(last_seen))
 }
 
-// Standalone core API.
-pub fn user_stats(user: &str, ips: bool) -> Value {
-    let (active, seen) = user_activity(user, ips);
-    match seen {
-        Some(ips) => json!({"active": active, "last_seen_ms": ips}),
-        None => json!({"active": active}),
-    }
-}
-
 // Only a panel request for all IPs needs to scan the live registry.
 pub fn user_ips() -> HashMap<String, LastSeen> {
     let sessions: Vec<_> = {
@@ -238,7 +220,6 @@ pub fn user_ips() -> HashMap<String, LastSeen> {
 
 pub const FLIGHT_LIMIT: usize = 1024;
 
-#[derive(Serialize)]
 pub struct Flight {
     pub seq: u64,
     pub timestamp_ms: u64,
@@ -248,7 +229,6 @@ pub struct Flight {
     pub inbound: Option<String>,
     pub auth_user: String,
     pub outbound: String,
-    blocked: bool,
 }
 
 fn recorder() -> &'static Mutex<VecDeque<Flight>> {
@@ -264,7 +244,7 @@ fn report_tag(ctx: Option<&ConnContext>, outbound: &str) -> String {
     }
 }
 
-fn record(ctx: &ConnContext, outbound: &str, blocked: bool) {
+fn record(ctx: &ConnContext, outbound: &str) {
     // Retain only events selected by the node's Torrent Blocker rules.
     if outbound != "RW_TB_OUTBOUND_BLOCK" && !ctx.watched {
         return;
@@ -286,56 +266,16 @@ fn record(ctx: &ConnContext, outbound: &str, blocked: bool) {
         inbound: ctx.inbound.clone(),
         auth_user: user.clone(),
         outbound: report_tag(Some(ctx), outbound),
-        blocked,
     });
 }
 
 pub fn record_blocked(ctx: &ConnContext, outbound: &str) {
-    record(ctx, outbound, true);
+    record(ctx, outbound);
 }
 
-/// Rusty's sole Flight consumer takes ownership instead of polling the legacy API.
+/// Drain the current batch for Torrent Blocker.
 pub fn take_flights() -> VecDeque<Flight> {
     std::mem::take(&mut *recorder().lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-pub fn flight(
-    stream: Option<&str>,
-    after: u64,
-    outbound: Option<&str>,
-    limit: usize,
-    include_blocked: bool,
-) -> Value {
-    // A restarted core has an independent sequence, even if its PID was reused.
-    static STREAM: OnceLock<String> = OnceLock::new();
-    let id = STREAM.get_or_init(|| format!("{}-{}", std::process::id(), unix_ms()));
-    let records = recorder().lock().unwrap_or_else(|e| e.into_inner());
-    let latest = records.back().map_or(0, |r| r.seq);
-    let expired = latest - records.len() as u64;
-    let after = if stream == Some(id.as_str()) {
-        after.min(latest)
-    } else {
-        0
-    };
-    let limit = limit.clamp(1, FLIGHT_LIMIT);
-    let entries: Vec<_> = records
-        .iter()
-        .skip(after.saturating_sub(expired) as usize)
-        .filter(|r| (include_blocked || !r.blocked) && outbound.is_none_or(|tag| tag == r.outbound))
-        .take(limit)
-        .collect();
-    let next = if entries.len() == limit {
-        entries[limit - 1].seq
-    } else {
-        latest
-    };
-    json!({
-        "stream": id,
-        "missed": expired.saturating_sub(after),
-        "next": next,
-        "latest": latest,
-        "entries": entries,
-    })
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -399,7 +339,10 @@ impl ConnHandle {
         blocked: bool,
     ) -> Self {
         if let (Some(ctx), Some(tag)) = (&meta.context, meta.exit()) {
-            record(ctx, tag, false);
+            if !blocked {
+                crate::logging::access(ctx, tag);
+            }
+            record(ctx, tag);
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared {

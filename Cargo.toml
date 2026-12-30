@@ -2,7 +2,6 @@
 resolver = "2"
 exclude = ["vendor/quinn-proto"]
 members = [
-    "crates/core-cli",
     "crates/core-config",
     "crates/core-crypto",
     "crates/core-runtime",

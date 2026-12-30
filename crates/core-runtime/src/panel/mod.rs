@@ -3,14 +3,12 @@
 mod inbound;
 pub(crate) mod outbound;
 pub(crate) mod stream;
-#[cfg(target_os = "linux")]
-mod transfer;
 
 use anyhow::{Context, Result, ensure};
 pub(crate) use inbound::clients;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::io::{BufReader, Read};
+use std::io::BufReader;
 use std::path::Path;
 
 pub(crate) fn fields<'a>(
@@ -90,36 +88,6 @@ pub(crate) fn torrent(value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn supervisor(node: &Value) -> Result<()> {
-    fields(node, &["api", "torrent", "geodata"], "node")?;
-    let api = &node["api"];
-    fields(api, &["socket", "secret"], "node.api")?;
-    let socket = api["socket"].as_str().context("node.api.socket")?;
-    ensure!(
-        socket
-            .strip_prefix("tachyon-")
-            .is_some_and(|id| { id.len() == 10 && id.bytes().all(|b| b.is_ascii_alphanumeric()) })
-            && std::env::var("INTERNAL_SOCKET_PATH").ok().as_deref() != Some(socket),
-        "node.api.socket: invalid control socket"
-    );
-    ensure!(
-        api["secret"].as_str().is_some_and(|s| !s.is_empty()),
-        "node.api.secret: required"
-    );
-    torrent(&node["torrent"])?;
-    ensure!(
-        node["geodata"].as_object().is_some_and(|entries| entries
-            .values()
-            .all(|v| v.as_str().is_some_and(|p| Path::new(p).is_absolute()))),
-        "node.geodata: invalid paths"
-    );
-    Ok(())
-}
-
-pub fn read(reader: impl Read) -> Result<Value> {
-    serde_json::from_reader(BufReader::new(reader)).context("profile: invalid JSON")
-}
-
 pub fn embedded(profile: Value, rules: Value, paths: Value) -> Result<Value> {
     torrent(&rules)?;
     let mut node = Value::Null;
@@ -137,26 +105,7 @@ pub(crate) fn for_check(profile: Value) -> Result<Value> {
 
 pub fn load(path: &Path) -> Result<Value> {
     let file = std::fs::File::open(path).context("profile: cannot open file")?;
-    for_check(read(file)?)
-}
-
-#[cfg(target_os = "linux")]
-pub use transfer::receive;
-
-#[cfg(not(target_os = "linux"))]
-pub fn receive(_id: &str) -> Result<Value> {
-    anyhow::bail!("node: managed transfers require Linux")
-}
-
-pub fn receive_profile(id: &str) -> Result<Value> {
-    managed(receive(id)?)
-}
-
-pub(super) fn managed(mut data: Value) -> Result<Value> {
-    fields(&data, &["profile", "node"], "node")?;
-    let node = data["node"].take();
-    supervisor(&node)?;
-    prepare(data["profile"].take(), node)
+    for_check(serde_json::from_reader(BufReader::new(file)).context("profile: invalid JSON")?)
 }
 
 fn policy(policy: &Value) -> Result<()> {
@@ -303,13 +252,6 @@ fn prepare(mut root: Value, mut node: Value) -> Result<Value> {
             Some("vless" | "vmess" | "trojan" | "hysteria2" | "shadowsocks" | "wireguard")
         ) {
             info["blockPrivate"] = true.into();
-        }
-        if let Some(name) = entry["listen_unix"].as_str() {
-            ensure!(
-                node["api"]["socket"].as_str() != Some(name)
-                    && std::env::var("INTERNAL_SOCKET_PATH").ok().as_deref() != Some(name),
-                "{at}.listen: reserved control socket"
-            );
         }
         listeners.push(info);
         if crate::managed::supports_user_patches(entry)

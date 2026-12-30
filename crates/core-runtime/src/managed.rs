@@ -689,6 +689,49 @@ impl Running {
         }))
     }
 
+    async fn restart(&mut self, entry: &Value, router: &Arc<Router>) -> anyhow::Result<()> {
+        if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        if let Some(quic) = self.quic.take() {
+            quic.0
+                .close(quinn::VarInt::from_u32(0), b"listener stopped");
+            drain_quic(quic).await;
+        }
+        // Keep the live account channel, including revocations since the last profile.
+        let sockets = Sockets {
+            sessions: self.sockets.sessions.clone(),
+            settings: self.settings.clone(),
+            udp: self.sockets.udp.clone(),
+            udp_state: self.sockets.udp_state.clone(),
+            ..Default::default()
+        };
+        let mut options = bind_options(entry);
+        options["listen_port"] = self.addr.port().into();
+        let bound = Bound::bind_one(&options, router.clone(), sockets).await?;
+        let mut next = bound.serve(entry);
+        next.extra = std::mem::take(&mut self.extra);
+        next.retired = std::mem::take(&mut self.retired);
+        *self = next;
+        Ok(())
+    }
+
+    async fn recover(&mut self, entry: &Value, router: &Arc<Router>) -> anyhow::Result<()> {
+        if !self.stopped() {
+            return Ok(());
+        }
+        let mut result = Ok(());
+        for port in &mut self.extra {
+            result = result.and(port.restart(entry, router).await);
+        }
+        result.and(self.restart(entry, router).await)
+    }
+
+    // Only an explicit release during a reload consumes the handle.
+    pub fn rollback_failed(&self) -> bool {
+        self.task.is_none()
+    }
+
     pub fn stopped(&self) -> bool {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
             || self.extra.iter().any(Self::stopped)
@@ -747,13 +790,28 @@ impl Drop for Running {
 }
 
 impl BoxInstance {
+    pub async fn recover_listeners(&mut self) -> anyhow::Result<()> {
+        let mut result = Ok(());
+        for listener in &mut self.listeners {
+            let entry = &self.root["inbounds"][listener.index];
+            result = result.and(
+                listener
+                    .running
+                    .recover(entry, &self.router)
+                    .await
+                    .map_err(|error| bind_error(&self.root, listener.index, error)),
+            );
+        }
+        result
+    }
+
     pub(super) async fn apply_config(
         &mut self,
         root: Value,
         force_restart: bool,
     ) -> anyhow::Result<()> {
-        let plan = crate::reload_plan(&self.root, &root, &self.inbounds)
-            .context("inbounds: cannot reload in-place")?;
+        let plan =
+            plan(&self.root, &root, &self.inbounds).context("inbounds: cannot reload in-place")?;
         let mut next = vec![None; self.inbounds.len()];
         let mut addresses = Vec::with_capacity(plan.len());
         let mut pending = Vec::new();
@@ -764,16 +822,23 @@ impl BoxInstance {
         for (i, listener) in self.listeners.iter().enumerate() {
             sources[listener.index] = Some(i);
         }
-        let source = |j: usize| &self.listeners[sources[j].unwrap()].running.sockets;
         let mut release = HashSet::new();
         for slot in &plan {
-            if let Slot::Bind {
-                release: conflicts, ..
-            } = slot
-            {
-                release.extend(conflicts.iter().copied());
+            match *slot {
+                Slot::Bind {
+                    release: ref conflicts,
+                    ..
+                } => release.extend(conflicts.iter().copied()),
+                Slot::Keep(old) | Slot::QuicPorts(old, _) => {
+                    let running = &mut self.listeners[sources[old].unwrap()].running;
+                    running
+                        .recover(&self.root["inbounds"][old], &self.router)
+                        .await
+                        .map_err(|error| bind_error(&self.root, old, error))?;
+                }
             }
         }
+        let source = |j: usize| &self.listeners[sources[j].unwrap()].running.sockets;
         let retired: HashSet<_> = self
             .listeners
             .iter()

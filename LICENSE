@@ -1,10 +1,15 @@
 Rusty Remnawave Node
 ====================
 
-Rusty and its data tools are licensed under the GNU Affero General
-Public License, version 3 only (AGPL-3.0-only). The Tachyon Core components
-in crates/core-* remain under the GNU General Public License, version 3
-only (GPL-3.0-only).
+Rusty and its data tools are licensed under the GNU Affero General Public
+License, version 3 only (AGPL-3.0-only), except for the code listed below.
+
+The following Tachyon Core code remains under the GNU General Public
+License, version 3 only (GPL-3.0-only):
+
+  * The core components in crates/core-*.
+  * The function raise_rlimit_nofile in src/main.rs, originally from
+    crates/core-cli/src/main.rs in Tachyon Core v0.1.2.
 
 Section 13 of both licenses permits this combination.
 

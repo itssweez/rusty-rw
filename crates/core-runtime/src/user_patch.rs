@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, ensure};
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::BoxInstance;
@@ -30,14 +29,6 @@ impl ManagedListener {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Batch {
-    inbounds: Vec<Change>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Change {
     tag: String,
     remove: Vec<String>,
@@ -131,7 +122,7 @@ impl BoxInstance {
         if inbounds.is_empty() {
             return Ok(());
         }
-        apply_batch(self, Batch { inbounds }).await?;
+        apply_batch(self, inbounds).await?;
         // A rapid re-add can coalesce watch notifications. Signal existing
         // sessions on a complete revoke, regardless of Connection Drop exclusions.
         crate::clash_state::kick_users(&revoked, &[]);
@@ -141,18 +132,13 @@ impl BoxInstance {
 
 // Runs on the same queue as full reloads. No listener is modified until every
 // changed credential is validated, including collisions with unchanged users.
-pub(super) async fn apply(instance: &mut BoxInstance, data: Value) -> anyhow::Result<()> {
-    apply_batch(instance, serde_json::from_value(data)?).await
-}
-
-async fn apply_batch(instance: &mut BoxInstance, batch: Batch) -> anyhow::Result<()> {
-    ensure!(!batch.inbounds.is_empty(), "empty batch");
+async fn apply_batch(instance: &mut BoxInstance, inbounds: Vec<Change>) -> anyhow::Result<()> {
     ensure!(instance.root["inbounds"].is_array(), "missing inbounds");
     let mut tags = HashSet::new();
     let mut updates = Vec::new();
     let mut opens = Vec::new();
     let mut closes = HashSet::new();
-    for (index, mut change) in batch.inbounds.into_iter().enumerate() {
+    for (index, mut change) in inbounds.into_iter().enumerate() {
         ensure!(
             !change.tag.is_empty() && tags.insert(change.tag.clone()),
             "invalid tag"

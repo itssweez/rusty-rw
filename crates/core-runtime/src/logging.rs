@@ -1,9 +1,13 @@
 use regex::Regex;
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Write};
 use std::net::Ipv6Addr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{LazyLock, OnceLock};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
@@ -18,6 +22,7 @@ pub enum Level {
 const DISABLED: u8 = 0x0f;
 const MASK: u8 = 0x10;
 const DNS: u8 = 0x20;
+const ACCESS: u8 = 0x40;
 
 impl Level {
     pub fn parse(raw: &str) -> Option<Level> {
@@ -58,8 +63,11 @@ fn config(log: &serde_json::Value) -> u8 {
             .and_then(Level::parse)
             .unwrap_or(Level::Warn) as u8
     };
-    if log["dnsLog"] == true && !muted("access") {
-        flags |= DNS;
+    if !muted("access") {
+        flags |= ACCESS;
+        if log["dnsLog"] == true {
+            flags |= DNS;
+        }
     }
     if log["maskAddress"] == "half" {
         flags |= MASK;
@@ -85,13 +93,104 @@ fn mask_half(msg: &str) -> String {
     .into_owned()
 }
 
+static LOG: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+
+// Keep only the current 10 MiB, as in the original container.
+const MAX_FILE: u64 = 10 * 1024 * 1024;
+
+pub struct Writer(Option<thread::JoinHandle<()>>);
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = LOG.get().unwrap().blocking_send(String::new());
+        let _ = self.0.take().unwrap().join();
+    }
+}
+
+pub fn start(mut file: File) -> io::Result<Writer> {
+    let mut size = file.metadata()?.len();
+    // Bound the queue to ~4 MiB of text even if the filesystem stalls.
+    let (tx, mut rx) = mpsc::channel::<String>(1024);
+    let worker = thread::Builder::new().name("xlogs".into()).spawn(move || {
+        while let Some(line) = rx.blocking_recv() {
+            if line.is_empty() {
+                break;
+            }
+            let result = if size + line.len() as u64 > MAX_FILE {
+                file.set_len(0).map(|()| size = 0)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result.and_then(|()| file.write_all(line.as_bytes())) {
+                eprintln!("xlogs: {error}");
+                // Drop pending diagnostics on a full disk without stalling shutdown.
+                thread::sleep(Duration::from_secs(1));
+                for _ in 0..rx.len() {
+                    if rx.try_recv().is_ok_and(|pending| pending.is_empty()) {
+                        return;
+                    }
+                }
+                size = file.metadata().map_or(size, |m| m.len());
+                continue;
+            }
+            size += line.len() as u64;
+        }
+    })?;
+    LOG.set(tx)
+        .map_err(|_| io::Error::other("log writer already started"))?;
+    Ok(Writer(Some(worker)))
+}
+
+fn publish(format_line: impl FnOnce() -> String) {
+    if let Some(slot) = LOG.get().and_then(|tx| tx.try_reserve().ok()) {
+        let mut line = format_line();
+        line.truncate(line.floor_char_boundary(4095));
+        line.retain(|c| !c.is_control());
+        line.push('\n');
+        if line.capacity() > 4096 {
+            line.shrink_to_fit();
+        }
+        slot.send(line);
+    }
+}
+
+pub(crate) fn access(ctx: &crate::route::ConnContext, outbound: &str) {
+    let flags = CONFIG.load(Ordering::Relaxed);
+    if flags & ACCESS == 0 {
+        return;
+    }
+    publish(|| {
+        let mut line = format!(
+            "ACCESS[{:04}] from {} accepted {}:{} [{} -> {}] email: {}",
+            START.get_or_init(Instant::now).elapsed().as_secs(),
+            ctx.source,
+            ctx.network,
+            ctx.destination,
+            ctx.inbound.as_deref().unwrap_or(""),
+            outbound,
+            ctx.auth_user.as_deref().unwrap_or("")
+        );
+        if let Some(domain) = &ctx.domain {
+            line.push_str(" domain: ");
+            line.push_str(domain);
+        }
+        if flags & MASK != 0 {
+            mask_half(&line)
+        } else {
+            line
+        }
+    });
+}
+
 fn write(flags: u8, label: &str, msg: fmt::Arguments) {
     let elapsed = START.get_or_init(Instant::now).elapsed().as_secs();
-    if flags & MASK != 0 {
-        eprintln!("{label}[{elapsed:04}] {}", mask_half(&msg.to_string()));
+    let line = if flags & MASK != 0 {
+        format!("{label}[{elapsed:04}] {}", mask_half(&msg.to_string()))
     } else {
-        eprintln!("{label}[{elapsed:04}] {msg}");
-    }
+        format!("{label}[{elapsed:04}] {msg}")
+    };
+    eprintln!("{line}");
+    publish(|| line);
 }
 
 pub(crate) fn emit(level: Level, msg: fmt::Arguments) {

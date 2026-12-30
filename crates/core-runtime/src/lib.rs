@@ -3,7 +3,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod blake3;
 pub mod clash_state;
 pub mod dns;
-mod node_api;
 pub(crate) use core_tls::fastchacha;
 pub(crate) use core_tls::fastgcm;
 mod finalmask;
@@ -46,29 +45,8 @@ use crate::route::Router;
 
 type QuicEndpoint = (quinn::Endpoint, Weak<dyn quinn::AsyncUdpSocket>);
 
-enum Reload {
-    Torrent(Value),
-    Apply(Value),
-    Users(Value),
-}
-
-#[derive(Default)]
-struct Revisions {
-    issued: portable_atomic::AtomicU64,
-    accepted: portable_atomic::AtomicU64,
-    rejected: portable_atomic::AtomicU64,
-}
-
-struct ReloadRequest {
-    revisions: Arc<Revisions>,
-    revision: u64,
-    change: Reload,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<Option<String>>>,
-}
-
 /// A started box instance: running inbound listeners plus their tasks.
 pub struct BoxInstance {
-    reloads: tokio::sync::mpsc::Receiver<ReloadRequest>,
     listeners: Vec<user_patch::ManagedListener>,
     root: Value,
     router: Arc<Router>,
@@ -113,11 +91,6 @@ fn serve_forever(
         serve.await;
         logging::error(format_args!("inbound {label}: listener stopped"));
     })
-}
-
-/// Local validation also prepares _node. Only the supervisor supplies its API.
-fn is_managed(root: &Value) -> bool {
-    root["_node"]["api"].is_object()
 }
 
 struct PreparedRouter {
@@ -317,7 +290,7 @@ pub enum ApplyMode {
     Force,
 }
 
-/// Apply an owned Remnawave profile in-process, without a supervisor socket.
+/// Apply an owned Remnawave profile in-process.
 pub async fn apply_profile(
     active: &mut Option<BoxInstance>,
     profile: Value,
@@ -331,19 +304,12 @@ pub async fn apply_prepared(
     root: Value,
     mode: ApplyMode,
 ) -> anyhow::Result<()> {
-    if let Some(instance) = active
-        && instance.listeners.iter().any(|l| l.running.stopped())
-    {
-        instance.shutdown_wait().await;
-        *active = None;
-        dns::set_service(None);
-    }
     let Some(instance) = active else {
         *active = Some(start_owned(root).await?);
         return Ok(());
     };
     if mode == ApplyMode::Compare && instance.root == root {
-        return Ok(());
+        return instance.recover_listeners().await;
     }
     let recheck = !same_routes(&instance.root, &root);
     let previous = instance.router.inner();
@@ -353,7 +319,10 @@ pub async fn apply_prepared(
             instance.router.recheck_routes().await;
         }
     } else if !Arc::ptr_eq(&previous, &instance.router.inner())
-        || instance.listeners.iter().any(|l| l.running.stopped())
+        || instance
+            .listeners
+            .iter()
+            .any(|l| l.running.rollback_failed())
     {
         // A failed rollback must not leave a partially changed service online.
         instance.shutdown_wait().await;
@@ -370,10 +339,8 @@ pub async fn start(root: &Value) -> anyhow::Result<BoxInstance> {
 
 async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
     core_tls::install_default_provider();
-    let (sender, reloads) = tokio::sync::mpsc::channel(1);
     // Drop aborts the router's probes and bridges even on a failed or cancelled start.
     let mut instance = BoxInstance {
-        reloads,
         listeners: Vec::new(),
         router: Router::new(&root)?,
         root,
@@ -461,85 +428,11 @@ async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
     if root.get("_node").is_some() {
         instance.tasks.push(tokio::spawn(clash_state::run_clock()));
     }
-    if is_managed(root) {
-        instance.tasks.push(node_api::bind_node(
-            &root["_node"]["api"],
-            sender,
-            Arc::clone(router),
-        )?);
-    }
     Ok(instance)
 }
 
-/// Run the profile supplied by the supervisor. Only its command socket can reload it.
-pub async fn run(root: Value) -> anyhow::Result<()> {
-    anyhow::ensure!(is_managed(&root), "node.api: missing supervisor");
-    clash_state::journal::start().context("node: traffic journal")?;
-    let mut instance = start_owned(root).await?;
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        let mut sighup = signal(SignalKind::hangup()).expect("install SIGHUP handler");
-
-        loop {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    logging::info(format_args!("received SIGINT, shutting down"));
-                    break;
-                }
-                _ = sigterm.recv() => {
-                    logging::info(format_args!("received SIGTERM, shutting down"));
-                    break;
-                }
-                Some(request) = instance.reloads.recv() => {
-                    let previous = instance.router.inner();
-                    let change = match request.change {
-                        Reload::Users(data) => user_patch::apply(&mut instance, data).await,
-                        Reload::Torrent(settings) => instance.set_torrent(settings).await,
-                        Reload::Apply(root) => instance.apply_config(root, false).await,
-                    };
-                    let result = match change {
-                        Ok(()) => Ok(None),
-                        Err(err) if Arc::ptr_eq(&previous, &instance.router.inner())
-                            && !instance.listeners.iter().any(|l| l.running.stopped()) =>
-                            Ok(Some(panel::message(&err))),
-                        Err(err) => Err(err),
-                    };
-                    // Publish the decision even when the HTTP client has gone away.
-                    if let Ok(rejection) = &result {
-                        let revisions = &request.revisions;
-                        let completed = if rejection.is_some() {
-                            &revisions.rejected
-                        } else {
-                            &revisions.accepted
-                        };
-                        completed.store(request.revision, std::sync::atomic::Ordering::Release);
-                    }
-                    let _ = request.reply.send(result);
-                }
-                _ = sighup.recv() => continue,
-            }
-        }
-    }
-
-    logging::info(format_args!("shutting down"));
-    instance.shutdown_wait().await;
-    Ok(())
-}
-
 pub fn can_reload_in_place(old_root: &Value, new_root: &Value) -> bool {
-    reload_plan(old_root, new_root, &[]).is_some()
-}
-
-fn reload_plan(
-    old_root: &Value,
-    new_root: &Value,
-    bound: &[(String, SocketAddr)],
-) -> Option<Vec<managed::Slot>> {
-    if old_root["_node"]["api"] != new_root["_node"]["api"] {
-        return None;
-    }
-    managed::plan(old_root, new_root, bound)
+    managed::plan(old_root, new_root, &[]).is_some()
 }
 
 fn same_except(a: &Value, b: &Value, key: &str) -> bool {

@@ -1,5 +1,5 @@
-//! Linux supervisor accounting. MAP_SHARED survives a process exit, including
-//! SIGKILL. A reset fills the inactive bank before publishing its batch id.
+//! Linux traffic accounting. MAP_SHARED survives a process exit, including
+//! SIGKILL. A reset fills the inactive bank before the HTTP response is flushed.
 //! No fsync in the relay path: this protects process restarts, not power loss.
 use super::{ConnMeta, Disabled, Stats};
 use anyhow::{Result, ensure};
@@ -86,11 +86,6 @@ pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn start() -> Result<()> {
-    let dir = std::env::var_os("TACHYON_DATA_DIR").unwrap_or_else(|| "/var/lib/rw-node".into());
-    install(Log::open(&Path::new(&dir).join("traffic/core.counters"))?)
-}
-
 pub fn open_traffic(path: &Path) -> Result<()> {
     let log = Log::open(path)?;
     ensure!(
@@ -108,7 +103,7 @@ fn install(log: Log) -> Result<()> {
     Ok(())
 }
 
-// Library tests can relay traffic without opening a persistent supervisor journal.
+// Library tests can relay traffic without opening a persistent journal.
 fn log() -> std::sync::MutexGuard<'static, Log> {
     LOG.get_or_init(|| Mutex::new(Log::default()))
         .lock()
@@ -139,16 +134,6 @@ fn packet_key(tag: &str, inbound: bool) -> Key {
 
 pub(crate) fn packets(tag: &str, inbound: bool) -> Writer {
     log().writer(packet_key(tag, inbound))
-}
-
-pub(super) fn poll(reset: bool, ack: Option<&str>) -> Stats {
-    let mut stats = Stats::default();
-    let batch = log().poll(&mut stats, reset, ack);
-    if let Some((id, replayed)) = batch {
-        stats.batch = Some(id.to_string());
-        stats.replayed = replayed;
-    }
-    stats
 }
 
 pub enum Group {
@@ -183,8 +168,8 @@ impl Group {
 // active bank remains authoritative even if the process dies during a write.
 pub fn snapshot(group: &Group, reset: bool) -> (Stats, Option<u64>) {
     let mut stats = Stats::default();
-    let next = log().collect(&mut stats, reset, None, Some(group));
-    (stats, next.map(|(bank, _)| bank))
+    let next = log().collect(&mut stats, reset, group);
+    (stats, next)
 }
 
 pub fn commit(bank: u64) {
@@ -498,59 +483,32 @@ impl Log {
             .map_or(&self.header, |s| s.first.header())
     }
 
-    fn poll(&mut self, stats: &mut Stats, reset: bool, ack: Option<&str>) -> Option<(u64, bool)> {
-        self.collect(stats, reset, ack, None)
-    }
-
-    fn collect(
-        &mut self,
-        stats: &mut Stats,
-        reset: bool,
-        ack: Option<&str>,
-        group: Option<&Group>,
-    ) -> Option<(u64, bool)> {
+    fn collect(&mut self, stats: &mut Stats, reset: bool, group: &Group) -> Option<u64> {
         let (header, mut free) = match &mut self.storage {
             Some(storage) => (storage.first.header(), Some(&mut storage.free)),
             None => (&self.header, None),
         };
-        let state = header.load(Acquire);
-        let id = state & !PENDING;
-        let mut pending = state != id;
-        if pending && ack == Some(id.to_string().as_str()) {
-            // Retire the pending batch before reusing its baseline.
-            header.swap(id, AcqRel);
-            pending = false;
-        }
-        let replay = pending && reset;
+        let id = header.load(Acquire);
         let current = (id & 1) as usize;
-        let baseline = current ^ usize::from(pending);
         self.rows.retain(|(user, inbound, outbound), row| {
             // Check before sampling. The final writer may finish during this poll.
             let idle = Arc::get_mut(row).is_some();
             let data = row.data();
-            let exit = outbound.as_deref().map(|tag| {
-                if group.is_some() {
-                    tag.strip_prefix(crate::route::panel::WATCH).unwrap_or(tag)
-                } else {
-                    tag
-                }
-            });
-            let selected = group.map_or([true; 4], |g| g.select(inbound.as_deref(), exit));
+            let exit = outbound
+                .as_deref()
+                .map(|tag| tag.strip_prefix(crate::route::panel::WATCH).unwrap_or(tag));
+            let selected = group.select(inbound.as_deref(), exit);
             let keys = [user.as_deref(), inbound.as_deref(), exit];
             let mut unread = false;
             let mut delta = [[0; 4]; 2];
             for (dir, amounts) in delta.iter_mut().enumerate() {
-                let totals = if replay {
-                    data.bank[current][dir].each_ref().map(|n| n.load(Relaxed))
-                } else {
-                    data.totals(dir)
-                };
+                let totals = data.totals(dir);
                 for (i, total) in totals.into_iter().enumerate() {
-                    let previous = data.bank[baseline][dir][i].load(Relaxed);
+                    let previous = data.bank[current][dir][i].load(Relaxed);
                     if selected[i] {
                         amounts[i] = total.wrapping_sub(previous);
                     }
-                    if reset && !pending {
+                    if reset {
                         let next = if selected[i] || i == 0 {
                             total
                         } else {
@@ -559,18 +517,15 @@ impl Log {
                         data.bank[current ^ 1][dir][i].store(next, Relaxed);
                     }
                     // A partial reset must not reclaim a row owed to another group.
-                    if group.is_some()
-                        && i != 0
-                        && total != previous
-                        && keys[i - 1].is_some_and(|tag| !tag.is_empty())
+                    if i != 0 && total != previous && keys[i - 1].is_some_and(|tag| !tag.is_empty())
                     {
                         unread = true;
                     }
                 }
             }
             let [up, down] = delta;
-            if !unread && up[0] == 0 && down[0] == 0 {
-                if !pending && idle {
+            if !unread {
+                if idle {
                     if let (Row::Mapped(space), Some(free)) = (&**row, &mut free) {
                         data.layout.store((space.size as u64) << 32, Release);
                         free.entry(space.size).or_default().push(space.clone());
@@ -578,9 +533,6 @@ impl Log {
                     return false;
                 }
                 return true;
-            }
-            if outbound.as_deref() != Some("") && user.as_deref() != Some("") {
-                stats.total.add(up[0], down[0]);
             }
             for (i, key, map) in [
                 (1, keys[0], &mut stats.users),
@@ -596,18 +548,6 @@ impl Log {
             }
             true
         });
-        if !reset {
-            return None;
-        }
-        if group.is_some() {
-            return Some((id ^ 1, false));
-        }
-        if replay {
-            return Some((id, true));
-        }
-        let next = (getrandom::u64().expect("system randomness unavailable") & !(PENDING | 1))
-            | (current as u64 ^ 1);
-        header.store(next | PENDING, Release);
-        Some((next, false))
+        reset.then_some(id ^ 1)
     }
 }

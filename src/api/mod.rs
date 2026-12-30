@@ -43,10 +43,12 @@ pub async fn serve(port: u16, auth: Auth, control: Control) -> Result<()> {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
             Some(_) = clients.join_next() => {}
-            socket = listener.accept() => {
-                let (socket, _) = socket?;
-                clients.spawn(connection(socket, auth.clone(), control.clone()));
-            }
+            socket = listener.accept() => match socket {
+                Ok((socket, _)) => {
+                    clients.spawn(connection(socket, auth.clone(), control.clone()));
+                }
+                Err(e) => core_runtime::inbound::serve_stalled("Rusty API accept", &e).await,
+            },
         }
     }
     clients.shutdown().await;

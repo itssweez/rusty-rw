@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod cli;
 mod config;
 mod geodata;
 mod network;
@@ -27,6 +28,9 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if cli::requested(&args) {
+        return cli::follow();
+    }
     match args.as_slice() {
         [cmd] if cmd == "version" => {
             println!("rusty {}", env!("CARGO_PKG_VERSION"));
@@ -47,7 +51,7 @@ fn run() -> Result<()> {
         }
         [] => {}
         [cmd] if cmd == "run" => {}
-        _ => anyhow::bail!("usage: rusty version | check -c profile.json | run"),
+        _ => anyhow::bail!("usage: rusty version | check -c profile.json | run | xlogs | xerrors"),
     }
 
     let port: u16 = std::env::var("NODE_PORT")
@@ -61,7 +65,10 @@ fn run() -> Result<()> {
         Ok("false" | "") | Err(std::env::VarError::NotPresent) => false,
         _ => anyhow::bail!("DISABLE_HASHED_SET_CHECK must be true or false"),
     };
+    #[cfg(target_os = "linux")]
+    raise_rlimit_nofile();
     storage::open().map_err(|e| anyhow::anyhow!("storage: {e:#}"))?;
+    let _logs = cli::open()?;
     let hw = HardwareProfile::detect();
     let runtime = Builder::new_multi_thread()
         .worker_threads(hw.workers)
@@ -69,13 +76,14 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let (control, owner) = config::channel(disable_hash_check);
+        let (control, shutdown, owner) = config::channel(disable_hash_check);
         // Keep profile work on the calling thread, outside the I/O workers.
         let network = tokio::spawn(network::poll());
         let mut server = tokio::spawn(api::serve(port, auth, control));
         tokio::pin!(owner);
         let result = tokio::select! {
             result = &mut server => {
+                let _ = shutdown.send(());
                 tokio::time::timeout(Duration::from_secs(10), owner).await
                     .context("core shutdown timed out")?;
                 result?
@@ -87,4 +95,32 @@ fn run() -> Result<()> {
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
+}
+
+#[cfg(target_os = "linux")]
+fn raise_rlimit_nofile() {
+    let mut rlim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) != 0 {
+            eprintln!(
+                "warning: getrlimit(RLIMIT_NOFILE): {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        // Raise the soft limit without exceeding the inherited hard limit.
+        let target = rlim.rlim_max.min(65535);
+        if rlim.rlim_cur < target {
+            rlim.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &rlim) != 0 {
+                eprintln!(
+                    "warning: setrlimit(RLIMIT_NOFILE): {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
 }

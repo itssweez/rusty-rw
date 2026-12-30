@@ -301,7 +301,7 @@ fn listen_socket(
 /// We own this socket, so nothing that fails on it is permanent; `EMFILE` and
 /// friends clear up, and a socket that really is gone is worth shouting about
 /// once a second rather than dying silently.
-pub(crate) async fn serve_stalled(scope: &str, err: &io::Error) {
+pub async fn serve_stalled(scope: &str, err: &io::Error) {
     logging::error(format_args!("{scope}: {err}; keeping the listener up"));
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 }
