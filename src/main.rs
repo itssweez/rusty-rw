@@ -1,7 +1,9 @@
 mod api;
 mod auth;
 mod config;
+mod geodata;
 mod network;
+mod plugins;
 mod stats;
 mod storage;
 mod users;

@@ -146,24 +146,35 @@ impl BoxInstance {
         self.apply_config(new_root.clone(), false).await
     }
 
-    async fn set_torrent(&mut self, settings: Value) -> anyhow::Result<()> {
+    pub async fn set_torrent(&mut self, settings: Value) -> anyhow::Result<()> {
         panel::torrent(&settings)?;
-        anyhow::ensure!(is_managed(&self.root), "not managed");
-        if self.root["_node"]["torrent"] == settings {
+        self.replace_node_field("torrent", settings).await
+    }
+
+    pub async fn set_geodata(&mut self, paths: Value) -> anyhow::Result<()> {
+        self.replace_node_field("geodata", paths).await
+    }
+
+    async fn replace_node_field(&mut self, field: &str, settings: Value) -> anyhow::Result<()> {
+        anyhow::ensure!(self.root["_node"].is_object(), "not managed");
+        if self.root["_node"][field] == settings {
             return Ok(());
         }
         // Reload only the routing state. Keep every listener and user table.
         let mut root = std::mem::take(&mut self.root);
-        let old = std::mem::replace(&mut root["_node"]["torrent"], settings);
+        let old = std::mem::replace(&mut root["_node"][field], settings);
         let result = async {
             let prepared = self.prepare_router(&root).await?;
             self.install_router(&root, prepared).await
         }
         .await;
         if result.is_err() {
-            root["_node"]["torrent"] = old;
+            root["_node"][field] = old;
         }
         self.root = root;
+        if result.is_ok() {
+            self.router.recheck_routes().await;
+        }
         result
     }
 
@@ -312,7 +323,14 @@ pub async fn apply_profile(
     profile: Value,
     mode: ApplyMode,
 ) -> anyhow::Result<()> {
-    let root = panel::for_check(profile)?;
+    apply_prepared(active, panel::for_check(profile)?, mode).await
+}
+
+pub async fn apply_prepared(
+    active: &mut Option<BoxInstance>,
+    root: Value,
+    mode: ApplyMode,
+) -> anyhow::Result<()> {
     if let Some(instance) = active
         && instance.listeners.iter().any(|l| l.running.stopped())
     {

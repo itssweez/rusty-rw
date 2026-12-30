@@ -59,13 +59,17 @@ fn invalid(field: &[&str]) -> Reply {
 }
 
 pub(super) fn failure(path: &str, code: &str) -> Reply {
+    failure_message(path, code, "Command unavailable")
+}
+
+fn failure_message(path: &str, code: &str, message: &str) -> Reply {
     let time = x509_cert::der::DateTime::from_system_time(SystemTime::now())
         .map(|t| t.to_string())
         .unwrap_or_default();
     reply(
         StatusCode::INTERNAL_SERVER_ERROR,
         json!({
-            "timestamp":time, "path":path, "message":"Command unavailable", "errorCode":code
+            "timestamp":time, "path":path, "message":message, "errorCode":code
         }),
     )
 }
@@ -94,18 +98,20 @@ fn valid_internals(value: &Value) -> bool {
 pub(super) async fn dispatch(
     path: &str,
     get: bool,
-    data: Value,
+    mut data: Value,
     control: &Control,
     delivery: Delivery,
 ) -> Reply {
     if !get
         && !data.is_object()
-        && !path.starts_with("/node/handler/")
         && !matches!(
             path,
             "/node/plugin/torrent-blocker/collect" | "/node/plugin/nftables/recreate-tables"
         )
     {
+        if changes_access(path) {
+            let _ = control.stop().await;
+        }
         return invalid(&[]);
     }
     let ready = control.ready();
@@ -150,13 +156,10 @@ pub(super) async fn dispatch(
             stats
         }
         "/node/plugin/sync" => {
-            let Some(plugin) = data.get("plugin") else {
+            let Some(plugin) = data.get_mut("plugin") else {
                 return invalid(&["plugin"]);
             };
-            let accepted = match users::whitelist(plugin) {
-                Some(command) => control.users(command).await.unwrap_or(false),
-                None => false,
-            };
+            let accepted = control.sync(plugin.take()).await.unwrap_or(false);
             json!({"accepted":accepted})
         }
         "/node/plugin/torrent-blocker/collect" => {
@@ -192,7 +195,21 @@ pub(super) async fn dispatch(
             .await
             .unwrap_or_else(|_| failure(path, "A001"));
         }
-        "/node/stats/get-geocheck" => return failure(path, "A018"),
+        "/node/stats/get-geocheck" => {
+            for key in ["ip", "interface"] {
+                if data.get(key).is_some_and(|v| !v.is_string()) {
+                    return invalid(&[key]);
+                }
+            }
+            match network::geocheck::run(&data).await {
+                Ok(report) => report,
+                Err(message) => return failure_message(path, "A018", &message),
+            }
+        }
+        path if path.starts_with("/node/plugin/nftables/") => match control.nft(path, data).await {
+            Ok(accepted) => json!({"accepted":accepted}),
+            Err(_) => return invalid(&["ips"]),
+        },
         _ if path.starts_with("/node/stats/") => {
             return traffic(path, data, control, delivery).await;
         }

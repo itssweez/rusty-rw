@@ -142,6 +142,7 @@ name = "rusty"
 path = "src/main.rs"
 
 [dependencies]
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 core-runtime = { path = "crates/core-runtime" }
 core-crypto = { path = "crates/core-crypto" }
 anyhow.workspace = true
@@ -162,6 +163,6 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 ruzstd = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "sync", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "net", "sync", "macros", "time", "process", "io-util"] }
 webpki = { package = "rustls-webpki", version = "0.103", features = ["std"] }
 x509-cert = "0.2"

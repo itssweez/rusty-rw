@@ -120,6 +120,14 @@ pub fn read(reader: impl Read) -> Result<Value> {
     serde_json::from_reader(BufReader::new(reader)).context("profile: invalid JSON")
 }
 
+pub fn embedded(profile: Value, rules: Value, paths: Value) -> Result<Value> {
+    torrent(&rules)?;
+    let mut node = Value::Null;
+    node["torrent"] = rules;
+    node["geodata"] = paths;
+    prepare(profile, node)
+}
+
 pub(crate) fn for_check(profile: Value) -> Result<Value> {
     prepare(
         profile,

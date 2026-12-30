@@ -4,6 +4,7 @@
 pub mod mmap_set;
 pub mod neighbor;
 pub(crate) mod panel;
+pub use panel::{archive_url, asset_tag, set_name};
 pub mod process;
 mod recheck;
 mod reverse;

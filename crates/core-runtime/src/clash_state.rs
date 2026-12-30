@@ -236,18 +236,18 @@ pub fn user_ips() -> HashMap<String, LastSeen> {
     users
 }
 
-const FLIGHT_LIMIT: usize = 1024;
+pub const FLIGHT_LIMIT: usize = 1024;
 
 #[derive(Serialize)]
-struct Flight {
-    seq: u64,
-    timestamp_ms: u64,
-    network: &'static str,
-    source: std::net::SocketAddr,
-    destination: String,
-    inbound: Option<String>,
-    auth_user: String,
-    outbound: String,
+pub struct Flight {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub network: &'static str,
+    pub source: std::net::SocketAddr,
+    pub destination: String,
+    pub inbound: Option<String>,
+    pub auth_user: String,
+    pub outbound: String,
     blocked: bool,
 }
 
@@ -292,6 +292,11 @@ fn record(ctx: &ConnContext, outbound: &str, blocked: bool) {
 
 pub fn record_blocked(ctx: &ConnContext, outbound: &str) {
     record(ctx, outbound, true);
+}
+
+/// Rusty's sole Flight consumer takes ownership instead of polling the legacy API.
+pub fn take_flights() -> VecDeque<Flight> {
+    std::mem::take(&mut *recorder().lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 pub fn flight(

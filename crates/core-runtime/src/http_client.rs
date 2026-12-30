@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_rustls::TlsConnector;
 
 use crate::inbound::AnyStream;
 use crate::route::Target;
@@ -205,9 +206,75 @@ impl HttpClient {
         extra_headers: &[(String, String)],
         limit: usize,
     ) -> io::Result<Response> {
-        let mut current = Url::parse(url)?;
+        self.fetch(
+            Some(router),
+            &router.probe_tls,
+            Url::parse(url)?,
+            extra_headers,
+            limit,
+        )
+        .await
+    }
+
+    /// Archive downloads use the node's CA bundle and never fall back from a
+    /// configured outbound to a direct connection.
+    pub async fn archive(
+        &self,
+        router: Option<&crate::route::Router>,
+        url: &str,
+        limit: usize,
+    ) -> io::Result<Response> {
+        let current = Url::parse(url)?;
+        if !current.secure || self.tls.is_some() {
+            return Err(io::Error::other("geodata: verified HTTPS required"));
+        }
+        if self.headers.len() > 1
+            || self.headers.iter().any(|(key, value)| {
+                !key.eq_ignore_ascii_case("if-none-match")
+                    || !(1..=4096).contains(&value.len())
+                    || !value.bytes().all(|b| (32..=126).contains(&b))
+            })
+        {
+            return Err(io::Error::other("geodata: invalid request headers"));
+        }
+        let inner = router.map(crate::route::Router::inner);
+        match (&inner, &self.detour) {
+            (None, None) => {}
+            (Some(inner), Some(tag))
+                if inner.rule_sets().archives.as_ref().is_some_and(|archives| {
+                    archives.outbound == *tag && archives.urls.values().any(|source| source == url)
+                }) => {}
+            _ => return Err(io::Error::other("geodata: unauthorized archive route")),
+        }
+        core_tls::install_default_provider();
+        let path = std::env::var("NODE_EXTRA_CA_CERTS")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let tls = crate::tls_client::probe_connector(&serde_json::json!({
+            "certificate": {"certificate_path": path}
+        }))
+        .map_err(io::Error::other)?;
+        let response = self
+            .fetch(inner.as_ref(), &tls, current, &[], limit)
+            .await?;
+        if let (Some(router), Some(inner)) = (router, inner) {
+            router.check_route(&inner)?;
+        }
+        Ok(response)
+    }
+
+    async fn fetch(
+        &self,
+        router: Option<&Arc<crate::route::RouterInner>>,
+        probe: &TlsConnector,
+        mut current: Url,
+        extra_headers: &[(String, String)],
+        limit: usize,
+    ) -> io::Result<Response> {
         for _ in 0..=MAX_REDIRECTS {
-            let response = self.request(router, &current, extra_headers, limit).await?;
+            let response = self
+                .request(router, probe, &current, extra_headers, limit)
+                .await?;
             match response.status {
                 301 | 302 | 303 | 307 | 308 => {
                     let Some(location) = response.header("location") else {
@@ -218,21 +285,28 @@ impl HttpClient {
                 _ => return Ok(response),
             }
         }
-        Err(io::Error::other(format!(
-            "too many redirects fetching {url:?}"
-        )))
+        Err(io::Error::other("too many redirects"))
     }
 
     async fn request(
         &self,
-        router: &Arc<crate::route::RouterInner>,
+        router: Option<&Arc<crate::route::RouterInner>>,
+        probe: &TlsConnector,
         url: &Url,
         extra_headers: &[(String, String)],
         limit: usize,
     ) -> io::Result<Response> {
-        let target = Target::Domain(url.host.clone(), url.port);
         let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let conn = self.dial(router, &target).await?;
+            let conn = match router {
+                Some(router) => {
+                    self.dial(router, &Target::Domain(url.host.clone(), url.port))
+                        .await?
+                }
+                None => {
+                    Box::new(tokio::net::TcpStream::connect((url.host.as_str(), url.port)).await?)
+                        as AnyStream
+                }
+            };
             if !url.secure {
                 return Ok(conn);
             }
@@ -240,7 +314,7 @@ impl HttpClient {
                 Some(tls) => {
                     Ok(Box::new(tls.connect_stream(conn, &[b"http/1.1"]).await?) as AnyStream)
                 }
-                None => crate::tls_client::wrap_probe(conn, &url.host, &router.probe_tls).await,
+                None => crate::tls_client::wrap_probe(conn, &url.host, probe).await,
             }
         })
         .await

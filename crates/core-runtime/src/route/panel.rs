@@ -697,7 +697,7 @@ fn filename(file: &str) -> bool {
         })
 }
 
-pub(super) fn set_name<'a>(kind: &str, value: &'a str) -> Result<(String, Option<&'a str>)> {
+pub fn set_name<'a>(kind: &str, value: &'a str) -> Result<(String, Option<&'a str>)> {
     let (prefix, rest) = value
         .split_once(':')
         .context("routing: invalid geodata matcher")?;
@@ -735,6 +735,43 @@ pub(super) fn set_name<'a>(kind: &str, value: &'a str) -> Result<(String, Option
         }
     }
     Ok((tag, file))
+}
+
+pub fn asset_tag(file: &str, url: &str, scheduled: bool) -> Result<String> {
+    ensure!(
+        file.is_ascii()
+            && filename(file)
+            && url.parse::<http::Uri>().ok().is_some_and(|url| {
+                url.scheme_str() == Some("https")
+                    && url.host().is_some()
+                    && url
+                        .authority()
+                        .is_some_and(|auth| !auth.as_str().contains('@'))
+            }),
+        "geodata.assets: invalid asset name or URL"
+    );
+    let (stem, ext) = file.rsplit_once('.').unwrap();
+    if ext.eq_ignore_ascii_case("dat") {
+        Ok(format!("ext:{file}"))
+    } else {
+        ensure!(
+            !scheduled,
+            "geodata.assets: expected scheduled .dat archive"
+        );
+        Ok(stem.to_ascii_lowercase())
+    }
+}
+
+// Xray migrates these legacy XTLS downloads on both direct and proxy paths.
+pub fn archive_url(mut url: String) -> String {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".dat")
+        && (lower.starts_with("https://github.com/xtls/xray-rules-dat/")
+            || lower.starts_with("https://raw.githubusercontent.com/xtls/xray-rules-dat/"))
+    {
+        url.push_str(".gz");
+    }
+    url
 }
 
 #[derive(Deserialize)]
@@ -815,31 +852,7 @@ fn geo_registry<'a>(
         "geodata.assets: too many archives"
     );
     for asset in geodata.assets {
-        ensure!(
-            asset.file.is_ascii()
-                && filename(&asset.file)
-                && (!scheduled
-                    || asset
-                        .file
-                        .rsplit_once('.')
-                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("dat")))
-                && asset
-                    .url
-                    .parse::<http::Uri>()
-                    .ok()
-                    .is_some_and(|url| url.scheme_str() == Some("https")
-                        && url.host().is_some()
-                        && url
-                            .authority()
-                            .is_some_and(|auth| !auth.as_str().contains('@'))),
-            "geodata.assets: invalid asset name or URL"
-        );
-        let (stem, ext) = asset.file.rsplit_once('.').unwrap();
-        let tag = if ext.eq_ignore_ascii_case("dat") {
-            format!("ext:{}", asset.file)
-        } else {
-            stem.to_ascii_lowercase()
-        };
+        let tag = asset_tag(&asset.file, &asset.url, scheduled)?;
         ensure!(
             assets.insert(tag, asset).is_none(),
             "geodata.assets: duplicate asset"
@@ -1014,19 +1027,7 @@ fn geo_registry<'a>(
             outbound,
             urls: assets
                 .into_values()
-                .map(|mut asset| {
-                    // Match Xray's migration of legacy XTLS downloads on the proxy path.
-                    let url = asset.url.to_ascii_lowercase();
-                    if url.ends_with(".dat")
-                        && (url.starts_with("https://github.com/xtls/xray-rules-dat/")
-                            || url.starts_with(
-                                "https://raw.githubusercontent.com/xtls/xray-rules-dat/",
-                            ))
-                    {
-                        asset.url.push_str(".gz");
-                    }
-                    (asset.file, asset.url)
-                })
+                .map(|asset| (asset.file, archive_url(asset.url)))
                 .collect(),
         });
     }

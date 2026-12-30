@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,7 +9,6 @@ pub enum Command {
     Update(Vec<UserChange>),
     DropUsers(HashSet<String>),
     DropIps(HashSet<IpAddr>),
-    Whitelist(Option<Vec<IpAddr>>),
 }
 
 // Connection Drop compares individual addresses, including mapped IPv4 peers.
@@ -21,7 +20,7 @@ pub const IGNORED_IPS: [IpAddr; 5] = [
     IpAddr::V4(Ipv4Addr::BROADCAST),
 ];
 
-fn uuid(value: &Value) -> Option<&str> {
+pub(crate) fn uuid(value: &Value) -> Option<&str> {
     let s = value.as_str()?;
     let b = s.as_bytes();
     // Match the contract's z.uuid(), including nil and max.
@@ -177,46 +176,4 @@ pub fn drop_connections(data: &Value, by_ip: bool) -> Option<Command> {
     } else {
         Command::DropUsers(items.map(str::to_owned).collect())
     })
-}
-
-pub fn whitelist(plugin: &Value) -> Option<Command> {
-    if plugin.is_null() {
-        return Some(Command::Whitelist(None));
-    }
-    uuid(&plugin["uuid"])?;
-    plugin["name"].as_str()?;
-    let config = plugin["config"].as_object()?;
-    // Never acknowledge another enabled plugin before its implementation.
-    if config
-        .iter()
-        .any(|(key, value)| key != "connectionDrop" && value["enabled"] == true)
-    {
-        return None;
-    }
-    let mut ips = IGNORED_IPS.to_vec();
-    if let Some(drop) = config.get("connectionDrop") {
-        let enabled = drop["enabled"].as_bool()?;
-        let mut lists = HashMap::new();
-        if let Some(shared) = config.get("sharedLists") {
-            for list in shared.as_array()? {
-                if list["type"] == "ipList" {
-                    lists.insert(list["name"].as_str()?, &list["items"]);
-                }
-            }
-        }
-        for item in strings(&drop["whitelistIps"])? {
-            if item.starts_with("ext:") {
-                if let Some(items) = lists.remove(item) {
-                    // As in the node, shared CIDRs do not match individual peers.
-                    ips.extend(strings(items)?.filter_map(canonical));
-                }
-            } else {
-                ips.push(canonical(item)?);
-            }
-        }
-        if !enabled {
-            ips.truncate(IGNORED_IPS.len());
-        }
-    }
-    Some(Command::Whitelist(Some(ips)))
 }

@@ -1,19 +1,61 @@
-use crate::stats::Tags;
-use crate::users::{Command, IGNORED_IPS};
+use crate::{
+    geodata::{self, Plan},
+    plugins::Plugins,
+    stats::Tags,
+    users::Command,
+};
 use anyhow::{Context, Result};
-use core_runtime::{ApplyMode, BoxInstance, clash_state};
+use core_runtime::{ApplyMode, BoxInstance, clash_state, route::Router};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch};
 
 #[derive(Clone)]
 pub struct Control {
     requests: mpsc::Sender<Request>,
     ready: watch::Receiver<Option<Tags>>,
     profile: watch::Receiver<()>,
+    geo: watch::Receiver<Option<Arc<Geo>>>,
+    gate: Arc<Mutex<()>>,
+}
+
+struct Geo {
+    plan: Plan,
+    paths: Value,
+    router: Arc<Router>,
+}
+
+struct Candidate {
+    plan: Plan,
+    paths: Value,
+    // Keep the cache generation pinned until the owner commits or rejects it.
+    _guard: OwnedMutexGuard<()>,
+}
+
+async fn refresh(current: Option<Arc<Geo>>, gate: Arc<Mutex<()>>) -> Result<Candidate> {
+    let Some(geo) = current else {
+        return std::future::pending().await;
+    };
+    let Some(delay) = geo.plan.schedule.as_ref().and_then(|s| s.delay()) else {
+        return std::future::pending().await;
+    };
+    tokio::time::sleep(delay).await;
+    let guard = gate.lock_owned().await;
+    let paths = geo
+        .plan
+        .prepare(Some(geo.router.clone()), &geo.paths)
+        .await?;
+    Ok(Candidate {
+        plan: geo.plan.clone(),
+        paths,
+        _guard: guard,
+    })
 }
 
 enum Action {
-    Start(Value, watch::Receiver<Option<Tags>>),
+    Start(Value, watch::Receiver<Option<Tags>>, Option<Box<Candidate>>),
+    Sync(Value),
+    Nft(String, Value),
     Stop,
     Users(Command, watch::Receiver<()>),
 }
@@ -57,9 +99,47 @@ impl Control {
     }
 
     pub async fn start(&self, profile: Value) -> Result<()> {
-        self.submit(Action::Start(profile, self.ready.clone()))
+        let plan = geodata::plan(&profile["xrayConfig"])?;
+        let guard = self.gate.clone().try_lock_owned();
+        let current = self.geo.borrow().clone();
+        if guard.is_err() && current.as_ref().is_some_and(|geo| geo.plan == plan) {
+            // Access updates can use the confirmed generation while HTTPS is pending.
+            return self
+                .submit(Action::Start(profile, self.ready.clone(), None))
+                .await
+                .map(drop);
+        }
+        let guard = guard.context("geodata: update pending")?;
+        let router = current
+            .as_ref()
+            .filter(|geo| geo.plan.can_fetch(&plan))
+            .map(|geo| geo.router.clone());
+        let paths = plan
+            .prepare(
+                router,
+                current.as_ref().map_or(&Value::Null, |geo| &geo.paths),
+            )
             .await
-            .map(drop)
+            .context("geodata")?;
+        self.submit(Action::Start(
+            profile,
+            self.ready.clone(),
+            Some(Box::new(Candidate {
+                plan,
+                paths,
+                _guard: guard,
+            })),
+        ))
+        .await
+        .map(drop)
+    }
+
+    pub async fn sync(&self, plugin: Value) -> Result<bool> {
+        self.submit(Action::Sync(plugin)).await
+    }
+
+    pub async fn nft(&self, path: &str, data: Value) -> Result<bool> {
+        self.submit(Action::Nft(path.to_owned(), data)).await
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -86,13 +166,41 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
     let (status, ready) = watch::channel(None::<Tags>);
     // Parallel patches share a profile, but cannot cross a full resynchronization.
     let (synced, profile) = watch::channel(());
+    let (geo_tx, geo) = watch::channel(None::<Arc<Geo>>);
+    let gate = Arc::new(Mutex::new(()));
+    let cache = gate.clone();
     let owner = async move {
-        let mut active = None;
+        let mut active: Option<BoxInstance> = None;
         let mut accepted = Value::Null;
-        let mut whitelist = None;
-        while let Some(request) = queue.recv().await {
+        let mut plugins = Plugins::new();
+        let mut timer = Box::pin(refresh(None, cache.clone()));
+        loop {
+            let request = tokio::select! {
+                item = queue.recv() => match item {
+                    Some(request) => request,
+                    None => break,
+                },
+                result = &mut timer => {
+                    let result = async {
+                        let next = result?;
+                        let instance = active.as_mut().context("core stopped")?;
+                        instance.set_geodata(next.paths.clone()).await?;
+                        geo_tx.send_replace(Some(Arc::new(Geo {
+                            plan: next.plan,
+                            paths: next.paths,
+                            router: instance.router(),
+                        })));
+                        Ok::<_, anyhow::Error>(())
+                    }.await;
+                    if let Err(e) = result {
+                        eprintln!("geodata refresh: {e:#}");
+                    }
+                    timer.set(refresh(geo_tx.borrow().clone(), cache.clone()));
+                    continue;
+                }
+            };
             let result = match request.action {
-                Action::Start(mut data, revision) => {
+                Action::Start(mut data, revision, candidate) => {
                     // Check after dequeue, as the preceding update may just have committed.
                     if revision.has_changed().unwrap_or(true) {
                         let _ = request
@@ -101,6 +209,17 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                         continue;
                     }
                     drop(revision);
+                    // A refresh may have completed while this request was queued.
+                    let (plan, paths, _pin) = match candidate {
+                        Some(next) => (next.plan, next.paths, Some(next._guard)),
+                        None => {
+                            let geo = geo_tx.borrow();
+                            let current = geo
+                                .as_ref()
+                                .expect("confirmed profile at the same revision");
+                            (current.plan.clone(), current.paths.clone(), None)
+                        }
+                    };
                     let profile = data["xrayConfig"].take();
                     let mut internals = data["internals"].take();
                     drop(data);
@@ -117,7 +236,10 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                     let result = tokio::select! {
                         biased;
                         _ = status.closed() => break,
-                        result = core_runtime::apply_profile(&mut active, profile, mode) => result,
+                        result = async {
+                            let root = plugins.prepare(profile, paths.clone(), active.is_none())?;
+                            core_runtime::apply_prepared(&mut active, root, mode).await
+                        } => result,
                     };
                     if result.is_ok() {
                         internals
@@ -128,6 +250,20 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                         synced.send_replace(());
                         if status.borrow().is_none() {
                             crate::network::started();
+                            plugins.started(&accepted["metadata"]);
+                        }
+                        let current = Arc::new(Geo {
+                            plan,
+                            paths,
+                            router: active.as_ref().unwrap().router(),
+                        });
+                        let previous = geo_tx.send_replace(Some(current.clone()));
+                        if previous.is_none_or(|old| {
+                            old.plan != current.plan
+                                || old.paths != current.paths
+                                || !Arc::ptr_eq(&old.router, &current.router)
+                        }) {
+                            timer.set(refresh(Some(current), cache.clone()));
                         }
                         tags.listeners(active.as_ref().unwrap());
                         status.send_replace(Some(tags));
@@ -164,30 +300,37 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                     }
                     result.map(|_| true)
                 }
-                Action::Users(Command::Whitelist(next), _) => {
-                    let changed = next.is_some() || whitelist.is_some();
-                    whitelist = next;
-                    Ok(changed)
-                }
+                Action::Sync(plugin) => plugins.sync(plugin, &mut active).await,
+                Action::Nft(path, data) => plugins.command(&path, &data, active.is_some()).await,
                 Action::Users(Command::DropUsers(names), _) => {
-                    clash_state::kick_users(&names, whitelist.as_deref().unwrap_or(&IGNORED_IPS));
+                    clash_state::kick_users(&names, &plugins.whitelist);
                     Ok(true)
                 }
                 Action::Users(Command::DropIps(mut ips), _) => {
-                    for ip in whitelist.as_deref().unwrap_or(&IGNORED_IPS) {
+                    for ip in &plugins.whitelist {
                         ips.remove(ip);
                     }
                     clash_state::kick_ips(&ips);
                     Ok(true)
                 }
             };
+            if active.is_none() && geo_tx.borrow().is_some() {
+                status.send_replace(None);
+                accepted = Value::Null;
+                geo_tx.send_replace(None);
+                timer.set(refresh(None, cache.clone()));
+                plugins.stop().await;
+            }
             let _ = request.reply.send(result);
         }
+        plugins.shutdown().await;
         stop(&mut active).await;
     };
     (
         Control {
             requests,
+            geo,
+            gate,
             ready,
             profile,
         },
