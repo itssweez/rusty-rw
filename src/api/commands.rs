@@ -9,7 +9,7 @@ use crate::{config::Control, network, stats, storage::reports, users};
 use core_runtime::clash_state::{self, Group};
 
 // Panel capabilities are negotiated with the Remnanode version, not the package version.
-const NODE_VERSION: &str = "3.4.6";
+const NODE_VERSION: &str = concat!("3.4.6+rusty.", env!("CARGO_PKG_VERSION"));
 
 pub(super) fn changes_access(path: &str) -> bool {
     matches!(
