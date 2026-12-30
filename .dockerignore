@@ -13,6 +13,7 @@
 !tools/data/Cargo.toml
 !tools/data/Cargo.lock
 !tools/data/src/**/*.rs
+!docker/install-geodata.sh
 **/node_modules/**
 **/test/**
 **/tests/**
