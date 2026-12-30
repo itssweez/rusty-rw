@@ -21,21 +21,34 @@ pub struct QueryInfo {
 }
 
 pub fn parse_query(raw: &[u8]) -> io::Result<(Message, QueryInfo)> {
+    let msg = decode_query(raw)?;
+    let info = query_info(&msg);
+    Ok((msg, info))
+}
+
+pub(super) fn decode_query(raw: &[u8]) -> io::Result<Message> {
     let msg =
         Message::from_vec(raw).map_err(|e| io::Error::other(format!("dns: decode query: {e}")))?;
     if msg.metadata.message_type != MessageType::Query {
         return Err(io::Error::other("dns: expected a query message"));
     }
-    let q = msg
-        .queries
-        .first()
-        .ok_or_else(|| io::Error::other("dns: query has no question"))?;
-    let info = QueryInfo {
+    if msg.queries.is_empty() {
+        return Err(io::Error::other("dns: query has no question"));
+    }
+    Ok(msg)
+}
+
+/// Only domain matching and resolution need a normalized name.
+pub(super) fn query_info(msg: &Message) -> QueryInfo {
+    let q = &msg.queries[0];
+    let mut name = q.name().to_string();
+    name.truncate(name.trim_end_matches('.').len());
+    name.make_ascii_lowercase();
+    QueryInfo {
         id: msg.metadata.id,
-        name: normalize_name(&q.name().to_string()),
+        name,
         qtype: q.query_type(),
-    };
-    Ok((msg, info))
+    }
 }
 
 /// One `option.DNSRecordOptions` entry. The reference unmarshals the JSON
@@ -232,6 +245,16 @@ fn read_u32(wire: &[u8], offset: &mut usize, at: &str) -> io::Result<u32> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Reuse the encoder's buffer for DNS over TCP and length-prefixed UDP replies.
+pub(crate) fn prefix_length(packet: &mut Vec<u8>) -> io::Result<()> {
+    let len =
+        u16::try_from(packet.len()).map_err(|_| io::Error::other("dns: response too large"))?;
+    packet.resize(usize::from(len) + 2, 0);
+    packet.copy_within(..usize::from(len), 2);
+    packet[..2].copy_from_slice(&len.to_be_bytes());
+    Ok(())
+}
+
 pub fn parse_message(raw: &[u8]) -> io::Result<Message> {
     Message::from_vec(raw).map_err(|e| io::Error::other(format!("dns: decode message: {e}")))
 }
@@ -250,11 +273,16 @@ pub fn build_query(id: u16, name: &str, qtype: RecordType) -> io::Result<Vec<u8>
         .map_err(|e| io::Error::other(format!("dns: encode query: {e}")))
 }
 
-fn response_skeleton(query: &Message, rcode: ResponseCode) -> Message {
+fn response_header(query: &Message, rcode: ResponseCode) -> Message {
     let mut resp = Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
     resp.metadata.response_code = rcode;
     resp.metadata.recursion_desired = query.metadata.recursion_desired;
     resp.metadata.recursion_available = true;
+    resp
+}
+
+fn response_skeleton(query: &Message, rcode: ResponseCode) -> Message {
+    let mut resp = response_header(query, rcode);
     resp.queries = query.queries.clone();
     resp
 }
@@ -262,6 +290,12 @@ fn response_skeleton(query: &Message, rcode: ResponseCode) -> Message {
 fn encode(msg: &Message) -> io::Result<Vec<u8>> {
     msg.to_vec()
         .map_err(|e| io::Error::other(format!("dns: encode response: {e}")))
+}
+
+pub(super) fn response_code(query: Message, code: u16) -> io::Result<Vec<u8>> {
+    let mut resp = response_header(&query, code.into());
+    resp.queries = query.queries;
+    encode(&resp)
 }
 
 /// REFUSED reply echoing the question (reject action, default method).
@@ -312,6 +346,18 @@ pub fn synth_addresses(query: &Message, addrs: &[IpAddr], ttl: u32) -> io::Resul
             .push(Record::from_rdata(q.name().clone(), ttl, rdata));
     }
     encode(&resp)
+}
+
+pub(super) fn alias_response(query: &Message, raw: &[u8]) -> io::Result<Vec<u8>> {
+    let upstream = parse_message(raw)?;
+    let mut reply = response_skeleton(query, upstream.metadata.response_code);
+    for mut record in upstream.answers {
+        if record.data.record_type() == query.queries[0].query_type() {
+            record.name = query.queries[0].name().clone();
+            reply.answers.push(record);
+        }
+    }
+    encode(&reply)
 }
 
 /// NXDOMAIN, which is what the `hosts` transport answers for a name it does
@@ -368,24 +414,6 @@ pub fn answer_ips(raw: &[u8]) -> io::Result<Vec<IpAddr>> {
     Ok(out)
 }
 
-/// Sort answers in a DNS response such that the specified fastest IP comes first.
-pub fn reorder_answers_by_fastest_ip(raw: &[u8], fastest: IpAddr) -> io::Result<Vec<u8>> {
-    let mut msg = parse_message(raw)?;
-    let pos = msg.answers.iter().position(|r| match &r.data {
-        RData::A(a) if IpAddr::V4(a.0) == fastest => true,
-        RData::AAAA(a) if IpAddr::V6(a.0) == fastest => true,
-        _ => false,
-    });
-    if let Some(idx) = pos
-        && idx > 0
-    {
-        let winner = msg.answers.remove(idx);
-        msg.answers.insert(0, winner);
-        return encode(&msg);
-    }
-    Ok(raw.to_vec())
-}
-
 /// Response header metadata used for caching decisions.
 #[derive(Debug, Clone, Copy)]
 pub struct ResponseMeta {
@@ -420,35 +448,15 @@ pub fn set_id(raw: &[u8], id: u16) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Attach the configured client subnet to a query, the shape the reference
-/// puts on the wire: an OPT record with payload size 0 and no DO bit, whose
-/// only option is EDNS0 SUBNET with the configured netmask (RFC 7871).
-///
-/// ponytail: the query is always ours — `build_query` sets no EDNS — and there
-/// is no DNS server inbound, so nothing can arrive with an OPT already on it;
-/// the reference instead replaces an existing SUBNET option. Revisit with the
-/// server inbound.
-pub fn set_client_subnet(query: &[u8], addr: IpAddr, bits: u8) -> Vec<u8> {
-    let (family, octets): (u16, Vec<u8>) = match addr {
-        IpAddr::V4(v4) => (1, v4.octets().to_vec()),
-        IpAddr::V6(v6) => (2, v6.octets().to_vec()),
-    };
-    let mut rdata = Vec::with_capacity(8 + octets.len());
-    rdata.extend_from_slice(&8u16.to_be_bytes()); // option code: EDNS0 SUBNET
-    rdata.extend_from_slice(&((4 + octets.len()) as u16).to_be_bytes());
-    rdata.extend_from_slice(&family.to_be_bytes());
-    rdata.push(bits); // source prefix length
-    rdata.push(0); // scope prefix length
-    rdata.extend_from_slice(&octets);
+/// Preserve existing EDNS options and encode only the configured network prefix.
+pub fn set_client_subnet(query: &Message, addr: IpAddr, bits: u8) -> io::Result<Vec<u8>> {
+    use hickory_proto::rr::rdata::opt::{ClientSubnet, EdnsCode, EdnsOption};
 
-    let mut out = query.to_vec();
-    out.push(0); // root name
-    out.extend_from_slice(&41u16.to_be_bytes()); // TYPE = OPT
-    out.extend_from_slice(&0u16.to_be_bytes()); // CLASS = requestor payload size
-    out.extend_from_slice(&0u32.to_be_bytes()); // TTL: no extended flags, no DO
-    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    out.extend_from_slice(&rdata);
-    out
+    let mut message = query.clone();
+    let options = message.edns.get_or_insert_default().options_mut();
+    options.remove(EdnsCode::Subnet);
+    options.insert(EdnsOption::Subnet(ClientSubnet::new(addr, bits, 0)));
+    message.to_vec().map_err(io::Error::other)
 }
 
 pub fn parse_record_type(raw: &str) -> Option<RecordType> {

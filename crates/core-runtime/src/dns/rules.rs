@@ -61,6 +61,8 @@ pub enum RejectMethod {
 
 #[derive(Debug, Clone)]
 pub struct Rule {
+    pub strategy: super::Strategy,
+    pub client_subnet: Option<(IpAddr, u8)>,
     pub inbound: Vec<String>,
     pub query_type: Vec<RecordType>,
     pub domain: Vec<String>,
@@ -90,6 +92,7 @@ pub struct Rule {
 /// Options accumulated by `route` / `route-options` actions along the walk.
 #[derive(Debug, Default, Clone)]
 pub struct WalkOptions {
+    pub client_subnet: Option<(IpAddr, u8)>,
     pub rewrite_ttl: Option<u32>,
     pub disable_cache: bool,
 }
@@ -222,6 +225,12 @@ impl Rule {
         };
 
         Ok(Self {
+            strategy: super::Strategy::parse(
+                map.get("strategy")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?,
+            client_subnet: super::parse_client_subnet(map.get("client_subnet"))?,
             inbound,
             query_type,
             domain,

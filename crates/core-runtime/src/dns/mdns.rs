@@ -1,5 +1,4 @@
-//! mDNS lookups (RFC 6762), the `dns` server type `mdns` and the local-zone
-//! predicate the reference uses to answer `.local` names from the LAN.
+//! mDNS lookups (RFC 6762) for local zones on the LAN.
 //!
 //! One query per interface and family goes out to the multicast group; the
 //! answers that come back are merged into a single response. The reference
@@ -51,15 +50,10 @@ pub struct Interface {
     pub v6: Option<Ipv6Addr>,
 }
 
-/// The interfaces to query: the ones named in the config, or every interface
-/// with an address when the config names none.
-pub fn interfaces(filter: &[String]) -> io::Result<Vec<Interface>> {
+pub fn interfaces() -> io::Result<Vec<Interface>> {
     let mut out: Vec<Interface> = Vec::new();
     for entry in if_addrs::get_if_addrs()? {
-        let name = entry.name.clone();
-        if !filter.is_empty() && !filter.contains(&name) {
-            continue;
-        }
+        let name = entry.name;
         if out.iter().all(|iface| iface.name != name) {
             out.push(Interface {
                 name: name.clone(),

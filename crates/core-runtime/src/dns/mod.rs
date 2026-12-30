@@ -6,21 +6,21 @@
 
 mod cache;
 pub mod codec;
-pub mod fastest_ip;
 pub mod group;
 pub mod mdns;
+mod outbound;
+pub(crate) mod panel;
 mod rules;
 pub mod transport;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use hickory_proto::rr::{RData, RecordType};
 use serde_json::Value;
 
-pub use fastest_ip::{FastestIpCache, FastestIpConfig};
 pub use rules::{Action, QueryMeta, RejectMethod, Rule, WalkOptions};
 pub use transport::{FakeIpStore, Kind, ServerConfig};
 
@@ -28,6 +28,9 @@ use cache::{Cache, CacheHit, CacheKey};
 use codec::QueryInfo;
 
 const DEFAULT_CACHE_CAPACITY: usize = 1024;
+// Excess parallel misses still race, but cannot outlive the winning answer.
+static PARALLEL_FILLS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(DEFAULT_CACHE_CAPACITY);
 const DEFAULT_OPTIMISTIC_TIMEOUT: Duration = Duration::from_secs(3 * 24 * 3600);
 /// `dns.reverse_mapping` cache, same size as the reference's LRU.
 const REVERSE_CAPACITY: usize = 1024;
@@ -53,7 +56,7 @@ pub enum Strategy {
 impl Strategy {
     pub(crate) fn parse(raw: &str) -> anyhow::Result<Self> {
         match raw {
-            "" => Ok(Self::AsIs),
+            "" | "as_is" => Ok(Self::AsIs),
             "prefer_ipv4" => Ok(Self::PreferIPv4),
             "prefer_ipv6" => Ok(Self::PreferIPv6),
             "ipv4_only" => Ok(Self::IPv4Only),
@@ -81,9 +84,29 @@ impl Strategy {
 }
 
 type ServerAddrLockMap = HashMap<(String, String), Weak<tokio::sync::Mutex<()>>>;
+type InflightQuery = tokio::sync::Mutex<Option<InflightResult>>;
+
+struct InflightResult {
+    query: Option<Box<[u8]>>,
+    result: Result<(Arc<[u8]>, Instant), Arc<std::io::Error>>,
+}
+
+struct Settings {
+    servers: HashMap<String, Arc<ServerConfig>>,
+    outbounds: HashMap<String, outbound::Policy>,
+    fake_stores: Vec<Arc<FakeIpStore>>,
+    rules: Vec<Rule>,
+    final_tag: String,
+    strategy: Strategy,
+    disable_cache: bool,
+    client_subnet: Option<(IpAddr, u8)>,
+    serve_stale: bool,
+}
 
 pub struct DnsService {
     servers: HashMap<String, Arc<ServerConfig>>,
+    outbounds: HashMap<String, outbound::Policy>,
+    fake_stores: Vec<Arc<FakeIpStore>>,
     rules: Vec<Rule>,
     final_tag: String,
     strategy: Strategy,
@@ -91,14 +114,12 @@ pub struct DnsService {
     disable_expire: bool,
     serve_stale: bool,
     serve_stale_duration: Duration,
-    fastest_ip: FastestIpConfig,
-    fastest_ip_cache: FastestIpCache,
     optimistic_timeout: Option<Duration>,
     cache: RwLock<Cache>,
     /// One lock per name that is being looked up right now; the value is a
     /// `Weak` so a finished query stops keeping anything alive — dead entries
     /// are purged on the next insert (the key itself owns an `Arc<str>`).
-    inflight: std::sync::Mutex<HashMap<CacheKey, Weak<tokio::sync::Mutex<()>>>>,
+    inflight: std::sync::Mutex<HashMap<CacheKey, Weak<InflightQuery>>>,
     refreshing: std::sync::Mutex<HashSet<CacheKey>>,
     /// Resolved transport addresses (domain_resolver result) for a short while,
     /// and a lock so a burst of dials resolves a server once, not once each:
@@ -133,7 +154,16 @@ struct Evaluated {
 
 impl DnsService {
     /// The transport dialer, carrying the router once the instance is up.
-    fn dialer(&self) -> transport::Dialer {
+    fn dialer(&self, cfg: &ServerConfig) -> transport::Dialer {
+        // A query from the built-in resolver must not enter DNS interception again.
+        if !self.outbounds.is_empty()
+            && cfg
+                .detour
+                .as_ref()
+                .is_none_or(|tag| self.outbounds.contains_key(tag))
+        {
+            return transport::Dialer::default();
+        }
         transport::Dialer {
             router: self.router.read().ok().and_then(|router| router.clone()),
         }
@@ -152,6 +182,10 @@ impl DnsService {
     /// running box goes through [`Self::build_with_registry`] so its rule
     /// sets are the ones the fetcher feeds.
     pub fn build(root: &Value) -> anyhow::Result<Option<Arc<Self>>> {
+        if root.get("_node").is_some() {
+            let router = crate::route::Router::build_inner(root)?;
+            return Self::build_with_registry(root, router.rule_sets());
+        }
         let empty_route = serde_json::Map::new();
         let route = root
             .get("route")
@@ -173,6 +207,12 @@ impl DnsService {
         root: &Value,
         rule_sets: &crate::route::rule_set::RuleSetRegistry,
     ) -> anyhow::Result<Option<Arc<Self>>> {
+        if root.get("_node").is_some() {
+            return match panel::build(root, rule_sets)? {
+                Some(settings) => Self::configured(settings, &Default::default()),
+                None => Ok(None),
+            };
+        }
         let Some(dns) = root.get("dns") else {
             return Ok(None);
         };
@@ -236,6 +276,38 @@ impl DnsService {
             .get("disable_cache")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let client_subnet = parse_client_subnet(map.get("client_subnet"))?;
+        Self::configured(
+            Settings {
+                outbounds: HashMap::new(),
+                fake_stores: servers.values().filter_map(|s| s.store.clone()).collect(),
+                servers,
+                rules,
+                final_tag,
+                strategy,
+                disable_cache,
+                client_subnet,
+                serve_stale: false,
+            },
+            map,
+        )
+    }
+
+    fn configured(
+        settings: Settings,
+        map: &serde_json::Map<String, Value>,
+    ) -> anyhow::Result<Option<Arc<Self>>> {
+        let Settings {
+            servers,
+            fake_stores,
+            outbounds,
+            rules,
+            final_tag,
+            strategy,
+            disable_cache,
+            client_subnet,
+            serve_stale,
+        } = settings;
         let disable_expire = map
             .get("disable_expire")
             .and_then(Value::as_bool)
@@ -278,7 +350,7 @@ impl DnsService {
         }
 
         let (serve_stale, serve_stale_duration) = match map.get("serve_stale") {
-            None | Some(Value::Null) => (false, Duration::from_secs(7 * 24 * 3600)),
+            None | Some(Value::Null) => (serve_stale, Duration::from_secs(7 * 24 * 3600)),
             Some(Value::Bool(b)) => (*b, Duration::from_secs(7 * 24 * 3600)),
             Some(obj @ Value::Object(_)) => {
                 let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -292,33 +364,6 @@ impl DnsService {
             Some(_) => anyhow::bail!("dns.serve_stale: must be a bool or object"),
         };
 
-        let fastest_ip = match map.get("fastest_ip") {
-            None | Some(Value::Null) => FastestIpConfig::default(),
-            Some(Value::Bool(b)) => FastestIpConfig {
-                enabled: *b,
-                ..Default::default()
-            },
-            Some(obj @ Value::Object(_)) => {
-                let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let timeout = crate::outbound::urltest::parse_duration(
-                    obj.get("timeout"),
-                    Duration::from_millis(200),
-                    "dns.fastest_ip.timeout",
-                )?;
-                let port = obj
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .map(|p| p as u16)
-                    .unwrap_or(443);
-                FastestIpConfig {
-                    enabled,
-                    timeout,
-                    port,
-                }
-            }
-            Some(_) => anyhow::bail!("dns.fastest_ip: must be a bool or object"),
-        };
-
         let cache_capacity = map
             .get("cache_capacity")
             .and_then(Value::as_u64)
@@ -328,10 +373,10 @@ impl DnsService {
 
         // reference `dns.reverse_mapping`: an off option keeps the LRU nil
         let reverse_mapping = map.get("reverse_mapping").and_then(Value::as_bool) == Some(true);
-        let client_subnet = parse_client_subnet(map.get("client_subnet"))?;
-
         Ok(Some(Arc::new(Self {
             servers,
+            fake_stores,
+            outbounds,
             rules,
             final_tag,
             strategy,
@@ -339,8 +384,6 @@ impl DnsService {
             disable_expire,
             serve_stale,
             serve_stale_duration,
-            fastest_ip,
-            fastest_ip_cache: FastestIpCache::new(cache_capacity, Duration::from_secs(300)),
             optimistic_timeout,
             cache: RwLock::new(Cache::new(cache_capacity)),
             inflight: std::sync::Mutex::new(HashMap::new()),
@@ -357,9 +400,29 @@ impl DnsService {
     pub fn migrate_from(&self, old: &DnsService) {
         let now = Instant::now();
         if let (Ok(old_cache), Ok(mut new_cache)) = (old.cache.read(), self.cache.write()) {
-            old_cache.copy_valid_into(&mut new_cache, now);
+            // Panel tags are positional. Reordering the servers must not
+            // transfer another upstream's answers to the new occupant.
+            old_cache.copy_valid_into(&mut new_cache, now, |tag| {
+                let Some((new, prev)) = self.servers.get(tag).zip(old.servers.get(tag)) else {
+                    return false;
+                };
+                new.kind == prev.kind
+                    && new.server == prev.server
+                    && new.port == prev.port
+                    && new.path == prev.path
+                    && new.detour == prev.detour
+                    && new
+                        .policy
+                        .as_ref()
+                        .and_then(|p| p.client_subnet)
+                        .or(self.client_subnet)
+                        == prev
+                            .policy
+                            .as_ref()
+                            .and_then(|p| p.client_subnet)
+                            .or(old.client_subnet)
+            });
         }
-        old.fastest_ip_cache.copy_into(&self.fastest_ip_cache);
         if let (Ok(old_addrs), Ok(mut new_addrs)) =
             (old.server_addrs.lock(), self.server_addrs.lock())
         {
@@ -378,11 +441,13 @@ impl DnsService {
                 }
             }
         }
-        for (tag, new_server) in &self.servers {
-            if let Some(old_server) = old.servers.get(tag)
-                && let (Some(new_store), Some(old_store)) = (&new_server.store, &old_server.store)
+        for store in &self.fake_stores {
+            if let Some(previous) = old
+                .fake_stores
+                .iter()
+                .find(|prev| prev.prefixes() == store.prefixes())
             {
-                new_store.migrate_from(old_store);
+                store.migrate_from(previous);
             }
         }
     }
@@ -399,29 +464,18 @@ impl DnsService {
 
     /// All fakeip stores (for reverse lookups from routing/sniffing later).
     pub fn fakeip_stores(&self) -> Vec<Arc<FakeIpStore>> {
-        self.servers
-            .values()
-            .filter_map(|s| s.store.clone())
-            .collect()
+        self.fake_stores.clone()
     }
 
     /// Reverse fakeip lookup: fake address → original domain.
     pub fn fakeip_domain(&self, ip: IpAddr) -> Option<String> {
-        self.servers
-            .values()
-            .find_map(|s| s.store.as_ref().and_then(|f| f.lookup_domain(ip)))
+        self.fake_stores
+            .iter()
+            .find_map(|store| store.lookup_domain(ip))
     }
 
     pub fn is_fakeip(&self, ip: IpAddr) -> bool {
-        self.servers
-            .values()
-            .any(|s| s.store.as_ref().is_some_and(|store| store.contains(ip)))
-    }
-
-    pub fn attach_cache(&self, cache: Option<crate::cache_file::SharedCacheFile>) {
-        for store in self.fakeip_stores() {
-            store.attach_cache(cache.clone());
-        }
+        self.fake_stores.iter().any(|store| store.contains(ip))
     }
 
     /// `dns.reverse_mapping` on: every A/AAAA answer becomes `ip → domain`
@@ -501,7 +555,24 @@ impl DnsService {
         allow_fakeip: bool,
         skip_cache_read: bool,
     ) -> std::io::Result<Vec<u8>> {
-        let (query_msg, info) = codec::parse_query(query)?;
+        self.exchange_parsed(
+            meta,
+            query,
+            allow_fakeip,
+            skip_cache_read,
+            codec::parse_query(query)?,
+        )
+        .await
+    }
+
+    async fn exchange_parsed(
+        self: &Arc<Self>,
+        meta: &QueryMeta,
+        query: &[u8],
+        allow_fakeip: bool,
+        skip_cache_read: bool,
+        (query_msg, info): (hickory_proto::op::Message, QueryInfo),
+    ) -> std::io::Result<Vec<u8>> {
         crate::logging::debug(format_args!(
             "[DNS-TRACE] query: {} ({:?}) from {:?} allow_fakeip={}",
             info.name, info.qtype, meta.source, allow_fakeip
@@ -557,6 +628,12 @@ impl DnsService {
                     if *disable_cache || cfg.is_fakeip() {
                         opts.disable_cache = true;
                     }
+                    if matches!(info.qtype, RecordType::A | RecordType::AAAA)
+                        && !rule.strategy.query_types().contains(&info.qtype)
+                    {
+                        return codec::empty_success(&query_msg).map_err(std::io::Error::other);
+                    }
+                    opts.client_subnet = rule.client_subnet;
                     target = Some(Arc::clone(cfg));
                     break;
                 }
@@ -658,8 +735,7 @@ impl DnsService {
                     .ok_or_else(|| std::io::Error::other("dns: final server missing"))?,
             ),
         };
-        let from_fakeip = target.is_fakeip();
-        let (raw, _, received) = self
+        let (raw, from_fakeip, received) = self
             .exchange_target(
                 &query_msg,
                 &info,
@@ -696,19 +772,154 @@ impl DnsService {
         target: Arc<ServerConfig>,
         opts: WalkOptions,
     ) -> std::io::Result<(Vec<u8>, bool, Instant)> {
-        let from_fakeip = target.is_fakeip();
-        let (raw, received) = self
-            .exchange_answer(
-                query_msg,
-                info,
-                meta,
-                query,
-                allow_fakeip,
-                skip_cache_read,
-                target,
-                &opts,
-            )
-            .await?;
+        let grouped = target
+            .fallback
+            .as_ref()
+            .is_some_and(|plan| plan.clients.len() > 1);
+        let exchange = async |member: &Arc<ServerConfig>,
+                              parallel: Option<&OnceLock<Arc<[u8]>>>| {
+            let started = crate::logging::dns_enabled().then(Instant::now);
+            let answer = self
+                .exchange_answer(
+                    query_msg,
+                    info,
+                    meta,
+                    query,
+                    allow_fakeip,
+                    skip_cache_read,
+                    member,
+                    &opts,
+                    parallel,
+                )
+                .await;
+            if let Some(started) = started {
+                let name = &info.name;
+                let tag = &member.tag;
+                match &answer {
+                    Ok((raw, received)) => {
+                        let status = if *received < started {
+                            "cache HIT"
+                        } else {
+                            "got answer"
+                        };
+                        let ips = codec::answer_ips(raw).unwrap_or_default();
+                        crate::logging::dns(format_args!("{tag} {status}: {name} -> {ips:?}"));
+                    }
+                    Err(err) => crate::logging::dns(format_args!(
+                        "{tag} query failed: {name} <{}>",
+                        err.kind()
+                    )),
+                }
+            }
+            let (raw, received) = answer?;
+            let (raw, found) = match &member.policy {
+                Some(policy) => {
+                    policy.filter(raw, info.qtype, grouped, received.elapsed().as_secs())?
+                }
+                None => (raw, true),
+            };
+            Ok::<_, std::io::Error>(((raw, member.is_fakeip(), received), found))
+        };
+        let (raw, from_fakeip, received) = if let Some(plan) = &target.fallback {
+            let empty = || codec::empty_success(query_msg).map(|raw| (raw, false, Instant::now()));
+            if !plan.strategy.allows(info.qtype) {
+                return empty();
+            }
+            if let Some(answer) = plan.hosts.get(&info.name) {
+                let raw = match answer {
+                    panel::Answer::Addresses(ips) => codec::synth_addresses(query_msg, &ips, 10)?,
+                    panel::Answer::NotFound => codec::name_error(query_msg)?,
+                    panel::Answer::Alias(name) => {
+                        // Hosts already followed all static replacements. Resolve only the final name.
+                        let wire = codec::build_query(info.id, name, info.qtype)?;
+                        let (msg, replacement) = codec::parse_query(&wire)?;
+                        let (raw, fake, at) = Box::pin(self.exchange_target(
+                            &msg,
+                            &replacement,
+                            meta,
+                            &wire,
+                            allow_fakeip,
+                            skip_cache_read,
+                            Arc::clone(&target),
+                            opts,
+                        ))
+                        .await?;
+                        let raw = codec::alias_response(query_msg, &raw)?;
+                        return Ok((raw, fake, at));
+                    }
+                };
+                return Ok((raw, false, Instant::now()));
+            }
+            if !allow_fakeip && let Some(local) = &plan.bootstrap {
+                return exchange(local, None).await.map(|(answer, _)| answer);
+            }
+            let order = plan.order(meta, info);
+            let eligible = |i: usize| {
+                let client = &plan.clients[i];
+                (allow_fakeip || !client.server.is_fakeip()) && client.strategy.allows(info.qtype)
+            };
+            let mut last = None;
+            if plan.parallel && order.len() > 1 {
+                // Start every eligible upstream together. A lower priority
+                // answer waits until all earlier policies have failed.
+                let shared = OnceLock::new();
+                let mut pending = Vec::with_capacity(order.len());
+                for (rank, batch) in order
+                    .chunk_by(|&a, &b| plan.clients[a].priority == plan.clients[b].priority)
+                    .enumerate()
+                {
+                    for &i in batch {
+                        if eligible(i) {
+                            pending.push((
+                                (rank, pending.len()),
+                                Box::pin(exchange(&plan.clients[i].server, Some(&shared))),
+                            ));
+                        }
+                    }
+                }
+                // While a group is blocked, earlier servers in that group
+                // can still supersede a ready answer. An active group races.
+                let mut winner = (usize::MAX, usize::MAX);
+                std::future::poll_fn(|cx| {
+                    use std::task::Poll;
+                    pending.retain_mut(|(position, request)| {
+                        let Poll::Ready(result) = request.as_mut().poll(cx) else {
+                            return *position < winner;
+                        };
+                        if *position < winner && matches!(result, Ok((_, true))) {
+                            winner = *position;
+                            last = Some(result);
+                        } else if winner.0 == usize::MAX {
+                            last = Some(result);
+                        }
+                        false
+                    });
+                    if pending
+                        .first()
+                        .is_none_or(|((rank, _), _)| *rank >= winner.0)
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            } else {
+                for &i in order.iter() {
+                    if !eligible(i) {
+                        continue;
+                    }
+                    last = Some(exchange(&plan.clients[i].server, None).await);
+                    if matches!(last, Some(Ok((_, true)))) {
+                        break;
+                    }
+                }
+            }
+            let Some(result) = last else { return empty() };
+            result?.0
+        } else {
+            exchange(&target, None).await?.0
+        };
         // rewrite_ttl covers the hosts, local and fakeip answers as well,
         // which never reach the wire; running it a second time over an answer
         // the wire path already rewrote leaves that one unchanged
@@ -730,8 +941,9 @@ impl DnsService {
         query: &[u8],
         allow_fakeip: bool,
         skip_cache_read: bool,
-        target: Arc<ServerConfig>,
+        target: &Arc<ServerConfig>,
         opts: &WalkOptions,
+        parallel: Option<&OnceLock<Arc<[u8]>>>,
     ) -> std::io::Result<(Vec<u8>, Instant)> {
         // the hosts and local transports answer without touching the wire
         match target.kind {
@@ -750,14 +962,12 @@ impl DnsService {
                     .map_err(std::io::Error::other)?;
                 return codec::set_id(&raw, info.id).map(|raw| (raw, Instant::now()));
             }
-            Kind::Local | Kind::Dhcp | Kind::Resolved => {
-                if mdns::is_local_domain(&info.name)
-                    && let Some(mdns_result) = self.local_zone_mdns(query).await
-                {
-                    let raw = mdns_result?;
+            Kind::Local => {
+                if mdns::is_local_domain(&info.name) {
+                    let raw = Self::local_zone_mdns(query).await?;
                     return codec::set_id(&raw, info.id).map(|raw| (raw, Instant::now()));
                 }
-                let addrs = match self.neighbor_lookup(&target, &info.name) {
+                let addrs = match self.neighbor_lookup(target, &info.name) {
                     Some(addresses) => addresses,
                     None => system_lookup(&info.name).await,
                 };
@@ -773,8 +983,21 @@ impl DnsService {
             _ => {}
         }
 
-        // the group sits under the cache: only the answer it returns is cached
-        if let Some(group) = target.group.clone() {
+        let prepared;
+        let client_subnet = target
+            .policy
+            .as_ref()
+            .and_then(|p| p.client_subnet)
+            .or(opts.client_subnet)
+            .or(self.client_subnet);
+        let query = if let Some((subnet, bits)) = client_subnet {
+            prepared = codec::set_client_subnet(query_msg, subnet, bits)?;
+            &prepared[..]
+        } else {
+            query
+        };
+
+        if let Some(group) = &target.group {
             let service: Arc<DnsService> = Arc::clone(self);
             let members: Arc<dyn group::Members> = service;
             let raw = group.exchange(members, query).await?;
@@ -782,51 +1005,40 @@ impl DnsService {
         }
 
         if target.is_fakeip() {
-            let store = target
-                .store
-                .clone()
-                .ok_or_else(|| std::io::Error::other("dns: fakeip server without store"))?;
-            let raw = self.fakeip_answer(query_msg, info, &store, opts.rewrite_ttl)?;
+            if !allow_fakeip {
+                return Err(std::io::Error::other("dns: no real resolver configured"));
+            }
+            let raw = self.fakeip_answer(query_msg, info, target, opts.rewrite_ttl)?;
             return Ok((raw, Instant::now()));
         }
 
-        let use_cache = !self.disable_cache && !opts.disable_cache;
+        let use_cache = !self.disable_cache
+            && !opts.disable_cache
+            && !target.policy.as_ref().is_some_and(|p| p.disable_cache);
         let key = CacheKey {
             tag: target.tag.clone().into(),
             name: info.name.clone().into(),
             qtype: u16::from(info.qtype),
         };
-        let optimistic = if self.optimistic_timeout.is_some() && use_cache {
-            self.optimistic_timeout
-        } else {
-            None
-        };
-
         if use_cache && !skip_cache_read {
             let now = std::time::Instant::now();
             let hit = {
                 let mut cache = self.cache.write().expect("dns cache");
-                cache.get(&key, now)
+                cache.get(&key, now).or_else(|| {
+                    let stale_for = target.policy.as_ref()?.stale_for?;
+                    let (raw, received) = cache.get_stale_fallback(&key, now, stale_for)?;
+                    Some((CacheHit::Stale(raw), received))
+                })
             };
-            match hit {
-                Some((CacheHit::Fresh(raw), received)) => {
-                    let raw = if self.fastest_ip.enabled {
-                        self.apply_fastest_ip(&raw, &info.name, now).await
-                    } else {
-                        raw.to_vec()
-                    };
-                    return codec::set_id(&raw, info.id).map(|raw| (raw, received));
-                }
-                Some((CacheHit::Stale(raw), received)) => {
-                    self.spawn_refresh(meta.clone(), query.to_vec(), allow_fakeip, key.clone());
-                    let raw = if self.fastest_ip.enabled {
-                        self.apply_fastest_ip(&raw, &info.name, now).await
-                    } else {
-                        raw.to_vec()
-                    };
-                    return codec::set_id(&raw, info.id).map(|raw| (raw, received));
-                }
-                None => {}
+            if let Some((hit, received)) = hit {
+                let raw = match hit {
+                    CacheHit::Fresh(raw) => raw,
+                    CacheHit::Stale(raw) => {
+                        self.spawn_refresh(meta.clone(), query.to_vec(), allow_fakeip, key);
+                        raw
+                    }
+                };
+                return codec::set_id(&raw, info.id).map(|raw| (raw, received));
             }
         }
 
@@ -836,13 +1048,26 @@ impl DnsService {
             match inflight.get(&key).and_then(Weak::upgrade) {
                 Some(lock) => lock,
                 None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    let lock = Arc::new(InflightQuery::new(None));
                     inflight.insert(key.clone(), Arc::downgrade(&lock));
                     lock
                 }
             }
         };
-        let _guard = lock.lock().await;
+        let mut guard = lock.lock_owned().await;
+        // Xray coalesces lookups even with disableCache. Compare all wire
+        // options except the ID so different EDNS subnets stay isolated.
+        let uncached = !use_cache && target.policy.is_some() && opts.rewrite_ttl.is_none();
+        if (use_cache || uncached)
+            && let Some(shared) = guard.as_ref()
+            && shared.query.as_deref() == uncached.then_some(&query[2..])
+        {
+            let (raw, received) = shared
+                .result
+                .as_ref()
+                .map_err(|error| std::io::Error::new(error.kind(), Arc::clone(error)))?;
+            return codec::set_id(raw, info.id).map(|raw| (raw, *received));
+        }
         if use_cache && !skip_cache_read {
             let now = std::time::Instant::now();
             let hit = {
@@ -850,16 +1075,75 @@ impl DnsService {
                 cache.get(&key, now)
             };
             if let Some((CacheHit::Fresh(raw), received)) = hit {
-                let raw = if self.fastest_ip.enabled {
-                    self.apply_fastest_ip(&raw, &info.name, now).await
-                } else {
-                    raw.to_vec()
-                };
                 return codec::set_id(&raw, info.id).map(|raw| (raw, received));
             }
         }
 
-        let response = match self.exchange_remote(&target, query).await {
+        let mut complete =
+            move |service: &Self,
+                  key: &CacheKey,
+                  query: &[u8],
+                  result: std::io::Result<(Arc<[u8]>, Instant)>| {
+                // Detach before waking waiters. A new lookup must be able to retry.
+                if guard.is_none()
+                    && (uncached || (use_cache && result.is_err()))
+                    && let Some(lock) = service.inflight.lock().expect("dns inflight").remove(key)
+                    && lock.strong_count() > 1
+                {
+                    let shared = result.map_err(Arc::new);
+                    *guard = Some(InflightResult {
+                        query: uncached.then(|| query[2..].into()),
+                        result: shared.clone(),
+                    });
+                    return shared.map_err(|error| std::io::Error::new(error.kind(), error));
+                }
+                result
+            };
+        // Keep only a real cache miss alive after a parallel winner. Move
+        // the lock with it so concurrent callers reuse the late answer.
+        let (raw, received) = if use_cache
+            && let Some(shared) = parallel
+            && let Ok(permit) = PARALLEL_FILLS.try_acquire()
+        {
+            let service = Arc::clone(self);
+            let target = Arc::clone(target);
+            let query = if client_subnet.is_some() {
+                Arc::from(query)
+            } else {
+                Arc::clone(shared.get_or_init(|| Arc::from(query)))
+            };
+            let ttl = opts.rewrite_ttl;
+            tokio::spawn(async move {
+                let _hold = permit;
+                // Include endpoint resolution in Xray's background deadline.
+                let result = tokio::time::timeout(
+                    target.timeout.saturating_mul(2),
+                    service.fetch_answer(&target, &query, &key, true, ttl),
+                )
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+                complete(&service, &key, &query, result)
+            })
+            .await
+            .map_err(std::io::Error::other)??
+        } else {
+            let result = self
+                .fetch_answer(target, query, &key, use_cache, opts.rewrite_ttl)
+                .await;
+            complete(self, &key, query, result)?
+        };
+        codec::set_id(&raw, info.id).map(|raw| (raw, received))
+    }
+
+    async fn fetch_answer(
+        self: &Arc<Self>,
+        target: &ServerConfig,
+        query: &[u8],
+        key: &CacheKey,
+        use_cache: bool,
+        rewrite_ttl: Option<u32>,
+    ) -> std::io::Result<(Arc<[u8]>, Instant)> {
+        let response = match self.exchange_remote(target, query).await {
             Ok(resp) => {
                 if self.serve_stale
                     && use_cache
@@ -869,19 +1153,14 @@ impl DnsService {
                     let now = Instant::now();
                     let stale_hit = {
                         let mut cache = self.cache.write().expect("dns cache");
-                        cache.get_stale_fallback(&key, now, self.serve_stale_duration)
+                        cache.get_stale_fallback(key, now, self.serve_stale_duration)
                     };
                     if let Some((stale_raw, rec)) = stale_hit {
                         crate::logging::debug(format_args!(
                             "dns: upstream {} returned SERVFAIL, returning stale cached response",
                             target.tag
                         ));
-                        let stale_raw = if self.fastest_ip.enabled {
-                            self.apply_fastest_ip(&stale_raw, &info.name, now).await
-                        } else {
-                            stale_raw.to_vec()
-                        };
-                        return codec::set_id(&stale_raw, info.id).map(|raw| (raw, rec));
+                        return Ok((stale_raw, rec));
                     }
                 }
                 resp
@@ -891,33 +1170,21 @@ impl DnsService {
                     let now = Instant::now();
                     let stale_hit = {
                         let mut cache = self.cache.write().expect("dns cache");
-                        cache.get_stale_fallback(&key, now, self.serve_stale_duration)
+                        cache.get_stale_fallback(key, now, self.serve_stale_duration)
                     };
                     if let Some((stale_raw, rec)) = stale_hit {
                         crate::logging::debug(format_args!(
                             "dns: upstream {} failed ({e}), returning stale cached response",
                             target.tag
                         ));
-                        let stale_raw = if self.fastest_ip.enabled {
-                            self.apply_fastest_ip(&stale_raw, &info.name, now).await
-                        } else {
-                            stale_raw.to_vec()
-                        };
-                        return codec::set_id(&stale_raw, info.id).map(|raw| (raw, rec));
+                        return Ok((stale_raw, rec));
                     }
                 }
                 return Err(e);
             }
         };
 
-        let now = Instant::now();
-        let response = if self.fastest_ip.enabled {
-            self.apply_fastest_ip(&response, &info.name, now).await
-        } else {
-            response
-        };
-
-        let rewritten: Arc<[u8]> = match opts.rewrite_ttl {
+        let rewritten: Arc<[u8]> = match rewrite_ttl {
             Some(ttl) => codec::rewrite_ttl(&response, ttl)?.into(),
             None => response.into(),
         };
@@ -944,40 +1211,11 @@ impl DnsService {
                     key.clone(),
                     Arc::clone(&rewritten),
                     &meta_for_insert,
-                    optimistic,
+                    self.optimistic_timeout,
                 );
             }
         }
-        codec::set_id(&rewritten, info.id).map(|raw| (raw, received))
-    }
-
-    async fn apply_fastest_ip(&self, raw: &[u8], name: &str, now: Instant) -> Vec<u8> {
-        let Ok(ips) = codec::answer_ips(raw) else {
-            return raw.to_vec();
-        };
-        if ips.len() <= 1 {
-            return raw.to_vec();
-        }
-        let winner = match self.fastest_ip_cache.get(name, &ips, now) {
-            Some(cached) => Some(cached),
-            None => {
-                if let Some(best) =
-                    fastest_ip::find_fastest_ip(&ips, self.fastest_ip.port, self.fastest_ip.timeout)
-                        .await
-                {
-                    self.fastest_ip_cache.put(name.to_string(), best, now);
-                    Some(best)
-                } else {
-                    None
-                }
-            }
-        };
-        match winner {
-            Some(w) => {
-                codec::reorder_answers_by_fastest_ip(raw, w).unwrap_or_else(|_| raw.to_vec())
-            }
-            None => raw.to_vec(),
-        }
+        Ok((rewritten, received))
     }
 
     fn spawn_refresh(
@@ -1017,9 +1255,29 @@ impl DnsService {
                 service: Arc::clone(&service),
                 key,
             };
-            let _ = service
-                .exchange_inner(&meta, &query, allow_fakeip, true)
-                .await;
+            if let Some(target) = service.servers.get(_clear.key.tag.as_ref())
+                && target.policy.is_some()
+            {
+                if let Ok((msg, info)) = codec::parse_query(&query) {
+                    let _ = service
+                        .exchange_answer(
+                            &msg,
+                            &info,
+                            &meta,
+                            &query,
+                            allow_fakeip,
+                            true,
+                            target,
+                            &WalkOptions::default(),
+                            None,
+                        )
+                        .await;
+                }
+            } else {
+                let _ = service
+                    .exchange_inner(&meta, &query, allow_fakeip, true)
+                    .await;
+            }
         });
     }
 
@@ -1027,7 +1285,7 @@ impl DnsService {
         &self,
         query_msg: &hickory_proto::op::Message,
         info: &QueryInfo,
-        store: &FakeIpStore,
+        target: &ServerConfig,
         rewrite_ttl: Option<u32>,
     ) -> std::io::Result<Vec<u8>> {
         let v6 = match info.qtype {
@@ -1039,15 +1297,28 @@ impl DnsService {
                 ));
             }
         };
-        if v6 && !store.has_v6() {
-            return codec::empty_success(query_msg).map_err(std::io::Error::other);
-        }
-        if !v6 && !store.has_v4() {
-            return codec::empty_success(query_msg).map_err(std::io::Error::other);
-        }
-        let addr = store.create(&info.name, v6)?;
+        let stores = if let Some(store) = &target.store {
+            std::slice::from_ref(store)
+        } else {
+            &self.fake_stores[..]
+        };
+        let mut matching = stores
+            .iter()
+            .filter(|s| if v6 { s.has_v6() } else { s.has_v4() });
+        let Some(first) = matching.next() else {
+            return codec::empty_success(query_msg);
+        };
+        let addr = first.create(&info.name, v6)?;
         let ttl = rewrite_ttl.unwrap_or(codec::DEFAULT_TTL);
-        codec::synth_address(query_msg, addr, ttl).map_err(std::io::Error::other)
+        if let Some(second) = matching.next() {
+            let mut addrs = vec![addr, second.create(&info.name, v6)?];
+            for store in matching {
+                addrs.push(store.create(&info.name, v6)?);
+            }
+            codec::synth_addresses(query_msg, &addrs, ttl)
+        } else {
+            codec::synth_address(query_msg, addr, ttl)
+        }
     }
 
     async fn exchange_remote(
@@ -1055,49 +1326,13 @@ impl DnsService {
         cfg: &ServerConfig,
         query: &[u8],
     ) -> std::io::Result<Vec<u8>> {
-        if cfg.kind == Kind::Mdns {
-            // no address to resolve: the query goes to the multicast group
-            return self.mdns_exchange(cfg, query).await;
-        }
         let addr = self.resolve_server_addr(cfg, 0).await?;
-        // reference `prepareExchangeMessage`: `client_subnet` rides along on
-        // every query we send upstream
-        let query = match self.client_subnet {
-            Some((subnet, bits)) => codec::set_client_subnet(query, subnet, bits),
-            None => query.to_vec(),
-        };
-        let raw = transport::exchange(cfg, addr, &query, &self.dialer()).await?;
-        Ok(raw)
+        transport::exchange(cfg, addr, query, &self.dialer(cfg)).await
     }
 
-    /// The mDNS lookup behind a `mdns` server. The reference waits one second
-    /// unless the caller gave it a longer deadline, so a plain `timeout` is the
-    /// ceiling here too.
-    async fn mdns_exchange(&self, cfg: &ServerConfig, query: &[u8]) -> std::io::Result<Vec<u8>> {
-        let ifaces = mdns::interfaces(&cfg.mdns_interfaces)?;
-        mdns::exchange(query, &ifaces, cfg.timeout.min(MDNS_TIMEOUT)).await
-    }
-
-    /// The mDNS lookup behind a `local` server, which the reference gives to the
-    /// LAN for every name in an mDNS zone (`local.ExchangeAsync`): the `mdns`
-    /// transport when one is configured, the multicast group otherwise.
-    async fn local_zone_mdns(&self, query: &[u8]) -> Option<std::io::Result<Vec<u8>>> {
-        let cfg = self
-            .servers
-            .values()
-            .find(|cfg| cfg.kind == Kind::Mdns)
-            .cloned();
-        let (interfaces, timeout) = match &cfg {
-            Some(cfg) => (cfg.mdns_interfaces.clone(), cfg.timeout),
-            None => (Vec::new(), transport::DEFAULT_DNS_TIMEOUT),
-        };
-        Some(
-            async move {
-                let ifaces = mdns::interfaces(&interfaces)?;
-                mdns::exchange(query, &ifaces, timeout.min(MDNS_TIMEOUT)).await
-            }
-            .await,
-        )
+    async fn local_zone_mdns(query: &[u8]) -> std::io::Result<Vec<u8>> {
+        let ifaces = mdns::interfaces()?;
+        mdns::exchange(query, &ifaces, MDNS_TIMEOUT).await
     }
 
     /// Resolve the transport's own address (domain servers via
@@ -1112,10 +1347,6 @@ impl DnsService {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<SocketAddr>> + Send + 'a>>
     {
         Box::pin(async move {
-            if cfg.kind == Kind::Tailscale {
-                // This transport addresses an endpoint, never a network host.
-                return Ok(SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 0));
-            }
             if let Some(ip) = transport::is_ip_literal(&cfg.server) {
                 return Ok(SocketAddr::new(ip, cfg.port));
             }
@@ -1266,17 +1497,19 @@ impl DnsService {
             .servers
             .get(tag)
             .ok_or_else(|| std::io::Error::other(format!("DNS server not found: {tag}")))?;
+        if cfg.is_fakeip() {
+            let (msg, info) = codec::parse_query(query)?;
+            return self.fakeip_answer(&msg, &info, cfg, None);
+        }
         if let Some(group) = cfg.group.clone() {
             let service: Arc<DnsService> = Arc::clone(self);
             let members: Arc<dyn group::Members> = service;
             return group.exchange(members, query).await;
         }
-        if matches!(cfg.kind, Kind::Local | Kind::Dhcp | Kind::Resolved) {
+        if cfg.kind == Kind::Local {
             let (query_msg, info) = codec::parse_query(query)?;
-            if mdns::is_local_domain(&info.name)
-                && let Some(mdns_result) = self.local_zone_mdns(query).await
-            {
-                return mdns_result;
+            if mdns::is_local_domain(&info.name) {
+                return Self::local_zone_mdns(query).await;
             }
             let addrs = match self.neighbor_lookup(cfg, &info.name) {
                 Some(addresses) => addresses,
@@ -1305,7 +1538,7 @@ impl DnsService {
             }
             return Ok(Vec::new());
         }
-        if matches!(resolver.kind, Kind::Local | Kind::Dhcp | Kind::Resolved) {
+        if resolver.kind == Kind::Local {
             let addrs = match self.neighbor_lookup(resolver, host) {
                 Some(addresses) => addresses,
                 None => system_lookup(host).await,
@@ -1325,7 +1558,8 @@ impl DnsService {
             handles.push(tokio::spawn(async move {
                 let query = codec::build_query(rand_id(), &host, qtype)?;
                 let addr = this.resolve_server_addr(&resolver, depth).await?;
-                let raw = transport::exchange(&resolver, addr, &query, &this.dialer()).await?;
+                let raw =
+                    transport::exchange(&resolver, addr, &query, &this.dialer(&resolver)).await?;
                 codec::answer_ips(&raw)
             }));
         }

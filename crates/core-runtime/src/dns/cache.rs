@@ -99,7 +99,7 @@ impl Cache {
         let entry = self.entries.get(key)?;
         let received = entry.inserted;
         let age = now.duration_since(entry.inserted);
-        if age <= entry.ttl + max_stale {
+        if age <= entry.ttl.saturating_add(max_stale) {
             Some((Arc::clone(&entry.raw), received))
         } else {
             None
@@ -129,11 +129,11 @@ impl Cache {
     }
 
     /// Copy non-expired (or optimistically servable) entries into `target`.
-    pub fn copy_valid_into(&self, target: &mut Cache, now: Instant) {
+    pub fn copy_valid_into(&self, target: &mut Cache, now: Instant, keep: impl Fn(&str) -> bool) {
         for (k, v) in self.entries.iter() {
             let is_fresh = now.duration_since(v.inserted) < v.ttl;
             let is_optimistic = v.optimistic_until.is_some_and(|until| now < until);
-            if is_fresh || is_optimistic {
+            if (is_fresh || is_optimistic) && keep(&k.tag) {
                 target.entries.put(
                     k.clone(),
                     CacheEntry {
