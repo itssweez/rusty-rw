@@ -1,8 +1,7 @@
 use std::io;
 
-use tokio::net::TcpStream;
-
-use crate::inbound::Target;
+use crate::inbound::{AnyStream, Target};
+use crate::route::{TrackedDial, UdpDial};
 
 /// direct outbound: dial the target from the local host with the dialer
 /// options the reference's `AbstractDialerOptions` carries (`routing_mark`,
@@ -24,28 +23,42 @@ impl Direct {
             .map_err(|err| anyhow::anyhow!("{at}: {err}"))
     }
 
-    pub async fn connect(&self, target: &Target) -> io::Result<TcpStream> {
-        let dial = &self.dial;
-        match target {
-            Target::Ip(addr) => crate::outbound::dial::connect_tcp_addr(*addr, dial).await,
-            Target::Domain(host, port) => {
-                crate::outbound::dial::connect_tcp(host, *port, dial).await
+    pub(crate) async fn connect(
+        &self,
+        target: &Target,
+        tracked: Option<TrackedDial<'_>>,
+    ) -> io::Result<AnyStream> {
+        let stream: AnyStream = if let Some(hop) = &self.dial.hop {
+            match target {
+                Target::Domain(host, port) => {
+                    hop.connect(&self.dial.proxy_target(host, *port).await?, tracked)
+                        .await?
+                }
+                Target::Ip(_) => hop.connect(target, tracked).await?,
             }
-        }
+        } else {
+            let tcp = match target {
+                Target::Domain(host, port) => {
+                    super::dial::connect_tcp(host, *port, &self.dial).await?
+                }
+                Target::Ip(addr) => super::dial::connect_tcp_addr(*addr, &self.dial).await?,
+            };
+            if let Some((ctx, info)) = tracked
+                && (matches!(target, Target::Domain(..))
+                    || matches!(ctx.destination, Target::Domain(..)))
+            {
+                info.peer = tcp.peer_addr().ok();
+            }
+            Box::new(tcp)
+        };
+        self.dial.frame_tcp(stream).await
     }
 
-    pub async fn connect_udp(&self, target: &Target) -> io::Result<tokio::net::UdpSocket> {
-        let dial = &self.dial;
-        let addr = match target {
-            Target::Ip(addr) => *addr,
-            Target::Domain(host, port) => {
-                let addrs = crate::outbound::dial::resolve(host, *port).await?;
-                match addrs.into_iter().next() {
-                    Some(addr) => addr,
-                    None => return Err(io::Error::other(format!("no address for {host}"))),
-                }
-            }
-        };
-        crate::outbound::dial::connect_udp(addr, dial).await
+    pub(crate) async fn connect_udp(
+        &self,
+        target: &Target,
+        inbound: Option<&str>,
+    ) -> io::Result<UdpDial> {
+        self.dial.connect_udp_flow(target, inbound).await
     }
 }
