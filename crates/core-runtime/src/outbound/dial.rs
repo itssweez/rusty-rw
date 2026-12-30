@@ -15,7 +15,7 @@
 //! * `inet4_bind_address` / `inet6_bind_address` bind before connecting.
 //! * `bind_address_no_port` (IP_BIND_ADDRESS_NO_PORT) — Linux only.
 //! * `disable_tcp_keep_alive`, `tcp_keep_alive`, `tcp_keep_alive_interval`.
-//! * `tcp_fast_open` (TCP_FASTOPEN with the queue size the reference uses).
+//! * `tcp_fast_open` (listener queue size, TCP_FASTOPEN_CONNECT on Linux clients).
 //! * `udp_fragment` is a *negative* default: without it the reference asks the
 //!   kernel not to fragment (`IP_PMTUDISC_DONT`), so a plain config gets that.
 //! * `connect_timeout` wraps the connect, `C.TCPConnectTimeout` by default.
@@ -33,6 +33,10 @@ use std::time::Duration;
 
 use tokio::net::{TcpStream, UdpSocket};
 
+use crate::inbound::{AnyStream, Target};
+use crate::route::UdpDial;
+use crate::tls_client::TlsOptions;
+
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 
@@ -46,14 +50,79 @@ const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
 const KEEP_ALIVE_IDLE: Duration = Duration::from_secs(15);
 #[cfg_attr(not(unix), allow(dead_code))]
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
-/// The queue length the reference asks TCP_FASTOPEN for.
-#[cfg(unix)]
-const FAST_OPEN_QUEUE: libc::c_int = 256;
 /// `TCP_MPTCP_ENABLED`, Linux only (mptcp.h).
 #[cfg(target_os = "linux")]
 const TCP_MPTCP_ENABLED: libc::c_int = 42;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct HappyEyeballs {
+    #[serde(rename = "prioritizeIPv6")]
+    prioritize_ipv6: bool,
+    interleave: u32,
+    try_delay_ms: u64,
+    max_concurrent_try: u32,
+}
+
+impl Default for HappyEyeballs {
+    fn default() -> Self {
+        Self {
+            prioritize_ipv6: false,
+            interleave: 1,
+            try_delay_ms: 0,
+            max_concurrent_try: 4,
+        }
+    }
+}
+
+impl HappyEyeballs {
+    fn order(self, addrs: &[SocketAddr]) -> impl Iterator<Item = SocketAddr> {
+        let mut v4 = addrs.iter().copied().filter(SocketAddr::is_ipv4);
+        let mut v6 = addrs.iter().copied().filter(SocketAddr::is_ipv6);
+        let mut next_v6 = self.prioritize_ipv6;
+        let mut count = 0;
+        std::iter::from_fn(move || {
+            let addr = if next_v6 {
+                v6.next().or_else(|| v4.next())
+            } else {
+                v4.next().or_else(|| v6.next())
+            };
+            count += 1;
+            if count == self.interleave {
+                next_v6 = !next_v6;
+                count = 0;
+            }
+            addr
+        })
+    }
+
+    async fn race<F, T>(self, addrs: &[SocketAddr], dial: impl Fn(SocketAddr) -> F) -> io::Result<T>
+    where
+        F: Future<Output = io::Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let mut pending = tokio::task::JoinSet::new();
+        let mut addresses = self.order(addrs).peekable();
+        let delay = Duration::from_millis(self.try_delay_ms);
+        loop {
+            if let Some(addr) = addresses.next() {
+                pending.spawn(dial(addr));
+            }
+            // Start the next attempt immediately on failure. Dropping the set cancels losers.
+            tokio::select! {
+                result = pending.join_next() => match result.unwrap()? {
+                    Ok(stream) => return Ok(stream),
+                    Err(err) if pending.is_empty() && addresses.peek().is_none() => return Err(err),
+                    Err(_) => {}
+                },
+                _ = tokio::time::sleep(delay),
+                    if addresses.peek().is_some() && pending.len() < self.max_concurrent_try as usize => {}
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DialOptions {
     pub bind_interface: Option<String>,
     pub routing_mark: Option<u32>,
@@ -65,15 +134,16 @@ pub struct DialOptions {
     pub tcp_keep_alive: Option<Duration>,
     pub tcp_keep_alive_interval: Option<Duration>,
     pub udp_fragment: bool,
-    pub tcp_fast_open: bool,
+    pub tcp_fast_open: Option<i32>,
+    pub(crate) source_prefix: Option<crate::dns::transport::IpPrefix>,
+    pub(crate) happy_eyeballs: Option<HappyEyeballs>,
+    pub tcp_mss: Option<u16>,
+    pub tcp_congestion: Option<std::sync::Arc<str>>,
+    pub tcp_window_clamp: i32,
+    pub tcp_user_timeout: i32,
     pub connect_timeout: Option<Duration>,
     /// `tcp_multi_path`: Linux MPTCP, one setsockopt before the connect.
     pub tcp_multi_path: bool,
-    /// `netns`: a network namespace tag, name or path to dial inside (Linux).
-    pub netns: Option<String>,
-    /// `protect_path`: a unix socket whose helper takes the socket's file
-    /// descriptor, which is how a client stays out of the VPN it serves.
-    pub protect_path: Option<String>,
     /// `domain_strategy` (deprecated in the reference, still honoured): the
     /// strategy for resolving this outbound's server address, which also says
     /// which address family is tried first.
@@ -83,6 +153,8 @@ pub struct DialOptions {
     pub fallback_delay: Option<Duration>,
     /// Detour outbound tag to route or dial through.
     pub detour: Option<String>,
+    pub(crate) hop: Option<crate::route::ProxyHop>,
+    pub(crate) tcp_mask: Option<std::sync::Arc<crate::finalmask::TcpMask>>,
     /// The reference dials a resolved name in parallel unless something makes
     /// its own serial dialer necessary: `dialOptions.Detour == "" &&
     /// !options.TCPFastOpen`.
@@ -128,6 +200,15 @@ impl DialOptions {
                 .unwrap_or(false)
         };
 
+        let tcp_int = |key: &str| -> anyhow::Result<i32> {
+            match obj.get(key) {
+                None => Ok(0),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| anyhow::anyhow!("{key}: invalid TCP option")),
+            }
+        };
         let bind_interface = obj
             .get("bind_interface")
             .and_then(serde_json::Value::as_str)
@@ -150,6 +231,15 @@ impl DialOptions {
                 Some(mark)
             }
         };
+        let tcp_fast_open = match obj.get("tcp_fast_open") {
+            Some(serde_json::Value::Bool(true)) => Some(256),
+            Some(v) if v.is_number() => Some(
+                v.as_i64()
+                    .and_then(|n| i32::try_from(n.max(0)).ok())
+                    .ok_or_else(|| anyhow::anyhow!("tcp_fast_open: invalid queue length"))?,
+            ),
+            _ => None,
+        };
         let bind_address_no_port = flag("bind_address_no_port");
         if bind_address_no_port && !cfg!(target_os = "linux") {
             anyhow::bail!("`bind_address_no_port` is only supported on Linux");
@@ -165,26 +255,37 @@ impl DialOptions {
             tcp_keep_alive: seconds("tcp_keep_alive")?,
             tcp_keep_alive_interval: seconds("tcp_keep_alive_interval")?,
             udp_fragment: flag("udp_fragment"),
-            tcp_fast_open: flag("tcp_fast_open"),
+            tcp_fast_open,
+            source_prefix: None,
+            happy_eyeballs: obj
+                .get("happy_eyeballs")
+                .map(<HappyEyeballs as serde::Deserialize>::deserialize)
+                .transpose()?
+                .filter(|h| h.try_delay_ms > 0 && h.max_concurrent_try > 0),
+            tcp_mss: match obj.get("tcp_mss").filter(|v| !v.is_null()) {
+                None => None,
+                Some(value) => match value.as_u64() {
+                    Some(mss @ 536..=65535) => Some(mss as u16),
+                    _ => anyhow::bail!("tcp_mss must be between 536 and 65535"),
+                },
+            },
+            tcp_congestion: obj
+                .get("tcp_congestion")
+                .and_then(|v| v.as_str())
+                .map(Into::into),
+            tcp_window_clamp: tcp_int("tcp_window_clamp")?,
+            tcp_user_timeout: tcp_int("tcp_user_timeout")?,
             connect_timeout: seconds("connect_timeout")?,
             tcp_multi_path: flag("tcp_multi_path"),
-            netns: obj
-                .get("netns")
-                .and_then(serde_json::Value::as_str)
-                .filter(|ns| !ns.is_empty())
-                .map(str::to_string),
-            protect_path: obj
-                .get("protect_path")
-                .and_then(serde_json::Value::as_str)
-                .filter(|path| !path.is_empty())
-                .map(str::to_string),
             domain_strategy: match obj.get("domain_strategy") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(value) => {
                     let raw = value
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("domain_strategy: must be a string"))?;
-                    if raw.is_empty() || raw == "as_is" {
+                    if raw == "resolve_ip" {
+                        Some(crate::dns::Strategy::AsIs)
+                    } else if raw.is_empty() || raw == "as_is" {
                         None
                     } else {
                         Some(crate::dns::Strategy::parse(raw)?)
@@ -197,13 +298,107 @@ impl DialOptions {
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            hop: None,
+            tcp_mask: crate::finalmask::TcpMask::parse(obj.get("tcp_mask"))?,
             parallel: obj
                 .get("detour")
                 .and_then(serde_json::Value::as_str)
                 .map(str::is_empty)
                 .unwrap_or(true)
-                && !flag("tcp_fast_open"),
+                && tcp_fast_open.unwrap_or_default() == 0,
         })
+    }
+
+    pub(crate) async fn proxy_target(&self, host: &str, port: u16) -> io::Result<Target> {
+        if self.domain_strategy.is_some() {
+            return self.resolve_first(host, port).await.map(Target::Ip);
+        }
+        if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
+            return Ok(Target::Ip(SocketAddr::new(ip, port)));
+        }
+        Ok(Target::Domain(host.to_owned(), port))
+    }
+
+    pub(super) async fn resolve_first(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
+        if let Some(ip) = crate::dns::transport::is_ip_literal(host) {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        resolve_with(host, port, self.domain_strategy)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other(format!("no address for {host}")))
+    }
+
+    pub(super) async fn connect_datagram(&self, target: &Target) -> io::Result<UdpSocket> {
+        self.connect_udp_flow(target, None).await?.into_socket()
+    }
+
+    pub(super) async fn connect_udp_flow(
+        &self,
+        target: &Target,
+        inbound: Option<&str>,
+    ) -> io::Result<UdpDial> {
+        if let Some(hop) = &self.hop {
+            if let Target::Domain(host, port) = target
+                && self.domain_strategy.is_some()
+            {
+                return hop
+                    .connect_udp_flow(&self.proxy_target(host, *port).await?, inbound)
+                    .await;
+            }
+            return hop.connect_udp_flow(target, inbound).await;
+        }
+        let addr = match target {
+            Target::Ip(addr) => *addr,
+            Target::Domain(host, port) => self.resolve_first(host, *port).await?,
+        };
+        connect_udp(addr, self).await.map(UdpDial::Socket)
+    }
+
+    pub(super) async fn frame_tcp(&self, stream: AnyStream) -> io::Result<AnyStream> {
+        match self.tcp_mask.as_deref() {
+            Some(mask) => mask.wrap(stream, false).await,
+            None => Ok(stream),
+        }
+    }
+
+    pub(super) async fn connect_stream(
+        &self,
+        host: &str,
+        port: u16,
+        tls: Option<&TlsOptions>,
+        alpn: &[&[u8]],
+    ) -> io::Result<AnyStream> {
+        let dial = || async {
+            if self.hop.is_some() || self.tcp_mask.is_some() {
+                let stream = if let Some(hop) = &self.hop {
+                    hop.connect(&self.proxy_target(host, port).await?, None)
+                        .await?
+                } else {
+                    Box::new(connect_tcp(host, port, self).await?) as AnyStream
+                };
+                let stream = self.frame_tcp(stream).await?;
+                return match tls {
+                    Some(tls) => tls.establish(stream, alpn).await,
+                    None => Ok(stream),
+                };
+            }
+            let tcp = connect_tcp(host, port, self).await?;
+            match tls {
+                Some(tls) => tls.wrap_with_defaults(tcp, alpn).await,
+                None => Ok(Box::new(tcp) as AnyStream),
+            }
+        };
+        match (dial().await, tls) {
+            (Err(e), Some(tls))
+                if crate::tls_client::is_tls13_unsupported(&e) && tls.reality().is_none() =>
+            {
+                tls.mark_tls12(host, port);
+                dial().await
+            }
+            (result, _) => result,
+        }
     }
 
     pub fn connect_timeout(&self) -> Duration {
@@ -242,18 +437,23 @@ impl DialOptions {
             && self.tcp_keep_alive.is_none()
             && self.tcp_keep_alive_interval.is_none()
             && !self.udp_fragment
-            && !self.tcp_fast_open
+            && self.tcp_mss.is_none()
+            && self.tcp_congestion.is_none()
+            && self.tcp_window_clamp == 0
+            && self.tcp_user_timeout == 0
+            && self.tcp_fast_open.is_none()
+            && self.source_prefix.is_none()
             && !self.tcp_multi_path
-            && self.netns.is_none()
-            && self.protect_path.is_none()
             && self.domain_strategy.is_none()
             && self.fallback_delay.is_none()
             && self.connect_timeout.is_none()
     }
 
     /// The local address to bind before connecting, for this socket's family.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    fn bind_address(&self, addr: &SocketAddr) -> Option<SocketAddr> {
+    pub(super) fn bind_address(&self, addr: &SocketAddr) -> Option<SocketAddr> {
+        if let Some(source) = self.source_prefix {
+            return Some(SocketAddr::new(source.random_addr(), 0));
+        }
         let ip = match addr {
             SocketAddr::V4(_) => self.inet4_bind_address,
             SocketAddr::V6(_) => self.inet6_bind_address,
@@ -267,7 +467,7 @@ impl DialOptions {
 
     #[cfg(unix)]
     /// Everything that has to be set before the socket connects.
-    fn apply(&self, fd: RawFd, addr: &SocketAddr, udp: bool) -> io::Result<()> {
+    pub(crate) fn apply(&self, fd: RawFd, addr: &SocketAddr, udp: bool) -> io::Result<()> {
         let is_loopback = addr.ip().is_loopback();
         if self.reuse_addr {
             set_bool(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR)?;
@@ -335,8 +535,30 @@ impl DialOptions {
                     )?;
                 }
             }
-            if self.tcp_fast_open {
-                set_int(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, FAST_OPEN_QUEUE)?;
+            if let Some(mss) = self.tcp_mss {
+                set_int(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, i32::from(mss))?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if let Some(name) = &self.tcp_congestion {
+                    set_bytes(fd, libc::IPPROTO_TCP, libc::TCP_CONGESTION, name.as_bytes())?;
+                }
+                if self.tcp_window_clamp != 0 {
+                    set_int(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_WINDOW_CLAMP,
+                        self.tcp_window_clamp,
+                    )?;
+                }
+                if self.tcp_user_timeout != 0 {
+                    set_int(
+                        fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_USER_TIMEOUT,
+                        self.tcp_user_timeout,
+                    )?;
+                }
             }
             // MPTCP is a Linux socket option and a no-op anywhere else, which
             // is all the reference asks for: Go's SetMultipathTCP is the same
@@ -370,8 +592,58 @@ impl DialOptions {
     }
 }
 
+// Never silently send from the default interface when sendThrough pins the other family.
+pub(super) fn udp_source(remote: SocketAddr, source: Option<IpAddr>) -> io::Result<IpAddr> {
+    if let Some(ip) = source.filter(|ip| !ip.is_unspecified()) {
+        if ip.is_ipv4() != remote.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "sendThrough address family does not match the UDP destination",
+            ));
+        }
+        return Ok(ip);
+    }
+    Ok(if remote.is_ipv4() {
+        [0; 4].into()
+    } else {
+        [0; 8].into()
+    })
+}
+
+pub(super) fn udp_socket(remote: SocketAddr, dual: bool) -> io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let sock = Socket::new(
+        Domain::for_address(remote),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if dual {
+        sock.set_only_v6(false)?;
+    }
+    Ok(sock)
+}
+
+// Probe on profile load: the algorithm must be available to this process.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_tcp_congestion(name: &str) -> io::Result<()> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::fd::AsRawFd;
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    set_bytes(
+        socket.as_raw_fd(),
+        libc::IPPROTO_TCP,
+        libc::TCP_CONGESTION,
+        name.as_bytes(),
+    )
+}
+
 #[cfg(unix)]
-fn set_int(fd: RawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
+pub(crate) fn set_int(
+    fd: RawFd,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: libc::c_int,
+) -> io::Result<()> {
     let value = value.to_ne_bytes();
     set_bytes(fd, level, name, &value)
 }
@@ -522,8 +794,13 @@ pub async fn connect_tcp(host: &str, port: u16, options: &DialOptions) -> io::Re
     if addrs.is_empty() {
         return Err(io::Error::other(format!("no address for {host}")));
     }
-    // no detour and no TCP fast open is exactly when the reference races the
-    // families itself; either of those hands the dial to something that cannot
+    connect_tcp_resolved(addrs, options).await
+}
+
+pub(super) async fn connect_tcp_resolved(
+    addrs: Vec<SocketAddr>,
+    options: &DialOptions,
+) -> io::Result<TcpStream> {
     let prefer_ipv6 = options.domain_strategy == Some(crate::dns::Strategy::PreferIPv6);
     let parallel = options.parallel;
     let fallback_delay = options.fallback_delay();
@@ -532,6 +809,13 @@ pub async fn connect_tcp(host: &str, port: u16, options: &DialOptions) -> io::Re
         let options = dial_options.clone();
         async move { connect_one(addr, &options).await }
     };
+    if addrs.len() > 1
+        && options.domain_strategy.is_some()
+        && options.detour.is_none()
+        && let Some(happy) = options.happy_eyeballs
+    {
+        return happy.race(&addrs, one).await;
+    }
     if parallel {
         return dial_fast_fallback(&addrs, prefer_ipv6, fallback_delay, one).await;
     }
@@ -629,34 +913,6 @@ pub async fn resolve_with(
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
-}
-
-/// Run the socket work inside the dialer's network namespace, if it asked for
-/// one. `setns` is a per-thread property, so the block gets a thread of its own
-/// rather than a pooled one -- that is the whole reason the reference locks the
-/// thread around the same block.
-///
-/// Off Linux there is no `setns`, so `netns` is a no-op there: `parse` still
-/// refuses nothing about it, and `unhonored_options` says it is not applied.
-#[cfg(target_os = "linux")]
-fn in_netns<T, F>(netns: &Option<String>, block: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    match netns {
-        Some(netns) => crate::netns::in_namespace(netns, block),
-        None => block(),
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn in_netns<T, F>(_netns: &Option<String>, block: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    block()
 }
 
 /// One address at a time, in order, until one connects (sing's `DialSerial`).
@@ -809,7 +1065,20 @@ pub async fn connect_udp(addr: SocketAddr, _options: &DialOptions) -> io::Result
 #[cfg(unix)]
 fn build_tcp_stream(addr: &SocketAddr, options: &DialOptions) -> io::Result<std::net::TcpStream> {
     let fd = new_socket(addr, false)?;
-    if let Err(err) = options.apply(fd, addr, false) {
+    if let Err(err) = options.apply(fd, addr, false).and_then(|()| {
+        if let Some(queue) = options.tcp_fast_open {
+            #[cfg(target_os = "linux")]
+            set_int(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_FASTOPEN_CONNECT,
+                i32::from(queue > 0),
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            set_int(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, queue)?;
+        }
+        Ok(())
+    }) {
         unsafe { libc::close(fd) };
         return Err(err);
     }
@@ -837,12 +1106,6 @@ fn build_tcp_stream(addr: &SocketAddr, options: &DialOptions) -> io::Result<std:
             return Err(err);
         }
     }
-    if let Some(path) = &options.protect_path
-        && let Err(err) = crate::protect::protect(path, fd)
-    {
-        unsafe { libc::close(fd) };
-        return Err(err);
-    }
     // SAFETY: the socket is a fresh, owned fd
     let stream = unsafe { <std::net::TcpStream as FromRawFd>::from_raw_fd(fd) };
     stream.set_nonblocking(true)?;
@@ -852,17 +1115,7 @@ fn build_tcp_stream(addr: &SocketAddr, options: &DialOptions) -> io::Result<std:
 #[cfg(unix)]
 async fn dial_tcp(addr: SocketAddr, options: &DialOptions) -> io::Result<TcpStream> {
     let timeout = options.connect_timeout();
-    let std = if options.netns.is_some() {
-        let options = options.clone();
-        let netns = options.netns.clone();
-        tokio::task::spawn_blocking(move || {
-            in_netns(&netns, move || build_tcp_stream(&addr, &options))
-        })
-        .await
-        .map_err(io::Error::other)??
-    } else {
-        build_tcp_stream(&addr, options)?
-    };
+    let std = build_tcp_stream(&addr, options)?;
     finish_connect(std, timeout).await
 }
 
@@ -890,12 +1143,6 @@ fn build_udp_socket(addr: &SocketAddr, options: &DialOptions) -> io::Result<std:
         unsafe { libc::close(fd) };
         return Err(err);
     }
-    if let Some(path) = &options.protect_path
-        && let Err(err) = crate::protect::protect(path, fd)
-    {
-        unsafe { libc::close(fd) };
-        return Err(err);
-    }
     finish(fd)
 }
 
@@ -910,16 +1157,6 @@ pub async fn connect_udp(addr: SocketAddr, options: &DialOptions) -> io::Result<
         socket.connect(addr).await?;
         return Ok(socket);
     }
-    let std = if options.netns.is_some() {
-        let options = options.clone();
-        let netns = options.netns.clone();
-        tokio::task::spawn_blocking(move || {
-            in_netns(&netns, move || build_udp_socket(&addr, &options))
-        })
-        .await
-        .map_err(io::Error::other)??
-    } else {
-        build_udp_socket(&addr, options)?
-    };
+    let std = build_udp_socket(&addr, options)?;
     UdpSocket::from_std(std)
 }
