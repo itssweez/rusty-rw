@@ -139,8 +139,15 @@ impl Accounts {
         salt: &[u8],
         encrypted: &[u8],
         scratch: &mut [u8],
+        hint: Option<&[u8; 16]>,
     ) -> io::Result<([u8; 16], Account, Cipher)> {
-        for (id, account) in &self.users {
+        // A UDP source can change users. Always authenticate against the
+        // current table and fall back to the remaining accounts on a miss.
+        let first = hint.and_then(|id| self.users.get_key_value(id));
+        for (id, account) in first
+            .into_iter()
+            .chain(self.users.iter().filter(|(id, _)| Some(*id) != hint))
+        {
             let (key, len) = derive_subkey(self.method, &account.key, salt);
             let cipher = Cipher::new(self.method, &key[..len]);
             scratch.copy_from_slice(encrypted);
@@ -411,6 +418,9 @@ async fn serve_udp(
     let local = sock.local_addr().ok();
     let method = users.borrow().method;
     let salt_len = method.salt_len();
+    // Bound the recent-peer index independently of the profile size. At
+    // most 48 KiB of address/ID pairs per listener, no keys or sessions.
+    let mut peers = lru::LruCache::new(std::num::NonZeroUsize::new(1024).unwrap());
     hubs.retain(|id, (user, _)| users.borrow().users.get(id) == Some(user));
     loop {
         let datagram = tokio::select! {
@@ -418,6 +428,7 @@ async fn serve_udp(
             changed = users.changed() => {
                 if changed.is_err() { return; }
                 let table = users.borrow_and_update();
+                peers.clear();
                 hubs.retain(|id, (user, _)| table.users.get(id) == Some(user));
                 continue;
             }
@@ -445,11 +456,12 @@ async fn serve_udp(
             continue;
         }
         let (salt, encrypted) = packet.split_at(salt_len);
-        let Ok((id, user, _)) =
-            users
-                .borrow()
-                .open(salt, encrypted, &mut scratch[..encrypted.len()])
-        else {
+        let Ok((id, user, _)) = users.borrow().open(
+            salt,
+            encrypted,
+            &mut scratch[..encrypted.len()],
+            peers.peek(&peer),
+        ) else {
             continue;
         };
         let plaintext = &scratch[..encrypted.len() - AEAD_TAG];
@@ -462,6 +474,7 @@ async fn serve_udp(
         if users.borrow().users.get(&id) != Some(&user) || draining && !hubs.contains_key(&id) {
             continue;
         }
+        peers.put(peer, id);
         let reply = Reply::Shadowsocks {
             socket: Arc::downgrade(&sock),
             method,
@@ -529,7 +542,7 @@ where
             let mut length = [0; 2 + AEAD_TAG];
             let mut decoded = [0; 2 + AEAD_TAG];
             stream.read_exact(&mut length).await?;
-            let (id, user, mut cipher) = users.borrow().open(&salt, &length, &mut decoded)?;
+            let (id, user, mut cipher) = users.borrow().open(&salt, &length, &mut decoded, None)?;
             let len = u16::from_be_bytes([decoded[0], decoded[1]]);
             if len == 0 || len > method.max_chunk() {
                 return Err(io::Error::other("invalid chunk length"));
