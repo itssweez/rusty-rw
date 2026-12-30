@@ -1,18 +1,19 @@
 FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
 WORKDIR /src
-RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+ARG TARGETARCH
+RUN case "$TARGETARCH" in \
+        amd64) target=x86_64-unknown-linux-musl ;; \
+        arm64) target=aarch64-unknown-linux-musl ;; \
+        *) echo "Unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac && rustup target add "$target" && echo "$target" > /rust-target
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
 COPY vendor vendor
 COPY crates crates
 COPY src src
-ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
-    case "$TARGETARCH" in \
-        amd64) target=x86_64-unknown-linux-musl ;; \
-        arm64) target=aarch64-unknown-linux-musl ;; \
-        *) exit 1 ;; \
-    esac && cargo build --locked --release -p rusty-rw --target "$target" \
+    target=$(cat /rust-target) \
+    && cargo build --locked --release -p rusty-rw --target "$target" \
     && cp "target/$target/release/rusty" /rusty
 
 FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS asn

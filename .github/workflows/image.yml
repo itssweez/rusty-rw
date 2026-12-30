@@ -4,16 +4,20 @@ on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      architecture:
+        description: Linux architecture
+        type: choice
+        required: true
+        default: amd64
+        options: [amd64, arm64]
 
 permissions:
   contents: read
 
 jobs:
   image:
-    strategy:
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
         with:
