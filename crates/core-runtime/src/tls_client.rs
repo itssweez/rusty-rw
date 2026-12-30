@@ -1,7 +1,6 @@
-//! Outbound TLS client: rustls with the pure-Rust crypto provider.
-//!
-//! uTLS fingerprints and REALITY land in F2 (ADR-0004); uTLS degrades with a
-//! warning, REALITY is rejected because silent fallback would be misleading.
+//! Outbound TLS over rustls or the fingerprint/REALITY handshake.
+
+mod spider;
 
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -173,18 +172,19 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// REALITY: the server's public key and the short id that opens the session id
-/// seal. The verification of the borrowed certificate is not part of this yet,
-/// which is why enabling it is still refused further down.
+/// REALITY authentication parameters and the local HTTP fallback path.
 #[derive(Clone, Debug)]
 pub struct Reality {
+    pub mldsa65_verify: Option<Arc<core_tls::reality::MlDsa65Verifier>>,
     pub public_key: [u8; 32],
     pub short_id: Vec<u8>,
+    pub spider_x: Arc<core_config::validate::SpiderX>,
     pub fingerprint: Option<Fingerprint>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TlsOptions {
+    verify_names: Arc<[rustls::pki_types::ServerName<'static>]>,
     server_name: String,
     insecure: bool,
     disable_sni: bool,
@@ -210,6 +210,7 @@ pub struct TlsOptions {
     /// two of its own buffers, and that came to a third of the client CPU on a
     /// busy websocket. `None` means "decide", see [`TlsOptions::own_stack`].
     stack: Option<bool>,
+    session_resumption: Option<bool>,
     fragment: bool,
     cipher_suites: Vec<String>,
 }
@@ -238,6 +239,8 @@ impl TlsOptions {
             return Ok(None);
         }
 
+        core_config::validate::validate_tls_resumption(&obj["tls"], at, false)
+            .map_err(anyhow::Error::msg)?;
         let server_name = tls
             .get("server_name")
             .and_then(Value::as_str)
@@ -247,14 +250,39 @@ impl TlsOptions {
             .get("insecure")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let verify_names = match tls.get("verify_peer_cert_by_name") {
+            None => Arc::default(),
+            Some(names) => {
+                let names = names.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("{at}: tls.verifyPeerCertByName: expected names")
+                })?;
+                anyhow::ensure!(
+                    !insecure,
+                    "{at}: tls.verifyPeerCertByName: verification disabled"
+                );
+                names
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| {
+                        rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| {
+                            anyhow::anyhow!("{at}: tls.verifyPeerCertByName: invalid name")
+                        })
+                    })
+                    .collect::<anyhow::Result<Arc<[_]>>>()?
+            }
+        };
         let disable_sni = tls
             .get("disable_sni")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let alpn = tls
             .get("alpn")
-            .and_then(Value::as_array)
-            .map(|list| {
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                let list = value
+                    .as_array()
+                    .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
                 list.iter()
                     .map(|v| v.as_str().map(str::as_bytes).map(<[u8]>::to_vec))
                     .collect::<Option<Vec<_>>>()
@@ -299,9 +327,15 @@ impl TlsOptions {
                     .and_then(Value::as_str)
                     .unwrap_or("chrome")
                     .to_string();
-                let template = core_tls::fingerprints::by_name(&name).ok_or_else(|| {
+                let mut template = core_tls::fingerprints::by_name(&name).ok_or_else(|| {
                     anyhow::anyhow!("{at}: tls.utls.fingerprint: {name:?} is not a known browser")
                 })?;
+                // Go omits the extension for an IP but still verifies the IP SAN.
+                if name == "hellogolang" && server_name.parse::<std::net::IpAddr>().is_ok() {
+                    template
+                        .extensions
+                        .retain(|ext| *ext != core_tls::hello::Ext::Sni);
+                }
                 Some(Fingerprint { name, template })
             }
             _ => None,
@@ -330,7 +364,15 @@ impl TlsOptions {
                     }
                     None => None,
                 };
+                let mldsa65_verify = core_config::validate::parse_mldsa65_verify(r, at)
+                    .map_err(anyhow::Error::msg)?
+                    .map(|bytes| core_tls::reality::mldsa65_verifier(&bytes).map(Arc::new))
+                    .transpose()?;
                 Some(Reality {
+                    spider_x: Arc::new(
+                        core_config::validate::parse_spider_x(r, at).map_err(anyhow::Error::msg)?,
+                    ),
+                    mldsa65_verify,
                     public_key,
                     short_id,
                     fingerprint,
@@ -374,7 +416,11 @@ impl TlsOptions {
             fingerprint,
             reality,
             stack,
+            session_resumption: tls
+                .get("enable_session_resumption")
+                .and_then(Value::as_bool),
             server_name,
+            verify_names,
             insecure,
             disable_sni,
             alpn,
@@ -419,20 +465,13 @@ impl TlsOptions {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let versions: &[&'static rustls::SupportedProtocolVersion] = if self.min_tls13 {
-            &[&rustls::version::TLS13]
-        } else if self.max_tls12 {
-            &[&rustls::version::TLS12]
-        } else {
-            rustls::ALL_VERSIONS
-        };
-        let alpn: Vec<Vec<u8>> = if !self.alpn.is_empty() {
-            self.alpn.clone()
-        } else {
-            default_alpn.iter().map(|a| a.to_vec()).collect()
-        };
-
-        let connector = TlsConnector::from(self.client_config(versions, &alpn)?);
+        if self.reality.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "REALITY requires the fingerprint handshake",
+            ));
+        }
+        let connector = TlsConnector::from(self.client_config(false, default_alpn)?);
         let name = if self.disable_sni {
             rustls::pki_types::ServerName::IpAddress(rustls::pki_types::IpAddr::V4(
                 std::net::Ipv4Addr::UNSPECIFIED.into(),
@@ -467,14 +506,29 @@ impl TlsOptions {
     /// connect path — the cache key is everything that changes the result.
     fn client_config(
         &self,
-        versions: &[&'static rustls::SupportedProtocolVersion],
-        alpn: &[Vec<u8>],
+        quic: bool,
+        default_alpn: &[&[u8]],
     ) -> io::Result<Arc<rustls::ClientConfig>> {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher as _};
         use std::sync::{Mutex, OnceLock};
 
-        type Key = (bool, bool, bool, Vec<Vec<u8>>, Vec<String>, u64);
+        let versions: &[&'static rustls::SupportedProtocolVersion] = if quic || self.min_tls13 {
+            &[&rustls::version::TLS13]
+        } else if self.max_tls12 {
+            &[&rustls::version::TLS12]
+        } else {
+            rustls::ALL_VERSIONS
+        };
+        let alpn: Vec<Vec<u8>> = if !self.alpn.is_empty() {
+            self.alpn.clone()
+        } else {
+            default_alpn.iter().map(|a| a.to_vec()).collect()
+        };
+
+        // QUIC used a fresh config per endpoint until resumption was requested.
+        let cacheable = !quic || self.session_resumption == Some(true);
+        type Key = (bool, bool, bool, bool, bool, Vec<Vec<u8>>, Vec<String>, u64);
         static CACHE: OnceLock<Mutex<lru::LruCache<Key, Arc<rustls::ClientConfig>>>> =
             OnceLock::new();
 
@@ -482,13 +536,16 @@ impl TlsOptions {
         for cert in &self.ca_certs {
             cert.as_ref().hash(&mut ca);
         }
+        self.verify_names.hash(&mut ca);
         self.certificate_sha256.hash(&mut ca);
         self.certificate_public_key_sha256.hash(&mut ca);
         let key = (
             self.min_tls13,
             self.max_tls12,
             self.insecure,
-            alpn.to_vec(),
+            quic,
+            self.session_resumption != Some(false),
+            alpn,
             self.cipher_suites.clone(),
             ca.finish(),
         );
@@ -497,7 +554,8 @@ impl TlsOptions {
                 std::num::NonZeroUsize::new(64).expect("nonzero"),
             ))
         });
-        if let Some(config) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if cacheable && let Some(config) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        {
             return Ok(Arc::clone(config));
         }
 
@@ -524,7 +582,8 @@ impl TlsOptions {
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAny))
                 .with_no_client_auth()
-        } else if !self.certificate_sha256.is_empty()
+        } else if !self.verify_names.is_empty()
+            || !self.certificate_sha256.is_empty()
             || !self.certificate_public_key_sha256.is_empty()
         {
             let inner =
@@ -533,7 +592,8 @@ impl TlsOptions {
                 inner,
                 self.certificate_sha256.clone(),
                 self.certificate_public_key_sha256.clone(),
-            );
+            )
+            .with_names(self.verify_names.clone());
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
@@ -543,7 +603,14 @@ impl TlsOptions {
                 .with_root_certificates(self.root_store()?)
                 .with_no_client_auth()
         };
-        config.alpn_protocols = alpn.to_vec();
+        config.alpn_protocols = key.5.clone();
+        config.enable_early_data = quic;
+        if self.session_resumption == Some(false) {
+            config.resumption = rustls::client::Resumption::disabled();
+        }
+        if !cacheable {
+            return Ok(Arc::new(config));
+        }
         let config = Arc::new(config);
         cache
             .lock()
@@ -552,61 +619,19 @@ impl TlsOptions {
         Ok(config)
     }
 
-    /// QUIC client config for quinn (hysteria2 / tuic): TLS 1.3 only, early
+    /// QUIC client config for quinn (hysteria2): TLS 1.3 only, early
     /// data on, ALPN from `tls.alpn` or `default_alpn`.
     pub fn quic_config(
         &self,
         default_alpn: &[&[u8]],
     ) -> io::Result<core_tls::quic::QuicClientConfig> {
-        let provider = if !self.cipher_suites.is_empty() {
-            let suites: Vec<_> = self
-                .cipher_suites
-                .iter()
-                .filter_map(|s| core_crypto::resolve_cipher_suite(s))
-                .collect();
-            if !suites.is_empty() {
-                Arc::new(core_crypto::provider_with_suites(suites))
-            } else {
-                core_tls::quic::configured_provider()
-            }
-        } else {
-            core_tls::quic::configured_provider()
-        };
-
-        let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| io::Error::other(format!("QUIC TLS provider: {e}")))?;
-        let mut config = if self.insecure {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AcceptAny))
-                .with_no_client_auth()
-        } else if !self.certificate_sha256.is_empty()
-            || !self.certificate_public_key_sha256.is_empty()
-        {
-            let inner =
-                core_tls::verify::WebpkiVerifier::new(Arc::new(self.root_store()?))?.into_inner();
-            let verifier = core_tls::verify::PinVerifier::new(
-                inner,
-                self.certificate_sha256.clone(),
-                self.certificate_public_key_sha256.clone(),
-            );
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
-                .with_no_client_auth()
-        } else {
-            builder
-                .with_root_certificates(self.root_store()?)
-                .with_no_client_auth()
-        };
-        if !self.alpn.is_empty() {
-            config.alpn_protocols = self.alpn.clone();
-        } else {
-            config.alpn_protocols = default_alpn.iter().map(|a| a.to_vec()).collect();
+        if self.reality.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "REALITY over QUIC is unsupported",
+            ));
         }
-        config.enable_early_data = true;
-        core_tls::quic::QuicClientConfig::try_from_rustls(Arc::new(config))
+        core_tls::quic::QuicClientConfig::try_from_rustls(self.client_config(true, default_alpn)?)
             .map_err(|e| io::Error::other(format!("QUIC initial suite: {e}")))
     }
 
@@ -645,6 +670,9 @@ impl TlsOptions {
     /// third of the client CPU. The one thing ours cannot do is TLS 1.2 on the
     /// client, so a config pinned to 1.2 stays on rustls.
     pub fn own_stack(&self) -> bool {
+        if self.session_resumption == Some(true) {
+            return false;
+        }
         if self.reality.is_some() {
             return true;
         }
@@ -685,7 +713,12 @@ impl TlsOptions {
             alpn = vec![b"h2", b"http/1.1"];
         }
         if !self.own_stack() {
-            return Ok(Box::new(self.connect_stream(stream, default_alpn).await?));
+            let tls = self.connect_stream(stream, &alpn).await?;
+            let alpn = tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
+            return Ok(Box::new(crate::inbound::AlpnStream::new(
+                Box::new(tls),
+                alpn,
+            )));
         }
         // With no fingerprint named, present chrome: ours always writes its own
         // hello, so there is a template to pick either way.
@@ -710,34 +743,31 @@ impl TlsOptions {
                 core_tls::verify::WebpkiVerifier::new(Arc::new(store))
             };
             let base = roots.map_err(|e| io::Error::other(format!("trust store: {e}")))?;
-            // A pin narrows what is trusted, so it wraps the chain check rather
-            // than replacing it: a pinned certificate that does not chain to a
-            // known root is still refused. With no pin configured this stays the
-            // plain verifier and the handshake path is unchanged.
-            let base: Box<dyn core_tls::verify::CertVerifier> =
-                if self.certificate_sha256.is_empty()
-                    && self.certificate_public_key_sha256.is_empty()
-                {
-                    Box::new(base)
-                } else {
-                    Box::new(core_tls::verify::PinVerifier::new(
+            // Match Xray: a pinned leaf takes precedence over the configured CA names.
+            let base: Box<dyn core_tls::verify::CertVerifier> = if self.verify_names.is_empty()
+                && self.certificate_sha256.is_empty()
+                && self.certificate_public_key_sha256.is_empty()
+            {
+                Box::new(base)
+            } else {
+                Box::new(
+                    core_tls::verify::PinVerifier::new(
                         base.into_inner(),
                         self.certificate_sha256.clone(),
                         self.certificate_public_key_sha256.clone(),
-                    ))
-                };
+                    )
+                    .with_names(self.verify_names.clone()),
+                )
+            };
             base
         };
         let reality = self.reality.as_ref();
         let seal = reality.map(|r| core_tls::client::RealitySeal {
+            mldsa65_verify: r.mldsa65_verify.as_deref(),
             public_key: &r.public_key,
             short_id: &r.short_id,
         });
-        // Kept as a concrete type so the verdict can be reported: a REALITY server
-        // that does not recognise its client answers with the site it hides
-        // behind, and the handshake then *succeeds* against a certificate that
-        // has nothing to do with the node. Without this line that failure is
-        // invisible, and the tunnel simply goes somewhere else.
+        // A successful TLS handshake may belong to the fallback site.
         let (verifier, reality_verifier): (Box<dyn core_tls::verify::CertVerifier>, _) =
             if reality.is_some() {
                 let v = core_tls::verify::RealityVerifier::new(plain);
@@ -779,6 +809,25 @@ impl TlsOptions {
         result?;
         let connection = core_tls::client::Connection::new(&mut handshake)?;
         let alpn = handshake.alpn.clone();
+        let tls_stream = Box::new(crate::tls_utls::FingerprintStream::new(stream, connection));
+        if let (Some(reality), Some(verifier)) = (reality, reality_verifier)
+            && !verifier.authenticated()
+        {
+            // No proxy credentials or application data may reach a fallback site.
+            if !self.insecure {
+                let _ = spider::request(
+                    tls_stream,
+                    &self.server_name,
+                    &reality.spider_x,
+                    alpn.as_deref(),
+                )
+                .await;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "REALITY peer authentication failed",
+            ));
+        }
         crate::logging::debug(format_args!(
             "tls: established {} sni={} alpn=[{}]",
             name,
@@ -788,7 +837,6 @@ impl TlsOptions {
                 .collect::<Vec<_>>()
                 .join(",")
         ));
-        let tls_stream = Box::new(crate::tls_utls::FingerprintStream::new(stream, connection));
         Ok(Box::new(crate::inbound::AlpnStream::new(tls_stream, alpn)))
     }
 
@@ -835,22 +883,6 @@ pub(crate) fn parse_short_id(value: &str) -> Result<Vec<u8>, String> {
                 .map_err(|_| format!("{value:?} is not hex"))
         })
         .collect()
-}
-
-/// TLS wrap for runtime fetches without a `tls` block: any proxy stream, any
-/// certificate (the reference fetches through the same accept-any path).
-pub(crate) async fn wrap_probe_stream<S>(stream: S, server_name: &str) -> io::Result<AnyStream>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAny))
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(config));
-    let name = rustls::pki_types::ServerName::try_from(server_name.to_string())
-        .map_err(|_| io::Error::other(format!("invalid fetch server_name {server_name:?}")))?;
-    Ok(Box::new(connector.connect(name, stream).await?))
 }
 
 /// URLTest's trust is independent of the proxy node's TLS/REALITY options.

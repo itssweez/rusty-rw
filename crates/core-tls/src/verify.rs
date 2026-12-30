@@ -15,6 +15,8 @@ use rustls::RootCertStore;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, SignatureVerificationAlgorithm, UnixTime};
 
+use crate::reality::hmac_sha512;
+
 /// The trust decision for one connection. There is no default: a caller has to
 /// say how it trusts a server, so "no verification" cannot happen by omission.
 pub trait CertVerifier: Debug + Send + Sync {
@@ -97,7 +99,7 @@ fn algorithm_for(scheme: u16) -> Option<&'static dyn SignatureVerificationAlgori
 pub struct RealityVerifier {
     fallback: std::sync::Arc<dyn CertVerifier>,
     auth_key: std::sync::Arc<std::sync::Mutex<Option<[u8; 32]>>>,
-    verdict: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    verdict: std::sync::Arc<std::sync::Mutex<Result<(), &'static str>>>,
 }
 
 impl RealityVerifier {
@@ -105,23 +107,24 @@ impl RealityVerifier {
         RealityVerifier {
             fallback: std::sync::Arc::from(fallback),
             auth_key: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            verdict: std::sync::Arc::new(std::sync::Mutex::new("not checked yet")),
+            verdict: std::sync::Arc::new(std::sync::Mutex::new(Err("not checked yet"))),
         }
     }
 
-    /// What the last certificate check concluded, in one line.
-    ///
-    /// A REALITY server that does not recognise its client does not fail: it
-    /// hands the connection to the site it hides behind, and the client ends up
-    /// talking TLS to that site with a perfectly valid certificate for it. Nothing
-    /// about that looks wrong from here, which is why this exists -- a caller can
-    /// put one line in a log instead of leaving the user with a tunnel that
-    /// quietly goes somewhere else.
-    pub fn verdict(&self) -> &'static str {
-        self.verdict.lock().map(|v| *v).unwrap_or("unreadable")
+    /// Distinguish an authenticated REALITY peer from a normal TLS fallback.
+    pub fn authenticated(&self) -> bool {
+        self.verdict.lock().is_ok_and(|v| v.is_ok())
     }
 
-    fn set_verdict(&self, what: &'static str) {
+    pub fn verdict(&self) -> &'static str {
+        match self.verdict.lock().as_deref() {
+            Ok(Ok(())) => "the borrowed certificate checks out",
+            Ok(Err(reason)) => reason,
+            Err(_) => "unreadable",
+        }
+    }
+
+    fn set_verdict(&self, what: Result<(), &'static str>) {
         if let Ok(mut slot) = self.verdict.lock() {
             *slot = what;
         }
@@ -147,22 +150,24 @@ impl CertVerifier for RealityVerifier {
                 let der = spki_element(leaf.as_ref())
                     .map_err(|e| bad(format!("the leaf certificate does not parse: {e}")))?;
                 let Some(public) = ed25519_public_key(der) else {
-                    self.set_verdict("the certificate carries no Ed25519 key");
+                    self.set_verdict(Err("the certificate carries no Ed25519 key"));
                     return self.fallback.verify_chain(leaf, chain, server_name);
                 };
                 let signature = certificate_signature(leaf)
                     .map_err(|e| bad(format!("the leaf signature: {e}")))?;
                 if hmac_sha512(&key, &public) == signature {
-                    self.set_verdict("the borrowed certificate checks out");
+                    self.set_verdict(Ok(()));
                     Ok(())
                 } else {
                     // not the server we named: let the ordinary answer stand
-                    self.set_verdict("the borrowed certificate is not signed under our auth key");
+                    self.set_verdict(Err(
+                        "the borrowed certificate is not signed under our auth key",
+                    ));
                     self.fallback.verify_chain(leaf, chain, server_name)
                 }
             }
             None => {
-                self.set_verdict("the key exchange produced no auth key");
+                self.set_verdict(Err("the key exchange produced no auth key"));
                 self.fallback.verify_chain(leaf, chain, server_name)
             }
         }
@@ -180,15 +185,6 @@ impl CertVerifier for RealityVerifier {
         self.fallback
             .verify_handshake_signature(signed, leaf, scheme, signature)
     }
-}
-
-/// `HMAC-SHA512` under `key` over `message`.
-fn hmac_sha512(key: &[u8], message: &[u8]) -> Vec<u8> {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha512;
-    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("any key length");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
 }
 
 /// The 32-byte Ed25519 key inside a SubjectPublicKeyInfo, or `None` for any
@@ -222,6 +218,29 @@ fn ed25519_public_key(spki: &[u8]) -> Option<[u8; 32]> {
     content.strip_prefix(&[0x00])?.try_into().ok()
 }
 
+/// Server identity selection follows Xray's SAN and subject CN rules.
+/// These names are for dispatch only, never for authenticating a peer.
+pub fn certificate_names(leaf: &CertificateDer<'_>) -> io::Result<Vec<String>> {
+    let cert =
+        webpki::EndEntityCert::try_from(leaf).map_err(|e| bad(format!("certificate: {e}")))?;
+    let mut names: Vec<_> = cert.valid_dns_names().map(str::to_owned).collect();
+    let mut subject = Der::new(cert.subject());
+    while !subject.is_empty() {
+        let mut rdn = Der::new(subject.take(0x31)?);
+        while !rdn.is_empty() {
+            let mut item = Der::new(rdn.take(0x30)?);
+            if item.take(0x06)? == [0x55, 0x04, 0x03] // commonName
+                && let Some(tag @ (0x0c | 0x13)) = item.data.first().copied()
+                && let Ok(cn) = std::str::from_utf8(item.take(tag)?)
+                && !names.iter().any(|name| name == cn)
+            {
+                names.push(cn.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// The signature a certificate carries: the third element of the outer
 /// SEQUENCE, as raw bytes out of its BIT STRING.
 ///
@@ -249,6 +268,10 @@ struct Der<'a> {
 impl<'a> Der<'a> {
     fn new(data: &'a [u8]) -> Self {
         Der { data }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_empty()
     }
 
     /// The content of the next element, which must carry `tag`.
@@ -381,7 +404,7 @@ impl CertVerifier for WebpkiVerifier {
 /// `webpki` with `UnsupportedCertVersion`. For those, we extract the SPKI
 /// directly from `tbsCertificate` and check that its `AlgorithmIdentifier`
 /// matches `algorithm.public_key_alg_id()` before verifying the signature.
-fn verify_leaf_signature(
+pub fn verify_leaf_signature(
     signed: &[u8],
     leaf: &CertificateDer<'_>,
     scheme: u16,
@@ -434,8 +457,9 @@ fn verify_leaf_signature(
 /// When either pin is configured, matching that pin directly trusts the certificate
 /// without requiring it to chain to a public WebPKI root CA, enabling self-signed
 /// certificates (identical to sing-box 1.15). Proof of private key possession is
-/// still enforced by `verify_handshake_signature`.
+/// still enforced by the handshake signature check.
 pub struct PinVerifier {
+    names: Arc<[ServerName<'static>]>,
     inner: Arc<dyn ServerCertVerifier>,
     /// SHA-256 over the whole DER leaf, when pinned.
     certificate_sha256: Vec<[u8; 32]>,
@@ -451,13 +475,21 @@ impl PinVerifier {
     ) -> Self {
         Self {
             inner,
+            names: Arc::default(),
             certificate_sha256,
             public_key_sha256,
         }
     }
 
+    pub fn with_names(mut self, names: Arc<[ServerName<'static>]>) -> Self {
+        self.names = names;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.certificate_sha256.is_empty() && self.public_key_sha256.is_empty()
+        self.names.is_empty()
+            && self.certificate_sha256.is_empty()
+            && self.public_key_sha256.is_empty()
     }
 }
 
@@ -489,6 +521,36 @@ pub fn spki_sha256(der: &[u8]) -> io::Result<[u8; 32]> {
 /// omitted, as Go's `x509.CreateCertificate` emits when `Version` is left at 0
 /// with no extensions — the exact shape of a REALITY temporary certificate).
 fn spki_element(der: &[u8]) -> io::Result<&[u8]> {
+    Ok(spki_and_rest(der)?.0)
+}
+
+pub(crate) fn verify_mldsa65(
+    leaf: &[u8],
+    key: &crate::reality::MlDsa65Verifier,
+    auth_key: &[u8; 32],
+    hellos: &[u8],
+) -> io::Result<()> {
+    use ml_dsa::{Signature, Verifier};
+
+    let (spki, rest) = spki_and_rest(leaf)?;
+    let public = ed25519_public_key(spki).ok_or_else(|| bad("expected REALITY Ed25519 key"))?;
+    if hmac_sha512(auth_key, &public) != certificate_signature(leaf)? {
+        return Err(bad("invalid REALITY certificate signature"));
+    }
+    let mut extensions = Der::new(Der::new(rest).take(0xa3)?);
+    let mut list = Der::new(extensions.take(0x30)?);
+    let mut extension = Der::new(list.take(0x30)?);
+    if extension.take(0x06)? != [0] {
+        return Err(bad("missing REALITY ML-DSA-65 extension"));
+    }
+    let signature = Signature::try_from(extension.take(0x04)?)
+        .map_err(|_| bad("invalid REALITY ML-DSA-65 signature"))?;
+    let message = crate::reality::mldsa65_message(auth_key, &public, hellos);
+    key.verify(&message, &signature)
+        .map_err(|_| bad("REALITY ML-DSA-65 verification failed"))
+}
+
+fn spki_and_rest(der: &[u8]) -> io::Result<(&[u8], &[u8])> {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signature }
     let (cert, _) = der_element(der, 0).ok_or_else(|| bad("certificate does not parse"))?;
     // Walk into the Certificate's value first: its length covers the whole
@@ -515,7 +577,7 @@ fn spki_element(der: &[u8]) -> io::Result<&[u8]> {
             bad("certificate pin: tbsCertificate ends before subjectPublicKeyInfo")
         })?;
         if index == want {
-            return Ok(element);
+            return Ok((element, next));
         }
         rest = next;
     }
@@ -594,6 +656,18 @@ impl CertVerifier for PinVerifier {
                 ));
             }
             Ok(())
+        } else if !self.names.is_empty() {
+            let now = UnixTime::now();
+            if self.names.iter().any(|name| {
+                self.inner
+                    .verify_server_cert(leaf, chain, name, &[], now)
+                    .is_ok()
+            }) {
+                return Ok(());
+            }
+            Err(bad(
+                "certificate chain rejected for all configured peer names",
+            ))
         } else {
             self.inner
                 .verify_server_cert(leaf, chain, server_name, &[], UnixTime::now())
@@ -633,9 +707,8 @@ impl ServerCertVerifier for PinVerifier {
         cert: &CertificateDer<'_>,
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        self.verify_handshake_signature(message, cert, u16::from(dss.scheme), dss.signature())
-            .map(|_| rustls::client::danger::HandshakeSignatureValid::assertion())
-            .map_err(|e| rustls::Error::General(e.to_string()))
+        // TLS 1.2 permits several curves per ECDSA hash, including P-256 with SHA-384.
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &core_crypto::verify::ALGORITHMS)
     }
 
     fn verify_tls13_signature(

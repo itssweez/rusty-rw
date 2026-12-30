@@ -1,20 +1,30 @@
-//! TLS for the server inbounds: our own handshake, our own record layer.
+//! Inbound TLS with optional rustls session resumption.
 //!
 //! The client half is `tls_utls::FingerprintStream`; this is the same shape over
 //! the keys the server side derived, so a vless or trojan inbound with a `tls`
 //! block costs one handshake at accept time and nothing after that.
 
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::watch;
 
+use core_config::validate::{
+    FallbackLimit, FallbackTarget, parse_server_reality, server_certificates,
+    validate_tls_resumption,
+};
+use core_tls::quic::rustls_backend::SharedServerConfig;
 use core_tls::record::{ContentType, Opener, Sealer};
-use core_tls::server::{Config, Handshake};
+use core_tls::rustls::{server, sign::CertifiedKey};
+use core_tls::server::{CertificateResolver, Config, Handshake};
 
 /// A chunk big enough to hold a whole record, so the ordinary case is one read
 /// from the socket. A compile-time assertion, not a test: a runtime check of a
@@ -34,11 +44,259 @@ const CLOSE_NOTIFY: [u8; 2] = [1, 0];
 
 /// What `tls` on an inbound gives us: the chain, the key and the protocols.
 pub struct ServerTls {
-    chain: Vec<Vec<u8>>,
-    key: Option<Arc<dyn core_tls::rustls::sign::SigningKey>>,
+    certificates: Option<Arc<Certificates>>,
+    resumable: Option<Arc<SharedServerConfig>>,
     alpn: Vec<Vec<u8>>,
     cipher_suites: Vec<u16>,
-    reality: Option<core_tls::server::ServerReality>,
+    reality: Option<Arc<core_tls::server::ServerReality>>,
+    fallback: Option<RealityFallback>,
+}
+
+struct RealityFallback {
+    target: FallbackTarget,
+    upload: FallbackLimit,
+    download: FallbackLimit,
+}
+
+struct PemPair {
+    certificate: String,
+    key: String,
+}
+
+impl PemPair {
+    fn read(tls: &serde_json::Map<String, Value>) -> anyhow::Result<Self> {
+        let read = |field: &str, path: &str| match tls.get(path).and_then(Value::as_str) {
+            Some(path) => std::fs::read_to_string(path).with_context(|| format!("read {field}")),
+            None => listable(tls, field).with_context(|| format!("missing {field}")),
+        };
+        Ok(Self {
+            certificate: read("certificate", "certificate_path")?,
+            key: read("key", "key_path")?,
+        })
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(self.certificate.len().to_le_bytes())
+            .chain_update(&self.certificate)
+            .chain_update(&self.key)
+            .finalize()
+            .into()
+    }
+
+    fn parse(&self, match_sni: bool) -> anyhow::Result<Arc<Identity>> {
+        let certs = rustls_pemfile::certs(&mut self.certificate.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .context("parse certificate")?;
+        let leaf = certs
+            .first()
+            .context("the certificate holds no certificate")?;
+        let key = rustls_pemfile::private_key(&mut self.key.as_bytes())?
+            .context("the key file holds no key")?;
+        let key = core_crypto::sign::any_supported_type(&key).context("parse private key")?;
+
+        // Our signing keys do not expose SPKI to rustls' keys_match().
+        const CHECK: &[u8] = b"tachyon TLS certificate key check";
+        let signer = key
+            .choose_scheme(&core_crypto::verify::ALGORITHMS.supported_schemes())
+            .context("unsupported signing key")?;
+        core_tls::verify::verify_leaf_signature(
+            CHECK,
+            leaf,
+            signer.scheme().into(),
+            &signer.sign(CHECK)?,
+        )
+        .context("certificate and key do not match")?;
+        let names = if match_sni {
+            core_tls::verify::certificate_names(leaf)?
+        } else {
+            Vec::new()
+        };
+        Ok(Arc::new(Identity {
+            key: Arc::new(CertifiedKey::new(certs, key)),
+            names,
+        }))
+    }
+}
+
+// TCP and QUIC both take one complete pair at the start of each handshake.
+struct Identity {
+    key: Arc<CertifiedKey>,
+    names: Vec<String>,
+}
+
+enum Certificate {
+    Fixed(Arc<Identity>),
+    Watched(watch::Receiver<Arc<Identity>>),
+}
+
+impl std::fmt::Debug for Certificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Certificate")
+    }
+}
+
+impl Certificate {
+    fn load(
+        tls: &serde_json::Map<String, Value>,
+        at: &str,
+        match_sni: bool,
+        sessions: &SessionRotation,
+    ) -> anyhow::Result<Self> {
+        let pem = PemPair::read(tls).map_err(|e| anyhow::anyhow!("{at}: tls: {e:#}"))?;
+        let key = pem
+            .parse(match_sni)
+            .map_err(|e| anyhow::anyhow!("{at}: tls: {e:#}"))?;
+        if tls.get("one_time_loading") == Some(&Value::Bool(true))
+            || !["certificate_path", "key_path"]
+                .iter()
+                .any(|name| tls.get(*name).is_some_and(Value::is_string))
+        {
+            return Ok(Self::Fixed(key));
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Ok(Self::Fixed(key));
+        };
+
+        let sessions = sessions.clone();
+        let mut current = pem.fingerprint();
+        let tls = Arc::new(tls.clone());
+        let at = at.to_owned();
+        let (tx, rx) = watch::channel(key);
+        runtime.spawn(async move {
+            let period = Duration::from_secs(30);
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(period) => {}
+                }
+                let source = tls.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let pem = PemPair::read(&source)?;
+                    let next = pem.fingerprint();
+                    if next == current {
+                        return Ok(None);
+                    }
+                    pem.parse(match_sni).map(|key| Some((next, key)))
+                })
+                .await;
+                match result {
+                    Ok(Ok(Some((next, key)))) => {
+                        current = next;
+                        // In-flight handshakes can only issue tickets into the old cache.
+                        if let Some(config) = sessions.get().and_then(Weak::upgrade) {
+                            let mut config = config.write().unwrap();
+                            Arc::make_mut(&mut config).session_storage =
+                                server::ServerSessionMemoryCache::new(256);
+                            tx.send_replace(key);
+                        } else {
+                            tx.send_replace(key);
+                        }
+                        crate::logging::info(format_args!("{at}: TLS certificate reloaded"));
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        crate::logging::warn(format_args!(
+                            "{at}: TLS certificate reload failed, keeping previous pair"
+                        ));
+                    }
+                }
+            }
+        });
+        Ok(Self::Watched(rx))
+    }
+
+    fn current(&self) -> Arc<Identity> {
+        match self {
+            Self::Fixed(key) => key.clone(),
+            Self::Watched(rx) => rx.borrow().clone(),
+        }
+    }
+}
+
+// The watcher must not keep its own certificate resolver alive.
+type SessionRotation = Arc<OnceLock<Weak<SharedServerConfig>>>;
+
+#[derive(Debug)]
+struct Certificates {
+    ech_keys: Vec<core_tls::server::EchKey>,
+    sessions: SessionRotation,
+    pairs: Vec<Certificate>,
+    reject_unknown_sni: bool,
+}
+
+impl Certificates {
+    fn load(tls: &serde_json::Map<String, Value>, at: &str) -> anyhow::Result<Arc<Self>> {
+        let sessions = SessionRotation::default();
+        let reject_unknown_sni = tls.get("reject_unknown_sni") == Some(&Value::Bool(true));
+        let pairs = match server_certificates(tls, at).map_err(anyhow::Error::msg)? {
+            Some(entries) => entries
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let at = format!("{at}: tls.certificates[{i}]");
+                    Certificate::load(
+                        entry.as_object().unwrap(),
+                        &at,
+                        reject_unknown_sni || entries.len() > 1,
+                        &sessions,
+                    )
+                })
+                .collect::<anyhow::Result<_>>()?,
+            None => vec![Certificate::load(tls, at, reject_unknown_sni, &sessions)?],
+        };
+        let ech_keys = if let Some(keys) = tls.get("ech_server_keys") {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            let raw = STANDARD
+                .decode(keys.as_str().context("expected ECH server keys")?)
+                .context("invalid base64 ECH server keys")?;
+            core_tls::server::EchKey::parse_list(&raw)
+                .with_context(|| format!("{at}: invalid ECH server keys"))?
+        } else {
+            Vec::new()
+        };
+        Ok(Arc::new(Self {
+            ech_keys,
+            sessions,
+            pairs,
+            reject_unknown_sni,
+        }))
+    }
+}
+
+impl CertificateResolver for Certificates {
+    fn ech_keys(&self) -> &[core_tls::server::EchKey] {
+        &self.ech_keys
+    }
+
+    fn for_sni(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        let default = || self.pairs[0].current().key.clone();
+        if !self.reject_unknown_sni && (self.pairs.len() == 1 || name.is_empty()) {
+            return Some(default());
+        }
+        if core_tls::rustls::pki_types::DnsName::try_from(name).is_ok() {
+            let suffix = name.split_once('.').map(|(_, suffix)| suffix);
+            for pair in &self.pairs {
+                let identity = pair.current();
+                if identity.names.iter().any(|san| {
+                    san.eq_ignore_ascii_case(name)
+                        || san
+                            .strip_prefix("*.")
+                            .zip(suffix)
+                            .is_some_and(|(pattern, domain)| pattern.eq_ignore_ascii_case(domain))
+                }) {
+                    return Some(identity.key.clone());
+                }
+            }
+        }
+        (!self.reject_unknown_sni).then(default)
+    }
+}
+
+impl server::ResolvesServerCert for Certificates {
+    fn resolve(&self, hello: server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.for_sni(hello.server_name().unwrap_or_default())
+    }
 }
 
 impl ServerTls {
@@ -57,49 +315,42 @@ impl ServerTls {
         {
             return Ok(None);
         }
-        let mut this = Self::from_config(tls, at)?;
-        // The transport type is part of the handshake, both ways: gRPC over
-        // TLS is HTTP/2, and the reference appends `h2` to the listener's
-        // ALPN before it serves (transport/v2ray/grpc.go), because a grpc-go
-        // client that negotiates nothing refuses the connection outright. XHTTP
-        // is the mirror image: this server speaks its HTTP/1.1 wire only, and
-        // a reference XHTTP client left to itself asks for `h2`, so the
-        // listener has to answer with `http/1.1` for the two to meet on one
-        // protocol at all.
+        Ok(Some(Arc::new(Self::build(tls, obj, at)?)))
+    }
+
+    pub fn from_config(tls: &Value, at: &str) -> anyhow::Result<Self> {
+        Self::build(tls, &Value::Null, at)
+    }
+
+    fn build(tls: &Value, obj: &Value, at: &str) -> anyhow::Result<Self> {
+        validate_tls_resumption(tls, at, true).map_err(anyhow::Error::msg)?;
+        let mut alpn = Self::alpn(tls, &[], at)?;
+        // A dedicated XHTTP h3 listener negotiates its ALPN over QUIC.
+        // Never announce HTTP/3 on the TCP listener.
         let ty = obj
             .get("transport")
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str);
         match ty {
-            Some("grpc") if !this.alpn.iter().any(|p| p == b"h2") => {
-                this.alpn.push(b"h2".to_vec());
+            Some("grpc") if !alpn.iter().any(|p| p == b"h2") => {
+                alpn.push(b"h2".to_vec());
             }
             Some("http" | "h2") => {
-                if !this.alpn.iter().any(|p| p == b"h2") {
-                    this.alpn.insert(0, b"h2".to_vec());
+                if !alpn.iter().any(|p| p == b"h2") {
+                    alpn.insert(0, b"h2".to_vec());
                 }
             }
             Some("xhttp") => {
-                if !this.alpn.iter().any(|p| p == b"h2") {
-                    this.alpn.insert(0, b"h2".to_vec());
+                alpn.retain(|p| p != b"h3");
+                if !alpn.iter().any(|p| p == b"h2") {
+                    alpn.insert(0, b"h2".to_vec());
                 }
-                if !this.alpn.iter().any(|p| p == b"http/1.1") {
-                    this.alpn.push(b"http/1.1".to_vec());
+                if !alpn.iter().any(|p| p == b"http/1.1") {
+                    alpn.push(b"http/1.1".to_vec());
                 }
             }
             _ => {}
         }
-        let inbound_ty = obj.get("type").and_then(Value::as_str);
-        if inbound_ty == Some("naive") && !this.alpn.iter().any(|p| p == b"h2") {
-            this.alpn.insert(0, b"h2".to_vec());
-        }
-        Ok(Some(Arc::new(this)))
-    }
-
-    /// Read the block the way the reference's `common/tls.NewSTDServer` does:
-    /// the certificate and the key, from the files or inline, and nothing else
-    /// invented.
-    pub fn from_config(tls: &Value, at: &str) -> anyhow::Result<Self> {
         let object = tls
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("{at}: tls: must be a JSON object"))?;
@@ -121,6 +372,7 @@ impl ServerTls {
             .get("insecure")
             .and_then(Value::as_bool)
             .unwrap_or(false)
+            && !object.contains_key("certificates")
             && !has_material(object, "certificate", "certificate_path")
         {
             // `check` lets this through: the reference answers it with a
@@ -133,111 +385,40 @@ impl ServerTls {
             );
         }
 
-        let reality_cfg = object.get("reality").filter(|r| !r.is_null());
-        let reality_enabled = reality_cfg
-            .and_then(|r| r.get("enabled"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let (chain, key, reality) = if reality_enabled {
-            let robj = reality_cfg
-                .and_then(Value::as_object)
-                .ok_or_else(|| anyhow::anyhow!("{at}: tls: reality: must be an object"))?;
-            let priv_key_str = robj
-                .get("private_key")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("{at}: tls: reality: missing private_key"))?;
-            let private_key = crate::tls_client::parse_reality_key(priv_key_str)
-                .map_err(|e| anyhow::anyhow!("{at}: tls: reality: parse private_key: {e}"))?;
-
-            let mut short_ids = Vec::new();
-            if let Some(sids) = robj.get("short_id") {
-                match sids {
-                    Value::String(s) => {
-                        short_ids.push(
-                            crate::tls_client::parse_short_id(s)
-                                .map_err(|e| anyhow::anyhow!("{at}: tls: reality: {e}"))?,
-                        );
-                    }
-                    Value::Array(list) => {
-                        for item in list {
-                            if let Some(s) = item.as_str() {
-                                short_ids.push(
-                                    crate::tls_client::parse_short_id(s)
-                                        .map_err(|e| anyhow::anyhow!("{at}: tls: reality: {e}"))?,
-                                );
-                            }
-                        }
-                    }
-                    _ => anyhow::bail!(
-                        "{at}: tls: reality: short_id must be string or array of strings"
-                    ),
-                }
-            }
-
-            let max_time_difference = robj.get("max_time_difference").and_then(|v| {
-                if v.is_string() {
-                    crate::outbound::urltest::parse_duration(
-                        Some(v),
-                        std::time::Duration::from_secs(600),
-                        at,
-                    )
-                    .ok()
-                    .map(|d| d.as_secs())
-                } else {
-                    v.as_u64()
-                }
+        let mut fallback = None;
+        let (certificates, reality) = if tls["reality"]["enabled"] == true {
+            server_certificates(object, at).map_err(anyhow::Error::msg)?;
+            let options = parse_server_reality(tls, at).map_err(anyhow::Error::msg)?;
+            fallback = options.handshake.map(|target| RealityFallback {
+                target,
+                upload: options.limit_fallback_upload,
+                download: options.limit_fallback_download,
             });
-
             (
-                Vec::new(),
                 None,
-                Some(core_tls::server::ServerReality {
-                    private_key,
-                    short_ids,
-                    max_time_difference,
-                }),
+                Some(Arc::new(core_tls::server::ServerReality {
+                    mldsa65_signer: options
+                        .mldsa65_seed
+                        .map(|seed| core_tls::reality::MlDsa65Signer::from_seed(&seed.into())),
+                    private_key: options.private_key,
+                    short_ids: options.short_ids,
+                    server_names: options.server_names,
+                    min_client_version: options.min_client_version,
+                    max_client_version: options.max_client_version,
+                    max_time_difference: options.max_time_difference,
+                })),
             )
         } else {
-            let certificate = match object.get("certificate_path").and_then(Value::as_str) {
-                Some(path) => std::fs::read_to_string(path)
-                    .map_err(|e| anyhow::anyhow!("{at}: tls: read certificate: {e}"))?,
-                None => listable(object, "certificate")
-                    .ok_or_else(|| anyhow::anyhow!("{at}: tls: missing certificate"))?,
-            };
-            let key_pem = match object.get("key_path").and_then(Value::as_str) {
-                Some(path) => std::fs::read_to_string(path)
-                    .map_err(|e| anyhow::anyhow!("{at}: tls: read key: {e}"))?,
-                None => listable(object, "key")
-                    .ok_or_else(|| anyhow::anyhow!("{at}: tls: missing key"))?,
-            };
-
-            let mut chain = Vec::new();
-            for cert in rustls_pemfile::certs(&mut certificate.as_bytes()) {
-                let der = cert.map_err(|e| anyhow::anyhow!("{at}: tls: certificate: {e}"))?;
-                chain.push(der.to_vec());
-            }
-            if chain.is_empty() {
-                anyhow::bail!("{at}: tls: the certificate holds no certificate");
-            }
-            let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-                .map_err(|e| anyhow::anyhow!("{at}: tls: key: {e}"))?
-                .ok_or_else(|| anyhow::anyhow!("{at}: tls: the key file holds no key"))?;
-            let signing = core_crypto::sign::any_supported_type(&key)
-                .map_err(|e| anyhow::anyhow!("{at}: tls: parse x509 key pair: {e}"))?;
-            (chain, Some(signing), None)
+            (Some(Certificates::load(object, at)?), None)
         };
 
-        // `alpn` is a Listable[string]: one name or a list of them
-        let alpn = match object.get("alpn") {
-            None => Vec::new(),
-            Some(Value::String(one)) => vec![one.as_bytes().to_vec()],
-            Some(Value::Array(list)) => list
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|name| name.as_bytes().to_vec())
-                .collect(),
-            Some(_) => anyhow::bail!("{at}: tls: alpn: must be a string or a list"),
+        let resumable = if tls["enable_session_resumption"] == true {
+            let certs = certificates
+                .as_ref()
+                .context("REALITY cannot resume TLS sessions")?;
+            Some(Self::rustls_config(tls, certs, alpn.clone(), at)?)
+        } else {
+            None
         };
 
         let cipher_suites = match object.get("cipher_suites") {
@@ -250,50 +431,40 @@ impl ServerTls {
         };
 
         Ok(ServerTls {
-            chain,
-            key,
+            certificates,
+            resumable,
             alpn,
             cipher_suites,
             reality,
+            fallback,
         })
     }
 
-    /// Build a quinn ServerConfig for QUIC server inbounds (hysteria2, tuic).
-    pub fn build_quic_server_config(
+    fn alpn(tls: &Value, default_alpn: &[&[u8]], at: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+        Ok(match tls.get("alpn") {
+            None => default_alpn.iter().map(|p| p.to_vec()).collect(),
+            Some(Value::String(one)) => vec![one.as_bytes().to_vec()],
+            Some(Value::Array(list)) => list
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|name| name.as_bytes().to_vec())
+                .collect(),
+            Some(_) => anyhow::bail!("{at}: tls: alpn: must be a string or a list"),
+        })
+    }
+
+    fn rustls_config(
         tls: &Value,
-        default_alpn: &[&[u8]],
+        certificates: &Arc<Certificates>,
+        alpn: Vec<Vec<u8>>,
         at: &str,
-    ) -> anyhow::Result<quinn::ServerConfig> {
-        let object = tls
-            .as_object()
-            .ok_or_else(|| anyhow::anyhow!("{at}: tls: must be a JSON object"))?;
-
-        let certificate = match object.get("certificate_path").and_then(Value::as_str) {
-            Some(path) => std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("{at}: tls: read certificate: {e}"))?,
-            None => listable(object, "certificate")
-                .ok_or_else(|| anyhow::anyhow!("{at}: tls: missing certificate"))?,
-        };
-        let key_pem = match object.get("key_path").and_then(Value::as_str) {
-            Some(path) => std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("{at}: tls: read key: {e}"))?,
-            None => {
-                listable(object, "key").ok_or_else(|| anyhow::anyhow!("{at}: tls: missing key"))?
-            }
-        };
-
-        let certs: Vec<_> = rustls_pemfile::certs(&mut certificate.as_bytes())
-            .collect::<Result<_, _>>()
-            .map_err(|e| anyhow::anyhow!("{at}: tls: parse certificate: {e}"))?;
-        if certs.is_empty() {
-            anyhow::bail!("{at}: tls: the certificate holds no certificate");
-        }
-        let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
-            .map_err(|e| anyhow::anyhow!("{at}: tls: parse key: {e}"))?
-            .ok_or_else(|| anyhow::anyhow!("{at}: tls: the key file holds no key"))?;
-
+    ) -> anyhow::Result<Arc<SharedServerConfig>> {
+        anyhow::ensure!(
+            certificates.ech_keys.is_empty(),
+            "{at}: ECH requires TCP without session resumption"
+        );
         core_tls::install_default_provider();
-        let provider = match object.get("cipher_suites") {
+        let provider = match tls.get("cipher_suites") {
             Some(Value::Array(list)) => {
                 let suites: Vec<_> = list
                     .iter()
@@ -312,23 +483,41 @@ impl ServerTls {
             .with_protocol_versions(&[&core_tls::rustls::version::TLS13])
             .map_err(|e| anyhow::anyhow!("{at}: tls: {e}"))?
             .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| anyhow::anyhow!("{at}: tls: {e}"))?;
+            .with_cert_resolver(certificates.clone());
 
-        let alpn: Vec<Vec<u8>> = match object.get("alpn") {
-            None => default_alpn.iter().map(|p| p.to_vec()).collect(),
-            Some(Value::String(one)) => vec![one.as_bytes().to_vec()],
-            Some(Value::Array(list)) => list
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|name| name.as_bytes().to_vec())
-                .collect(),
-            Some(_) => anyhow::bail!("{at}: tls: alpn: must be a string or a list"),
-        };
-        if !alpn.is_empty() {
-            cfg.alpn_protocols = alpn;
+        cfg.alpn_protocols = alpn;
+        if tls["enable_session_resumption"] == false {
+            cfg.send_tls13_tickets = 0;
         }
+        let shared = Arc::new(SharedServerConfig::new(Arc::new(cfg)));
+        certificates.sessions.set(Arc::downgrade(&shared)).unwrap();
+        Ok(shared)
+    }
 
+    /// Build a quinn ServerConfig for QUIC server inbounds.
+    pub(crate) fn quic_inbound(entry: &Value, at: &str) -> anyhow::Result<quinn::ServerConfig> {
+        let mut server = Self::build_quic_server_config(&entry["tls"], &[b"h3"], at)?;
+        if entry.get("quic_params").is_some() {
+            let (options, congestion) =
+                crate::outbound::hysteria2::quic_options(entry.as_object().unwrap(), at)?;
+            let (_, transport) = options.build_configs(congestion, None, true);
+            server.transport_config(Arc::new(transport));
+        }
+        Ok(server)
+    }
+
+    pub fn build_quic_server_config(
+        tls: &Value,
+        default_alpn: &[&[u8]],
+        at: &str,
+    ) -> anyhow::Result<quinn::ServerConfig> {
+        let object = tls
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("{at}: tls: must be a JSON object"))?;
+
+        validate_tls_resumption(tls, at, true).map_err(anyhow::Error::msg)?;
+        let certs = Certificates::load(object, at)?;
+        let cfg = Self::rustls_config(tls, &certs, Self::alpn(tls, default_alpn, at)?, at)?;
         let crypto = core_tls::quic::QuicServerConfig::try_from(cfg)
             .map_err(|e| anyhow::anyhow!("{at}: quic tls: {e:?}"))?;
 
@@ -346,19 +535,58 @@ impl ServerTls {
 
     /// Run the handshake over `stream` and hand back a stream that carries
     /// application data.
-    pub async fn accept<S>(&self, mut stream: S) -> io::Result<TlsStream<S>>
+    pub async fn accept<S>(&self, stream: S) -> io::Result<TlsStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let mut handshake = Handshake::new(Config {
-            chain: self.chain.clone(),
-            key: self.key.clone(),
-            alpn: self.alpn.clone(),
-            cipher_suites: self.cipher_suites.clone(),
-            reality: self.reality.clone(),
-        })?;
+        self.accept_from(stream, None).await
+    }
+
+    pub(super) async fn accept_from<S>(
+        &self,
+        mut stream: S,
+        addresses: Option<(SocketAddr, SocketAddr)>,
+    ) -> io::Result<TlsStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        if let Some(config) = &self.resumable {
+            let acceptor = tokio_rustls::TlsAcceptor::from(config.read().unwrap().clone());
+            let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "tls handshake timed out")
+                })??;
+            let (_, connection) = stream.get_ref();
+            return Ok(TlsStream {
+                server_name: connection.server_name().unwrap_or_default().to_owned(),
+                alpn: connection.alpn_protocol().map(<[u8]>::to_vec),
+                wire: Wire::Rustls(Box::new(stream)),
+            });
+        }
+        let mut handshake = Handshake::with_resolver(
+            Config {
+                chain: Vec::new(),
+                key: None,
+                alpn: self.alpn.clone(),
+                cipher_suites: self.cipher_suites.clone(),
+                reality: self.reality.clone(),
+            },
+            self.certificates
+                .as_ref()
+                .map(|c| c.clone() as Arc<dyn CertificateResolver>),
+        )?;
         match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake.run(&mut stream)).await {
-            Ok(result) => result?,
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if let (Some(target), Some(hello)) =
+                    (&self.fallback, handshake.take_rejected_hello())
+                {
+                    drop(handshake);
+                    forward_rejected(&mut stream, target, addresses, hello).await?;
+                }
+                return Err(err);
+            }
             Err(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -372,20 +600,100 @@ impl ServerTls {
             .take()
             .ok_or_else(|| io::Error::other("the handshake left no application keys"))?;
         Ok(TlsStream {
-            inner: stream,
-            sealer,
-            opener,
-            raw: Vec::new(),
-            rd: 0,
-            pend_at: 0,
-            pend_end: 0,
-            wbuf: Vec::new(),
-            wpos: 0,
-            taken: 0,
-            eof: false,
-            closed: false,
+            wire: Wire::Tachyon(Records {
+                inner: stream,
+                sealer,
+                opener,
+                raw: Vec::new(),
+                rd: 0,
+                pend_at: 0,
+                pend_end: 0,
+                wbuf: Vec::new(),
+                wpos: 0,
+                taken: 0,
+                direct_read: false,
+                direct_write: false,
+                eof: false,
+                closed: false,
+            }),
+            server_name: handshake.server_name,
             alpn,
         })
+    }
+}
+
+/// Replay exactly the bytes consumed during classification. Only setup is
+/// subject to the handshake timeout, so HTTP keep-alive and half-close work.
+async fn forward_rejected<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    fallback: &RealityFallback,
+    addresses: Option<(SocketAddr, SocketAddr)>,
+    hello: Vec<u8>,
+) -> io::Result<()> {
+    let target = &fallback.target;
+    let mut upstream = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut socket = super::proxy_protocol::connect_fallback(target).await?;
+        if target.xver != 0 {
+            let (peer, local) = addresses
+                .ok_or_else(|| io::Error::other("missing PROXY addresses for REALITY target"))?;
+            super::proxy_protocol::write_header(&mut socket, target.xver, peer, local).await?;
+        }
+        socket.write_all(&hello).await?;
+        Ok::<_, io::Error>(socket)
+    })
+    .await??;
+    drop(hello);
+    if fallback.upload.bytes_per_sec == 0 && fallback.download.bytes_per_sec == 0 {
+        tokio::io::copy_bidirectional(stream, &mut upstream).await?;
+    } else {
+        let (client_rx, client_tx) = tokio::io::split(stream);
+        let (server_rx, server_tx) = tokio::io::split(upstream);
+        tokio::try_join!(
+            copy_fallback(client_rx, server_tx, fallback.upload),
+            copy_fallback(server_rx, client_tx, fallback.download),
+        )?;
+    }
+    Ok(())
+}
+
+// The rejected ClientHello and PROXY header are already at the target. Each
+// direction gets its own initially full bucket, just as on the REALITY peer.
+async fn copy_fallback(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    limit: FallbackLimit,
+) -> io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{Instant, sleep};
+
+    if limit.bytes_per_sec == 0 {
+        tokio::io::copy(&mut reader, &mut writer).await?;
+        return writer.shutdown().await;
+    }
+    let mut after = limit.after_bytes;
+    let rate = limit.bytes_per_sec as f64;
+    let capacity = limit.burst_bytes_per_sec.max(limit.bytes_per_sec) as f64;
+    let mut tokens = capacity;
+    let mut previous = Instant::now();
+    let mut buf = vec![0; limit.bytes_per_sec.min(8192) as usize];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        if after > 0 {
+            // The read crossing the threshold is still unrestricted in Xray.
+            after = after.saturating_sub(n as u64);
+        } else {
+            let now = Instant::now();
+            let elapsed = now.duration_since(previous).as_secs_f64();
+            previous = now;
+            tokens = (tokens + elapsed * rate).min(capacity) - n as f64;
+            if tokens < 0.0 {
+                sleep(Duration::from_secs_f64(-tokens / rate)).await;
+            }
+        }
+        writer.write_all(&buf[..n]).await?;
     }
 }
 
@@ -417,6 +725,58 @@ fn has_material(object: &serde_json::Map<String, Value>, inline: &str, path: &st
 
 /// A stream carrying application data through our own TLS 1.3 record layer.
 pub struct TlsStream<S> {
+    wire: Wire<S>,
+    pub(super) server_name: String,
+    /// The ALPN protocol chosen by the server handshake, if any.
+    pub alpn: Option<Vec<u8>>,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the common record layer inline to avoid a heap allocation per TLS connection"
+)]
+enum Wire<S> {
+    Tachyon(Records<S>),
+    Rustls(Box<tokio_rustls::server::TlsStream<S>>),
+}
+
+impl<S> TlsStream<S> {
+    pub(super) fn direct_write(&mut self, enable: bool) -> bool {
+        let Wire::Tachyon(records) = &mut self.wire else {
+            return false;
+        };
+        if enable {
+            debug_assert!(records.wbuf.is_empty());
+            records.wbuf = Vec::new();
+            records.direct_write = true;
+        }
+        true
+    }
+
+    pub(super) fn enable_direct_read(&mut self) -> bool {
+        let Wire::Tachyon(records) = &mut self.wire else {
+            return false;
+        };
+        records.direct_read = true;
+        true
+    }
+
+    pub fn get_ref(&self) -> &S {
+        match &self.wire {
+            Wire::Tachyon(s) => &s.inner,
+            Wire::Rustls(s) => s.get_ref().0,
+        }
+    }
+
+    pub fn into_inner(self) -> S {
+        match self.wire {
+            Wire::Tachyon(s) => s.inner,
+            Wire::Rustls(s) => s.into_inner().0,
+        }
+    }
+}
+
+struct Records<S> {
     inner: S,
     sealer: Sealer,
     opener: Opener,
@@ -436,22 +796,14 @@ pub struct TlsStream<S> {
     /// how many bytes of the caller's buffer this call has already sealed, and
     /// therefore owes back once they are on the wire
     taken: usize,
+    direct_read: bool,
+    direct_write: bool,
     eof: bool,
     /// close_notify is due to go out once, at shutdown
     closed: bool,
-    /// The ALPN protocol chosen by the server handshake, if any.
-    pub alpn: Option<Vec<u8>>,
 }
 
-impl<S> TlsStream<S> {
-    pub fn get_ref(&self) -> &S {
-        &self.inner
-    }
-
-    pub fn into_inner(self) -> S {
-        self.inner
-    }
-
+impl<S> Records<S> {
     /// Push whatever is left of the sealed records into the transport.
     fn drain_out(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
     where
@@ -479,13 +831,16 @@ impl<S> TlsStream<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for TlsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
+        let me = match &mut self.get_mut().wire {
+            Wire::Tachyon(me) => me,
+            Wire::Rustls(s) => return Pin::new(s).poll_read(cx, buf),
+        };
         loop {
             if me.pend_at < me.pend_end {
                 let take = (me.pend_end - me.pend_at).min(buf.remaining());
@@ -500,6 +855,21 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsStream<S> {
             // socket hands us half a record all the time, so asking it only when
             // the buffer was short spins over the same bytes forever.
             let avail = me.raw.len() - me.rd;
+            if me.direct_read {
+                // The first direct Vision record can share a read with the
+                // last outer TLS record. The write direction switches independently.
+                if avail == 0 {
+                    if me.rd != 0 {
+                        me.raw = Vec::new();
+                        me.rd = 0;
+                    }
+                    return Pin::new(&mut me.inner).poll_read(cx, buf);
+                }
+                let take = avail.min(buf.remaining());
+                buf.put_slice(&me.raw[me.rd..me.rd + take]);
+                me.rd += take;
+                return Poll::Ready(Ok(()));
+            }
             if avail >= 5 {
                 let len = u16::from_be_bytes([me.raw[me.rd + 3], me.raw[me.rd + 4]]) as usize;
                 // RFC 8446 §5.2: more than 2^14 + 256 is a record_overflow
@@ -576,13 +946,19 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsStream<S> {
 /// Records sealed into one write at most: a few of them leave in one syscall.
 const WRITE_RECORDS: usize = 4;
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let me = self.get_mut();
+        let me = match &mut self.get_mut().wire {
+            Wire::Tachyon(me) => me,
+            Wire::Rustls(s) => return Pin::new(s).poll_write(cx, buf),
+        };
+        if me.direct_write {
+            return Pin::new(&mut me.inner).poll_write(cx, buf);
+        }
         // Nothing to seal is nothing written: reporting zero keeps a caller from
         // sealing an empty record.
         if buf.is_empty() {
@@ -617,18 +993,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
+        let me = match &mut self.get_mut().wire {
+            Wire::Tachyon(me) => me,
+            Wire::Rustls(s) => return Pin::new(s).poll_flush(cx),
+        };
         // poll_write only reports ready once the whole batch is out, so there is
         // never a part-written record to flush around
         Pin::new(&mut me.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
+        let me = match &mut self.get_mut().wire {
+            Wire::Tachyon(me) => me,
+            Wire::Rustls(s) => return Pin::new(s).poll_shutdown(cx),
+        };
         // A close_notify is what tells the client the tunnel ended cleanly
         // instead of the transport dying under it. rustls treats its absence as
         // a truncation and complains.
-        if !me.closed {
+        // After Vision Direct the peer expects inner TLS records only.
+        if !me.closed && !me.direct_write {
             me.closed = true;
             let _ = me
                 .sealer

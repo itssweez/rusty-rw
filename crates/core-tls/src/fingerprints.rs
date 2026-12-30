@@ -12,11 +12,6 @@
 
 use super::hello::{Ext, Template};
 
-/// The reference build the tables were captured from.
-pub const CAPTURED_FROM: &str = "1.14.2-lx.3";
-/// Modern Chrome/Firefox/Safari come from our X build.
-pub const MODERN_CAPTURED_FROM: &str = "1.14.2-x-1.0.3";
-
 /// Every fingerprint name the reference accepts, and the table behind it. The
 /// six `chrome_*` names all resolve to the same `HelloChrome_Auto` in the
 /// reference (common/tls/utls_client.go). Random policies are resolved once per
@@ -31,6 +26,7 @@ pub fn by_name(name: &str) -> Option<Template> {
     static QQ: OnceLock<Template> = OnceLock::new();
     static IOS: OnceLock<Template> = OnceLock::new();
     static ANDROID: OnceLock<Template> = OnceLock::new();
+    static GOLANG: OnceLock<Template> = OnceLock::new();
 
     Some(match name {
         ""
@@ -47,6 +43,7 @@ pub fn by_name(name: &str) -> Option<Template> {
         "qq" => QQ.get_or_init(qq).clone(),
         "ios" => IOS.get_or_init(ios).clone(),
         "android" => ANDROID.get_or_init(android).clone(),
+        "hellogolang" => GOLANG.get_or_init(hello_golang).clone(),
         "random" => super::random_fingerprints::random(),
         "randomized" => super::random_fingerprints::randomized(),
         _ => return None,
@@ -68,9 +65,70 @@ pub const NAMES: &[&str] = &[
     "qq",
     "ios",
     "android",
+    "hellogolang",
     "random",
     "randomized",
 ];
+
+/// Xray 26.11.9 (Remnanode 3.4.6, Linux amd64), uTLS HelloGolang.
+fn hello_golang() -> Template {
+    // Equal nonzero placeholders tell Shares::for_body to reuse the hybrid's
+    // X25519 public key for the second share. Both are fresh on each handshake.
+    let mut shares = vec![0x04, 0xe8, 0x11, 0xec, 0x04, 0xc0];
+    shares.resize(6 + 1216, 1);
+    shares.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20]);
+    shares.extend_from_slice(&[1; 32]);
+    Template {
+        record_version: [3, 1],
+        client_version: [3, 3],
+        cipher_suites: vec![
+            0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8, 0xc0, 0x09,
+            0xc0, 0x13, 0xc0, 0x0a, 0xc0, 0x14, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03,
+        ],
+        compression: vec![0],
+        extensions: vec![
+            Ext::Sni,
+            Ext::Static(0x000b, vec![1, 0]),
+            Ext::Static(0xff01, vec![0]),
+            Ext::Static(0x0017, vec![]),
+            Ext::Static(0x0012, vec![]),
+            Ext::Static(0x0005, vec![1, 0, 0, 0, 0]),
+            Ext::Static(
+                0x000a,
+                vec![
+                    0x00, 0x0e, 0x11, 0xec, 0x11, 0xeb, 0x11, 0xed, 0x00, 0x1d, 0x00, 0x17, 0x00,
+                    0x18, 0x00, 0x19,
+                ],
+            ),
+            Ext::Static(
+                0x000d,
+                vec![
+                    0x00, 0x1a, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06, 0x08, 0x04, 0x04, 0x03, 0x08,
+                    0x07, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x05, 0x03,
+                    0x06, 0x03,
+                ],
+            ),
+            Ext::Static(
+                0x0032,
+                vec![
+                    0x00, 0x1e, 0x09, 0x04, 0x09, 0x05, 0x09, 0x06, 0x08, 0x04, 0x04, 0x03, 0x08,
+                    0x07, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x05, 0x03,
+                    0x06, 0x03, 0x02, 0x01, 0x02, 0x03,
+                ],
+            ),
+            Ext::Alpn,
+            Ext::Static(0x002b, vec![4, 3, 4, 3, 3]),
+            Ext::KeyShare(shares),
+        ],
+    }
+}
+
+// BEGIN GENERATED FINGERPRINT TABLES
+
+/// The reference build the tables were captured from.
+pub const CAPTURED_FROM: &str = "1.14.2-lx.3";
+/// Modern Chrome/Firefox/Safari come from our X build.
+pub const MODERN_CAPTURED_FROM: &str = "1.14.2-x-1.0.3";
 
 /// Captured from sing-box-lx 1.14.2-lx.3 running as a uTLS client
 /// (250 bytes).

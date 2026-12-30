@@ -54,12 +54,12 @@ impl Hash {
     }
 
     /// `HKDF-Extract`.
-    fn extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    pub(crate) fn extract(self, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
         self.hmac(salt, ikm)
     }
 
     /// `HKDF-Expand`.
-    fn expand(self, prk: &[u8], info: &[u8], length: usize) -> Vec<u8> {
+    pub(crate) fn expand(self, prk: &[u8], info: &[u8], length: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(length + self.output_len());
         let mut previous: Vec<u8> = Vec::new();
         let mut counter: u8 = 1;

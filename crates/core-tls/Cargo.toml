@@ -18,6 +18,7 @@ hkdf.workspace = true
 hmac.workspace = true
 # the key shares: the hybrid, its X25519 half, and the p256 point Firefox offers
 ml-kem.workspace = true
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 x25519-dalek.workspace = true
 rand_core = { version = "0.6.4", default-features = false, features = ["getrandom"] }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdh"] }

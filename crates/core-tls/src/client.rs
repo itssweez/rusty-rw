@@ -62,6 +62,7 @@ fn entropy(into: &mut [u8]) -> io::Result<()> {
 /// REALITY: the server's public key and the short id its session id seal names.
 #[derive(Debug, Clone, Copy)]
 pub struct RealitySeal<'a> {
+    pub mldsa65_verify: Option<&'a crate::reality::MlDsa65Verifier>,
     pub public_key: &'a [u8; 32],
     pub short_id: &'a [u8],
 }
@@ -391,6 +392,7 @@ impl<'a> Handshake<'a> {
     /// The server's flight: EncryptedExtensions, Certificate, maybe a
     /// CertificateStatus, CertificateVerify, Finished.
     pub async fn read_flight(&mut self, stream: &mut (dyn Stream + '_)) -> io::Result<()> {
+        let hellos_len = self.transcript.len();
         let (kind, body) = self.next_message(stream).await?;
         if kind != HANDSHAKE_ENCRYPTED_EXTENSIONS {
             return Err(bad(
@@ -436,6 +438,18 @@ impl<'a> Handshake<'a> {
         self.config
             .verifier
             .verify_chain(&leaf, &chain[1..], &name)?;
+        if let Some(key) = self.reality.and_then(|r| r.mldsa65_verify) {
+            let auth = self
+                .auth_key
+                .as_ref()
+                .ok_or_else(|| bad("missing REALITY auth key"))?;
+            crate::verify::verify_mldsa65(
+                leaf.as_ref(),
+                key,
+                auth,
+                &self.transcript[..hellos_len],
+            )?;
+        }
         self.leaf = Some(leaf.clone());
         self.record_message(kind, &body);
 

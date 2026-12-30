@@ -9,9 +9,13 @@
 //! built, for the same reason the client is written that way: the transcript
 //! hash is what CertificateVerify and Finished are computed over.
 
-use std::sync::Arc;
+mod ech;
+pub use ech::EchKey;
 
-use rustls::sign::SigningKey;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustls::sign::{CertifiedKey, SigningKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::client::Stream;
@@ -50,11 +54,32 @@ fn suite_params(suite: u16) -> (Hash, usize) {
     }
 }
 
-#[derive(Clone, Debug)]
 pub struct ServerReality {
+    pub mldsa65_signer: Option<crate::reality::MlDsa65Signer>,
     pub private_key: [u8; 32],
-    pub short_ids: Vec<Vec<u8>>,
-    pub max_time_difference: Option<u64>,
+    pub short_ids: Vec<[u8; 8]>,
+    pub server_names: Vec<String>,
+    pub min_client_version: [u8; 3],
+    pub max_client_version: [u8; 3],
+    pub max_time_difference: Duration,
+}
+
+impl ServerReality {
+    fn check_client(&self, id: &[u8; 16], now: Duration) -> std::io::Result<()> {
+        let version: [u8; 3] = id[..3].try_into().unwrap();
+        if !(self.min_client_version..=self.max_client_version).contains(&version) {
+            return Err(bad("unsupported reality version"));
+        }
+        let timestamp = u32::from_be_bytes(id[4..8].try_into().unwrap());
+        let diff = now.abs_diff(Duration::from_secs(u64::from(timestamp)));
+        if !self.max_time_difference.is_zero() && diff > self.max_time_difference {
+            return Err(bad("reality timestamp out of range"));
+        }
+        if !self.short_ids.iter().any(|expected| id[8..] == *expected) {
+            return Err(bad("reality short_id mismatch"));
+        }
+        Ok(())
+    }
 }
 
 pub struct Config {
@@ -67,12 +92,24 @@ pub struct Config {
     /// cipher suites to accept/prefer, in order; empty means defaults [0x1301, 0x1303, 0x1302]
     pub cipher_suites: Vec<u16>,
     /// optional REALITY server configuration
-    pub reality: Option<ServerReality>,
+    pub reality: Option<Arc<ServerReality>>,
+}
+
+/// Select the current identity only once, after receiving the ClientHello.
+pub trait CertificateResolver: Send + Sync {
+    fn ech_keys(&self) -> &[EchKey] {
+        &[]
+    }
+
+    fn for_sni(&self, name: &str) -> Option<Arc<CertifiedKey>>;
 }
 
 /// One handshake. [`Handshake::run`] is the whole thing.
 pub struct Handshake {
     config: Config,
+    resolver: Option<Arc<dyn CertificateResolver>>,
+    selected: Option<Arc<CertifiedKey>>,
+    rejected_hello: Option<Vec<u8>>,
     shares: Shares,
     pub suite: u16,
     hash: Hash,
@@ -87,13 +124,24 @@ pub struct Handshake {
     opener: Option<Opener>,
     /// the protocol the client offered and we picked, if any
     pub alpn: Option<Vec<u8>>,
+    pub server_name: String,
     /// the application keys, once the client's Finished is in
     pub application: Option<(Sealer, Opener)>,
 }
 
 impl Handshake {
     pub fn new(config: Config) -> std::io::Result<Self> {
-        if config.reality.is_none() {
+        Self::with_resolver(config, None)
+    }
+
+    pub fn with_resolver(
+        config: Config,
+        resolver: Option<Arc<dyn CertificateResolver>>,
+    ) -> std::io::Result<Self> {
+        if config.reality.is_some() && resolver.is_some() {
+            return Err(bad("REALITY supplies its own certificate"));
+        }
+        if config.reality.is_none() && resolver.is_none() {
             if config.chain.is_empty() {
                 return Err(bad("a server needs a certificate chain"));
             }
@@ -111,6 +159,9 @@ impl Handshake {
         Ok(Handshake {
             shares: Shares::for_body(&body)?,
             config,
+            resolver,
+            selected: None,
+            rejected_hello: None,
             suite: 0x1301,
             hash: Hash::Sha256,
             key_len: 16,
@@ -120,6 +171,7 @@ impl Handshake {
             sealer: None,
             opener: None,
             alpn: None,
+            server_name: String::new(),
             application: None,
         })
     }
@@ -143,19 +195,72 @@ impl Handshake {
         self.transcript.extend_from_slice(body);
     }
 
+    /// Only a rejection before the first server write can be forwarded intact.
+    pub fn take_rejected_hello(&mut self) -> Option<Vec<u8>> {
+        self.rejected_hello.take()
+    }
+
     /// The ClientHello: its suites, its key share, its session id, its ALPN.
     pub async fn read_hello(&mut self, stream: &mut (dyn Stream + '_)) -> std::io::Result<()> {
-        let raw = read_record(stream).await?;
+        let mut raw = read_record(stream, true).await?;
+        let joined = join_client_hello(stream, &mut raw).await?;
+        let hello = match self.prepare_hello(joined.as_deref().unwrap_or(&raw)) {
+            Ok(hello) => hello,
+            Err(error) => {
+                if self.config.reality.is_some() {
+                    self.rejected_hello = Some(raw);
+                }
+                return Err(error);
+            }
+        };
+        stream
+            .write_all(&record::plaintext_record(
+                ContentType::Handshake,
+                &hello,
+                record::VERSION_1_3,
+            )?)
+            .await?;
+        stream
+            .write_all(&record::plaintext_record(
+                ContentType::ChangeCipherSpec,
+                &[0x01],
+                record::VERSION_1_3,
+            )?)
+            .await?;
+        stream.flush().await
+    }
+
+    fn prepare_hello(&mut self, raw: &[u8]) -> std::io::Result<Vec<u8>> {
         if raw[0] != ContentType::Handshake as u8 {
             return Err(bad("the first record from the client is not a handshake"));
         }
         // the hello parser already reads the session id and the share out of the
         // record, which is the same walk this state machine would do by hand
-        let parsed = crate::hello::parse_record(&raw)?;
-        let framed = raw[5..].to_vec();
+        let keys = self
+            .resolver
+            .as_ref()
+            .map(|r| r.ech_keys())
+            .unwrap_or_default();
+        let inner = ech::open(keys, raw)?;
+        let raw = inner.as_deref().unwrap_or(raw);
+        let parsed = crate::hello::parse_record(raw)?;
+        if let Some(reality) = &self.config.reality
+            && !reality.server_names.is_empty()
+            && !reality.server_names.contains(&parsed.sni)
+        {
+            return Err(bad("reality server_name mismatch"));
+        }
+        if let Some(resolver) = self.resolver.take() {
+            let pair = resolver
+                .for_sni(&parsed.sni)
+                .ok_or_else(|| bad("unknown TLS server name"))?;
+            self.config.key = Some(pair.key.clone());
+            self.selected = Some(pair);
+        }
+        self.server_name = parsed.sni;
         // the transcript starts with the hello exactly as it arrived
-        self.transcript = framed.clone();
-        let message = messages::take_message(&mut { framed.as_slice() })?;
+        self.transcript.extend_from_slice(&raw[5..]);
+        let message = messages::take_message(&mut &raw[5..])?;
         let kind = message.kind;
 
         if kind != messages::HANDSHAKE_CLIENT_HELLO {
@@ -167,7 +272,18 @@ impl Handshake {
         let versions = hello
             .extension(0x002b)
             .ok_or_else(|| bad("the client offered no supported_versions"))?;
-        if !versions.windows(2).any(|pair| pair == [0x03, 0x04]) {
+        let mut list = messages::Reader::new(versions);
+        let mut offered = messages::Reader::new(list.vec8()?);
+        list.end("supported_versions")?;
+        let mut tls13 = false;
+        while !offered.is_empty() {
+            let version = offered.u16()?;
+            if inner.is_some() && version < 0x0304 {
+                return Err(bad("ECH requires TLS 1.3 or newer"));
+            }
+            tls13 |= version == 0x0304;
+        }
+        if !tls13 {
             return Err(bad("the client does not speak TLS 1.3"));
         }
 
@@ -199,9 +315,9 @@ impl Handshake {
             .ok_or_else(|| bad("the client sent no X25519 key share"))?;
         let secret = self.shares.complete(X25519, &peer)?;
 
-        if let Some(reality) = &self.config.reality {
-            if raw.len() < crate::reality::SESSION_ID_OFFSET + 32 {
-                return Err(bad("the hello is too short to carry a session id"));
+        let reality_auth = if let Some(reality) = &self.config.reality {
+            if parsed.session_id.len() != 32 {
+                return Err(bad("invalid reality session id length"));
             }
             let mut client_random = [0u8; 32];
             client_random.copy_from_slice(&raw[11..43]);
@@ -211,45 +327,16 @@ impl Handshake {
             let shared_secret = server_secret.diffie_hellman(&peer_public);
             let auth_key = crate::reality::auth_key(shared_secret.as_bytes(), &client_random);
 
-            let opened = crate::reality::open_session_id(&raw, &auth_key)?;
-            if opened[0] != crate::reality::VERSION[0] || opened[1] != crate::reality::VERSION[1] {
-                return Err(bad("unsupported reality version"));
-            }
+            let opened = crate::reality::open_session_id(raw, &auth_key)?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            reality.check_client(&opened, now)?;
 
-            let ts = u32::from_be_bytes(opened[4..8].try_into().unwrap()) as u64;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let diff = ts.abs_diff(now);
-            let max_diff = reality.max_time_difference.unwrap_or(600);
-            if diff > max_diff {
-                return Err(bad(format!(
-                    "reality timestamp out of range: diff {diff}s > {max_diff}s"
-                )));
-            }
-
-            if !reality.short_ids.is_empty() {
-                let mut matched = false;
-                for expected in &reality.short_ids {
-                    let mut exp_padded = [0u8; 8];
-                    let take = expected.len().min(8);
-                    exp_padded[..take].copy_from_slice(&expected[..take]);
-                    if opened[8..16] == exp_padded {
-                        matched = true;
-                        break;
-                    }
-                }
-                if !matched {
-                    return Err(bad("reality short_id mismatch"));
-                }
-            }
-
-            let (signing_key, ed25519_pub) = core_crypto::sign::Ed25519SigningKey::generate();
-            let cert_der = crate::reality::build_reality_certificate(&ed25519_pub, &auth_key);
-            self.config.chain = vec![cert_der];
-            self.config.key = Some(Arc::new(signing_key));
-        }
+            Some(auth_key)
+        } else {
+            None
+        };
 
         // ALPN: our order decides, and only if the client asked
         let offered = alpn_list(hello.extension(0x0010).unwrap_or_default());
@@ -287,7 +374,34 @@ impl Handshake {
         server_hello.push(0x00); // no compression
         server_hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
         server_hello.extend_from_slice(&extensions);
+        if inner.is_some() {
+            // The confirmation covers the inner transcript and a zeroed confirmation slot.
+            server_hello[26..34].fill(0);
+            let start = self.transcript.len();
+            self.record(messages::HANDSHAKE_SERVER_HELLO, &server_hello);
+            let confirmation = crate::tls13::expand_label(
+                hash,
+                &hash.extract(&[], &parsed.random),
+                b"ech accept confirmation",
+                &self.transcript_hash(),
+                8,
+            );
+            self.transcript.truncate(start);
+            server_hello[26..34].copy_from_slice(&confirmation);
+        }
         self.record(messages::HANDSHAKE_SERVER_HELLO, &server_hello);
+
+        if let (Some(auth_key), Some(reality)) = (reality_auth, &self.config.reality) {
+            let (signing_key, ed25519_pub) = core_crypto::sign::Ed25519SigningKey::generate();
+            let cert_der = crate::reality::build_reality_certificate(
+                &ed25519_pub,
+                &auth_key,
+                &self.transcript,
+                reality.mldsa65_signer.as_ref(),
+            )?;
+            self.config.chain = vec![cert_der];
+            self.config.key = Some(Arc::new(signing_key));
+        }
 
         self.schedule
             .enter_handshake(&secret, &self.transcript_hash());
@@ -313,21 +427,7 @@ impl Handshake {
         let mut framed_hello = vec![messages::HANDSHAKE_SERVER_HELLO];
         framed_hello.extend_from_slice(&(server_hello.len() as u32).to_be_bytes()[1..]);
         framed_hello.extend_from_slice(&server_hello);
-        stream
-            .write_all(&record::plaintext_record(
-                ContentType::Handshake,
-                &framed_hello,
-                record::VERSION_1_3,
-            )?)
-            .await?;
-        stream
-            .write_all(&record::plaintext_record(
-                ContentType::ChangeCipherSpec,
-                &[0x01],
-                record::VERSION_1_3,
-            )?)
-            .await?;
-        stream.flush().await
+        Ok(framed_hello)
     }
 
     fn suite_id(&self) -> rustls::CipherSuite {
@@ -365,10 +465,19 @@ impl Handshake {
 
         // Certificate: an empty request context, then the chain
         let mut chain = Vec::new();
-        for der in &self.config.chain {
+        let mut append = |der: &[u8]| {
             chain.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
             chain.extend_from_slice(der);
             chain.extend_from_slice(&0u16.to_be_bytes());
+        };
+        if let Some(pair) = &self.selected {
+            for der in &pair.cert {
+                append(der);
+            }
+        } else {
+            for der in &self.config.chain {
+                append(der);
+            }
         }
         let mut certificate = vec![0x00];
         certificate.extend_from_slice(&(chain.len() as u32).to_be_bytes()[1..]);
@@ -504,7 +613,7 @@ impl Handshake {
                     return Ok((kind, body));
                 }
             }
-            let raw = read_record(stream).await?;
+            let raw = read_record(stream, false).await?;
             match ContentType::from_byte(raw[0])? {
                 ContentType::ChangeCipherSpec => continue,
                 // A plaintext alert is seven bytes: five of header and the two of
@@ -545,10 +654,50 @@ impl Handshake {
     }
 }
 
-async fn read_record(stream: &mut (dyn Stream + '_)) -> std::io::Result<Vec<u8>> {
+/// A TLS handshake message can span records. Keep the original framing for
+/// fallback and allocate a second buffer only when the hello is split.
+async fn join_client_hello(
+    stream: &mut (dyn Stream + '_),
+    wire: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    if wire.get(5) != Some(&messages::HANDSHAKE_CLIENT_HELLO) {
+        return Ok(None);
+    }
+    let mut joined: Option<Vec<u8>> = None;
+    // Bound both record overhead and the length accepted by the hello parser.
+    for _ in 1..16 {
+        let bytes = joined.as_ref().unwrap_or(wire);
+        if bytes.len() >= 9 {
+            let size = u32::from_be_bytes([0, bytes[6], bytes[7], bytes[8]]) as usize;
+            if bytes.len() >= size + 9 || size + 4 > u16::MAX as usize {
+                break;
+            }
+        }
+        let next = read_record(stream, true).await?;
+        let bytes = joined.get_or_insert_with(|| wire.clone());
+        wire.extend_from_slice(&next);
+        if next.len() == 5 || bytes.len() + next.len() - 10 > u16::MAX as usize {
+            break;
+        }
+        bytes.extend_from_slice(&next[5..]);
+        let len = (bytes.len() - 5) as u16;
+        bytes[3..5].copy_from_slice(&len.to_be_bytes());
+    }
+    Ok(joined)
+}
+
+async fn read_record(stream: &mut (dyn Stream + '_), first: bool) -> std::io::Result<Vec<u8>> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header).await?;
     let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+    // Plain HTTP and invalid record lengths must not stall waiting for a TLS body.
+    if first
+        && (header[0] != ContentType::Handshake as u8
+            || header[1] != 3
+            || len > record::MAX_FRAGMENT)
+    {
+        return Ok(header.to_vec());
+    }
     let mut out = Vec::with_capacity(5 + len);
     out.extend_from_slice(&header);
     out.resize(5 + len, 0);

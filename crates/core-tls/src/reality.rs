@@ -25,6 +25,14 @@ use aes_gcm::{Aes256Gcm, Nonce};
 
 use crate::tls13::{self, Hash};
 
+pub type MlDsa65Signer = ml_dsa::SigningKey<ml_dsa::MlDsa65>;
+pub type MlDsa65Verifier = ml_dsa::VerifyingKey<ml_dsa::MlDsa65>;
+
+pub fn mldsa65_verifier(bytes: &[u8]) -> io::Result<MlDsa65Verifier> {
+    use ml_dsa::KeyInit;
+    MlDsa65Verifier::new_from_slice(bytes).map_err(|_| bad("invalid ML-DSA-65 public key"))
+}
+
 /// The version triple REALITY clients write. The first byte is the major version
 /// and the second the minor; the third is a build number the servers ignore.
 pub const VERSION: [u8; 3] = [26, 3, 27];
@@ -155,21 +163,49 @@ fn err_seal() -> io::Error {
     bad("the session id could not be sealed")
 }
 
-/// `HMAC-SHA512` under `key` over `message`.
-pub fn hmac_sha512(key: &[u8], message: &[u8]) -> Vec<u8> {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha512;
-    let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("any key length");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
+fn auth_mac(key: &[u8], public: &[u8]) -> hmac::Hmac<sha2::Sha512> {
+    use hmac::Mac;
+    let mut mac = <hmac::Hmac<sha2::Sha512> as Mac>::new_from_slice(key).expect("any key length");
+    mac.update(public);
+    mac
 }
 
-/// Build a REALITY self-signed Ed25519 certificate DER where the outer signature is HMAC-SHA512(auth_key, ed25519_pub).
-pub fn build_reality_certificate(ed25519_pub: &[u8; 32], auth_key: &[u8; 32]) -> Vec<u8> {
-    let sig = hmac_sha512(auth_key, ed25519_pub);
+pub fn hmac_sha512(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use hmac::Mac;
+    auth_mac(key, message).finalize().into_bytes().to_vec()
+}
 
-    let mut tbs = Vec::with_capacity(97);
-    tbs.extend_from_slice(&[0x30, 0x5F]); // SEQUENCE, 95 bytes
+/// REALITY signs the same HMAC state extended with the two framed hello messages.
+pub(crate) fn mldsa65_message(key: &[u8], public: &[u8], hellos: &[u8]) -> [u8; 64] {
+    use hmac::Mac;
+    let mut mac = auth_mac(key, public);
+    mac.update(hellos);
+    mac.finalize().into_bytes().into()
+}
+
+fn der_header(out: &mut Vec<u8>, tag: u8, len: usize) {
+    out.push(tag);
+    match len {
+        0..=127 => out.push(len as u8),
+        128..=255 => out.extend_from_slice(&[0x81, len as u8]),
+        _ => {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+    }
+}
+
+pub fn build_reality_certificate(
+    ed25519_pub: &[u8; 32],
+    auth_key: &[u8; 32],
+    hellos: &[u8],
+    signer: Option<&MlDsa65Signer>,
+) -> io::Result<Vec<u8>> {
+    use hmac::Mac;
+    use ml_dsa::Signer;
+
+    let sig = auth_mac(auth_key, ed25519_pub).finalize().into_bytes();
+    let mut tbs = Vec::with_capacity(if signer.is_some() { 3450 } else { 95 });
     tbs.extend_from_slice(&[0xA0, 0x03, 0x02, 0x01, 0x02]); // v3
     tbs.extend_from_slice(&[0x02, 0x01, 0x01]); // serial 1
     tbs.extend_from_slice(&[0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70]); // alg Ed25519
@@ -185,17 +221,31 @@ pub fn build_reality_certificate(ed25519_pub: &[u8; 32], auth_key: &[u8; 32]) ->
     tbs.extend_from_slice(&[0x03, 0x21, 0x00]); // BIT STRING, 33 bytes, 0 unused
     tbs.extend_from_slice(ed25519_pub);
 
+    if let Some(key) = signer {
+        let message = mldsa65_message(auth_key, ed25519_pub, hellos);
+        let signature = key
+            .try_sign(&message)
+            .map_err(|_| bad("REALITY ML-DSA-65 signing failed"))?
+            .encode();
+        // Xray's first X.509 extension uses OID 0.0, with a 3309-byte OCTET STRING.
+        let len = signature.len();
+        der_header(&mut tbs, 0xa3, len + 15);
+        der_header(&mut tbs, 0x30, len + 11);
+        der_header(&mut tbs, 0x30, len + 7);
+        tbs.extend_from_slice(&[0x06, 0x01, 0x00]);
+        der_header(&mut tbs, 0x04, len);
+        tbs.extend_from_slice(&signature);
+    }
+
     let sig_alg = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
-
-    let mut sig_val = Vec::with_capacity(67);
-    sig_val.extend_from_slice(&[0x03, 0x41, 0x00]);
-    sig_val.extend_from_slice(&sig);
-
-    let total_len = tbs.len() + sig_alg.len() + sig_val.len();
-    let mut cert = Vec::with_capacity(3 + total_len);
-    cert.extend_from_slice(&[0x30, 0x81, total_len as u8]);
+    let tbs_len = tbs.len() + if signer.is_some() { 4 } else { 2 };
+    let total_len = tbs_len + sig_alg.len() + 3 + sig.len();
+    let mut cert = Vec::with_capacity(4 + total_len);
+    der_header(&mut cert, 0x30, total_len);
+    der_header(&mut cert, 0x30, tbs.len());
     cert.extend_from_slice(&tbs);
     cert.extend_from_slice(&sig_alg);
-    cert.extend_from_slice(&sig_val);
-    cert
+    cert.extend_from_slice(&[0x03, 0x41, 0x00]);
+    cert.extend_from_slice(&sig);
+    Ok(cert)
 }

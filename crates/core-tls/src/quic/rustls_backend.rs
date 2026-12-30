@@ -463,9 +463,12 @@ impl std::fmt::Display for NoInitialCipherSuite {
 
 impl std::error::Error for NoInitialCipherSuite {}
 
+/// Each handshake holds a snapshot so rotation can replace its session cache.
+pub type SharedServerConfig = std::sync::RwLock<Arc<rustls::ServerConfig>>;
+
 /// A QUIC-compatible TLS server configuration over the pure-Rust provider.
 pub struct QuicServerConfig {
-    inner: Arc<rustls::ServerConfig>,
+    inner: Arc<SharedServerConfig>,
     initial: Suite,
 }
 
@@ -479,7 +482,7 @@ impl QuicServerConfig {
         Ok(Self {
             initial: initial_suite_from_provider(inner.crypto_provider())
                 .expect("core-crypto provides TLS13_AES_128_GCM_SHA256"),
-            inner: Arc::new(inner),
+            inner: Arc::new(SharedServerConfig::new(Arc::new(inner))),
         })
     }
 
@@ -489,7 +492,10 @@ impl QuicServerConfig {
         initial: Suite,
     ) -> Result<Self, NoInitialCipherSuite> {
         match initial.suite.common.suite {
-            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self { inner, initial }),
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => Ok(Self {
+                inner: Arc::new(SharedServerConfig::new(inner)),
+                initial,
+            }),
             _ => Err(NoInitialCipherSuite { specific: true }),
         }
     }
@@ -521,11 +527,17 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
     type Error = NoInitialCipherSuite;
 
     fn try_from(inner: Arc<rustls::ServerConfig>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            initial: initial_suite_from_provider(inner.crypto_provider())
-                .ok_or(NoInitialCipherSuite { specific: false })?,
-            inner,
-        })
+        Arc::new(SharedServerConfig::new(inner)).try_into()
+    }
+}
+
+impl TryFrom<Arc<SharedServerConfig>> for QuicServerConfig {
+    type Error = NoInitialCipherSuite;
+
+    fn try_from(inner: Arc<SharedServerConfig>) -> Result<Self, Self::Error> {
+        let initial = initial_suite_from_provider(inner.read().unwrap().crypto_provider())
+            .ok_or(NoInitialCipherSuite { specific: false })?;
+        Ok(Self { initial, inner })
     }
 }
 
@@ -542,8 +554,12 @@ impl crypto::ServerConfig for QuicServerConfig {
             got_handshake_data: false,
             next_secrets: None,
             inner: rustls::quic::Connection::Server(
-                rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))
-                    .expect("TLS1.3-only server config"),
+                rustls::quic::ServerConnection::new(
+                    self.inner.read().unwrap().clone(),
+                    version,
+                    to_vec(params),
+                )
+                .expect("TLS1.3-only server config"),
             ),
             suite: self.initial,
         })
