@@ -64,16 +64,33 @@ struct User {
 /// `replay.NewSimple(120s)`: one decrypted id may be used once.
 #[derive(Default)]
 pub(super) struct Replay {
-    seen: Mutex<HashMap<[u8; 16], i64>>,
+    window: Mutex<ReplayWindow>,
+}
+
+#[derive(Default)]
+struct ReplayWindow {
+    seen: HashMap<[u8; 16], i64>,
+    last_sweep: i64,
 }
 
 impl Replay {
     /// `true` when this id is new, which is the only case the caller accepts.
     fn check(&self, id: &[u8; 16]) -> bool {
-        let now = unix_now();
-        let mut seen = self.seen.lock().expect("replay filter poisoned");
-        seen.retain(|_, at| now - *at <= AUTH_WINDOW_SECS);
-        !seen.contains_key(id) && seen.insert(*id, now).is_none()
+        self.window
+            .lock()
+            .expect("replay filter poisoned")
+            .check(id, unix_now())
+    }
+}
+
+impl ReplayWindow {
+    fn check(&mut self, id: &[u8; 16], now: i64) -> bool {
+        // Expiry can only change when the whole second changes.
+        if self.last_sweep != now {
+            self.seen.retain(|_, at| now - *at <= AUTH_WINDOW_SECS);
+            self.last_sweep = now;
+        }
+        !self.seen.contains_key(id) && self.seen.insert(*id, now).is_none()
     }
 }
 
