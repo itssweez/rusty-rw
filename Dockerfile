@@ -7,7 +7,7 @@ COPY vendor vendor
 COPY crates crates
 COPY src src
 ARG TARGETARCH
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     case "$TARGETARCH" in \
         amd64) target=x86_64-unknown-linux-musl ;; \
         arm64) target=aarch64-unknown-linux-musl ;; \
@@ -20,7 +20,7 @@ WORKDIR /tools
 RUN apt-get update && apt-get install -y --no-install-recommends zstd && rm -rf /var/lib/apt/lists/*
 COPY tools/data/Cargo.toml tools/data/Cargo.lock ./
 COPY tools/data/src src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     cargo build --locked --release --no-default-features --bin prepare-asn
 
 ARG ASN_LMDB_URL=https://github.com/remnawave/asn-index/releases/latest/download/asn-prefixes.lmdb.zst
