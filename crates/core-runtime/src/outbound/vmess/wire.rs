@@ -105,8 +105,8 @@ pub(crate) fn create_auth_id(cmd_key: &[u8; 16]) -> io::Result<[u8; 16]> {
 }
 
 /// Plaintext request header (`rawClientConn.encodeHeader`): version, IV,
-/// key, response marker, option, padding<<4|security, reserved, command=TCP,
-/// port-then-address, random padding, FNV1a-32 checksum.
+/// key, response marker, option, padding<<4|security, reserved, command,
+/// optional port-then-address, random padding, FNV1a-32 checksum.
 pub(crate) fn build_request_header(
     request_iv: &[u8; 16],
     request_key: &[u8; 16],
@@ -130,26 +130,28 @@ pub(crate) fn build_request_header(
     header.push(((pad_len as u8) << 4) | security);
     header.push(0);
     header.push(command);
-    header.extend_from_slice(&target.port().to_be_bytes());
-    match target {
-        Target::Ip(addr) => match addr.ip() {
-            std::net::IpAddr::V4(v4) => {
-                header.push(0x01);
-                header.extend_from_slice(&v4.octets());
+    if command != crate::outbound::packet::CMD_MUX {
+        header.extend_from_slice(&target.port().to_be_bytes());
+        match target {
+            Target::Ip(addr) => match addr.ip() {
+                std::net::IpAddr::V4(v4) => {
+                    header.push(0x01);
+                    header.extend_from_slice(&v4.octets());
+                }
+                std::net::IpAddr::V6(v6) => {
+                    header.push(0x03);
+                    header.extend_from_slice(&v6.octets());
+                }
+            },
+            Target::Domain(host, _) => {
+                let raw = host.as_bytes();
+                if raw.len() > 255 {
+                    return Err(io::Error::other("domain too long"));
+                }
+                header.push(0x02);
+                header.push(raw.len() as u8);
+                header.extend_from_slice(raw);
             }
-            std::net::IpAddr::V6(v6) => {
-                header.push(0x03);
-                header.extend_from_slice(&v6.octets());
-            }
-        },
-        Target::Domain(host, _) => {
-            let raw = host.as_bytes();
-            if raw.len() > 255 {
-                return Err(io::Error::other("domain too long"));
-            }
-            header.push(0x02);
-            header.push(raw.len() as u8);
-            header.extend_from_slice(raw);
         }
     }
     if pad_len > 0 {

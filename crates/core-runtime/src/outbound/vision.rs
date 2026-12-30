@@ -4,8 +4,7 @@
 //! `[command:u8, content_len:u16, padding_len:u16, content, padding]`, and strips
 //! the same framing on the way back. Padding keeps the small writes of a TLS
 //! handshake looking like record traffic, which is the point of the flow.
-//! Note that the user UUID belongs strictly to the VLESS protocol request header,
-//! not the Vision stream framing.
+//! The first frame in each direction also carries the user UUID.
 //!
 //! The framing is *transient*, and getting that wrong breaks the flow in both
 //! directions. `CommandPaddingEnd` does not mean "this frame is the last one",
@@ -13,17 +12,15 @@
 //! sender only sends it once, on the way out of the padding phase, and writes
 //! nothing but payload after that. So the writer here sends
 //! `CommandPaddingContinue` on every frame of the phase and exactly one
-//! `CommandPaddingEnd` on the transition, and the phase ends either at the
+//! `CommandPaddingEnd` or `CommandPaddingDirect` on the transition, either at the
 //! first TLS 1.3 application-data record or, for traffic that never looked
 //! like TLS, after `PACKETS_TO_FILTER` writes. `XtlsUnpadding` in the
 //! reference is the other half: `Continue` keeps parsing frames, anything else
 //! hands the rest through untouched.
 //!
-//! Ported from `sing-vmess/vless/vision.go`. The XTLS "direct" mode (writing
-//! through the TLS layer without re-encrypting, chosen once a TLS 1.3 handshake
-//! is seen) is deliberately not implemented: it needs a handle to the raw
-//! connection below the cipher. Receiving `CommandPaddingDirect` switches the
-//! peer's read direction to raw transport after its final padded frame.
+//! Direct switches each direction independently after its last padded frame.
+//! A server can stop sealing downlink data when the inner TLS 1.3 handshake
+//! selected a supported cipher suite and a complete encrypted record followed.
 
 use std::io;
 
@@ -32,8 +29,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::inbound::AnyStream;
 
-/// The three commands of the reference (`proxy.go`). Only Continue and End are
-/// ever sent; Direct would need the raw connection underneath.
+/// The three commands of the reference (`proxy.go`).
 const PADDING_CONTINUE: u8 = 0x00;
 const PADDING_END: u8 = 0x01;
 const PADDING_DIRECT: u8 = 0x02;
@@ -58,6 +54,86 @@ const READ_CHUNK: usize = 32 * 1024;
 /// TLS 1.3 application data, `TlsApplicationDataStart` in the reference. Its
 /// arrival is what takes the padding phase out.
 const TLS_APP_DATA: [u8; 3] = [0x17, 0x03, 0x03];
+
+/// Inspect the server's first flight without holding back a partial write.
+/// Only the handshake needs reassembly. Encrypted records are counted in place.
+#[derive(Default)]
+struct Downlink {
+    header: [u8; 5],
+    used: usize,
+    left: usize,
+    hello: Vec<u8>,
+    tls13: bool,
+}
+
+impl Downlink {
+    /// Stop at each record boundary. None leaves the ordinary Vision writer in charge.
+    fn inspect(&mut self, data: &[u8]) -> Option<(usize, u8)> {
+        use core_tls::messages::{HANDSHAKE_SERVER_HELLO, ServerHello, take_message};
+        use core_tls::record::MAX_FRAGMENT;
+
+        let mut n = 0;
+        if self.used < 5 {
+            n = (5 - self.used).min(data.len());
+            self.header[self.used..self.used + n].copy_from_slice(&data[..n]);
+            self.used += n;
+            if !self.tls13 && self.header[0] != 0x16 {
+                return None;
+            }
+            if self.used < 5 {
+                return Some((n, PADDING_CONTINUE));
+            }
+            let [kind, 3, 3, hi, lo] = self.header else {
+                return None;
+            };
+            self.left = usize::from(u16::from_be_bytes([hi, lo]));
+            match kind {
+                0x16 if !self.tls13
+                    && self.left > 0
+                    && self.hello.len() + self.left <= MAX_FRAGMENT => {}
+                0x14 if self.tls13 && self.left == 1 => {}
+                0x17 if self.tls13 && (17..=MAX_FRAGMENT + 256).contains(&self.left) => {}
+                _ => return None,
+            }
+        }
+        let take = self.left.min(data.len() - n);
+        let payload = &data[n..n + take];
+        if self.header[0] == 0x16 {
+            self.hello.extend_from_slice(payload);
+        }
+        n += take;
+        self.left -= take;
+        if self.left != 0 {
+            return Some((n, PADDING_CONTINUE));
+        }
+        self.used = 0;
+        match self.header[0] {
+            0x17 => return Some((n, PADDING_DIRECT)),
+            0x14 if payload != [1] => return None,
+            0x16 => {
+                let mut bytes = &self.hello[..];
+                if bytes[0] != HANDSHAKE_SERVER_HELLO {
+                    return None;
+                }
+                if let Ok(message) = take_message(&mut bytes) {
+                    let hello = ServerHello::parse(message.body).ok()?;
+                    if !bytes.is_empty()
+                        || hello.legacy_version != [3, 3]
+                        || hello.session_id_echo.len() > 32
+                        || hello.compression != 0
+                        || hello.supported_version != Some(0x0304)
+                        || !matches!(hello.cipher_suite, 0x1301..=0x1304)
+                    {
+                        return None;
+                    }
+                    self.tls13 = true;
+                }
+            }
+            _ => {}
+        }
+        Some((n, PADDING_CONTINUE))
+    }
+}
 
 pub struct VisionStream {
     inner: AnyStream,
@@ -87,7 +163,8 @@ pub struct VisionStream {
     /// framed payload waiting for the caller
     payload: BytesMut,
     eof: bool,
-    direct_read: bool,
+    unframed: bool,
+    downlink: Option<Downlink>,
 }
 
 impl VisionStream {
@@ -108,8 +185,17 @@ impl VisionStream {
             raw: BytesMut::new(),
             payload: BytesMut::new(),
             eof: false,
-            direct_read: false,
+            unframed: false,
+            downlink: None,
         }
+    }
+
+    pub(crate) fn server(inner: AnyStream, uuid: [u8; 16]) -> Self {
+        let mut stream = Self::new(inner, uuid);
+        if crate::inbound::vision_direct_write(&mut stream.inner, false) {
+            stream.downlink = Some(Downlink::default());
+        }
+        stream
     }
 
     fn random_below(limit: usize) -> usize {
@@ -272,27 +358,40 @@ impl AsyncRead for VisionStream {
     ) -> std::task::Poll<io::Result<()>> {
         let this = &mut *self;
         loop {
+            if this.unframed && this.payload.is_empty() {
+                return std::pin::Pin::new(&mut this.inner).poll_read(cx, out);
+            }
             this.unpad();
-            if !this.direct_read
-                && this.current_command == PADDING_DIRECT
+            if !this.unframed
+                && this.current_command != PADDING_CONTINUE
                 && this.remaining_content == 0
                 && this.remaining_padding == 0
             {
-                if !crate::inbound::enable_vision_direct_read(&mut this.inner) {
+                if this.current_command == PADDING_DIRECT
+                    && !crate::inbound::enable_vision_direct_read(&mut this.inner)
+                {
                     return std::task::Poll::Ready(Err(io::Error::other(
                         "Vision Direct requires a raw-capable TLS stream",
                     )));
                 }
-                this.direct_read = true;
+                // Both End and Direct finish framing for the lifetime of the stream.
+                this.raw = BytesMut::new();
+                this.unframed = true;
             }
             if !this.payload.is_empty() {
                 let take = this.payload.len().min(out.remaining());
                 out.put_slice(&this.payload[..take]);
                 let _ = this.payload.split_to(take);
+                if this.unframed && this.payload.is_empty() {
+                    this.payload = BytesMut::new();
+                }
                 return std::task::Poll::Ready(Ok(()));
             }
             if this.eof {
                 return std::task::Poll::Ready(Ok(()));
+            }
+            if this.unframed {
+                continue;
             }
             if this.raw.capacity() - this.raw.len() < READ_CHUNK {
                 this.raw.reserve(READ_CHUNK);
@@ -349,6 +448,18 @@ impl AsyncWrite for VisionStream {
                         if this.framed_at == this.framed.len() {
                             this.framed.clear();
                             this.framed_at = 0;
+                            // poll_write on our TLS layer only completes once the sealed
+                            // batch has drained. The next write may now bypass the sealer.
+                            if !this.padding {
+                                this.framed = Vec::new();
+                                if this.downlink.take().is_some()
+                                    && !crate::inbound::vision_direct_write(&mut this.inner, true)
+                                {
+                                    return std::task::Poll::Ready(Err(io::Error::other(
+                                        "Vision Direct lost its server record layer",
+                                    )));
+                                }
+                            }
                             let done = this.pending;
                             this.pending = 0;
                             return std::task::Poll::Ready(Ok(done));
@@ -376,10 +487,17 @@ impl AsyncWrite for VisionStream {
                 // header, no padding and no copy
                 return std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
             }
-            // one frame per `u16` of content
-            let take = buf.len().min(MAX_CONTENT);
-            this.filter(&buf[..take]);
-            let command = this.next_command(&buf[..take]);
+            let (take, command) =
+                if let Some(frame) = this.downlink.as_mut().and_then(|d| d.inspect(buf)) {
+                    this.saw_tls = true;
+                    this.padding = frame.1 == PADDING_CONTINUE;
+                    frame
+                } else {
+                    this.downlink = None;
+                    let take = buf.len().min(MAX_CONTENT);
+                    this.filter(&buf[..take]);
+                    (take, this.next_command(&buf[..take]))
+                };
             this.build_frame(&buf[..take], command);
             this.pending = take;
         }

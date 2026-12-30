@@ -1,5 +1,5 @@
-//! VLESS `encryption` layer (`mlkem768x25519plus`, SPEC 032) — the client
-//! post-quantum handshake that sits inside VLESS, beneath the transport and
+//! VLESS `encryption` layer (`mlkem768x25519plus`, SPEC 032) — the
+//! post-quantum handshake that sits inside VLESS, above the transport and
 //! independent of TLS. Ported from sing-box-lx `protocol/vless/encryption/`
 //! (itself ported from starifly/sing-box, GPL-3.0): `common.go` (frame codec
 //! + AEAD), `client.go` (handshake), `lx_support.go`, `xor.go`.
@@ -8,7 +8,7 @@
 //! - Client Hello: `iv(16) ‖ relays ‖ [len‖pfsPublicKey]nfsAEAD ‖
 //!   [len‖padding]nfsAEAD`, relay per key: ephemeral x25519 public key (32)
 //!   or ML-KEM-768 ciphertext (1088) plus 32-byte hash-chain links.
-//! - Server Hello: `[pfsPublicKey(1184+32)]nfsAEAD@MaxNonce ‖ [ticket(32)] ‖
+//! - Server Hello: `[pfsPublicKey(1088+32)]nfsAEAD@MaxNonce ‖ [ticket(32)] ‖
 //!   [len‖padding]`, then `[len]nfsAEAD` client padding echo.
 //! - `unitedKey = pfsKey ‖ nfsKey` (pfs = mlkem768 ‖ x25519 shared secrets).
 //!   Record AEAD = blake3.DeriveKey(ctx); ctx = our pfsPublicKey (uplink),
@@ -23,7 +23,10 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+mod server;
+pub(crate) use server::ServerInstance;
 use std::task::{Context, Poll};
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -41,7 +44,7 @@ use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand_core::RngCore;
 
-/// OS RNG adapter over the engine's fill helper (rand_core 0.6).
+/// OS RNG adapter for ML-KEM (rand_core 0.6).
 #[derive(Debug)]
 pub(crate) struct OsRngCore;
 impl RngCore for OsRngCore {
@@ -66,7 +69,7 @@ impl RngCore for OsRngCore {
 impl rand_core::CryptoRng for OsRngCore {}
 
 type ChaCha20Poly1305 = chacha20poly1305::ChaCha20Poly1305;
-type Aes128Ctr = ctr::Ctr128BE<aes::Aes256>;
+type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
 const MAX_NONCE: [u8; 12] = [0xff; 12];
 const RELAY_HASH_LEN: usize = 32;
@@ -76,7 +79,7 @@ const X25519_PUB_LEN: usize = 32;
 const RECORD_HEADER: usize = 5;
 
 fn rand_fill(buf: &mut [u8]) {
-    crate::outbound::wireguard::awg::fill_random(buf);
+    getrandom::fill(buf).expect("system randomness unavailable");
 }
 
 fn rand_int(n: usize) -> usize {
@@ -111,10 +114,10 @@ fn blake3_sum256(data: &[u8]) -> [u8; 32] {
 }
 
 /// AES-CTR stream keyed by blake3("VLESS", key) — `NewCTR` in the reference.
-fn new_ctr(key: &[u8], iv: &[u8]) -> Aes128Ctr {
+fn new_ctr(key: &[u8], iv: &[u8]) -> Aes256Ctr {
     // context "VLESS" is valid UTF-8 — plain derive_key is fine here.
     let k: [u8; 32] = blake3::derive_key("VLESS", key);
-    Aes128Ctr::new(
+    Aes256Ctr::new(
         aes::cipher::generic_array::GenericArray::from_slice(&k),
         iv.into(),
     )
@@ -131,8 +134,7 @@ impl RecordAead {
     fn new(ctx: &[u8], key: &[u8], use_aes: bool) -> Self {
         let k = derive_key_aead(ctx, key);
         if use_aes {
-            // AES-128-GCM: the first 16 bytes of the 32-byte derived key.
-            RecordAead::Aes(Gcm::new(&k[..16]))
+            RecordAead::Aes(Gcm::new(&k))
         } else {
             RecordAead::Cha(Box::new(ChaCha20Poly1305::new_from_slice(&k).expect("key")))
         }
@@ -259,7 +261,7 @@ fn decode_header(h: &[u8; RECORD_HEADER]) -> Result<usize, ()> {
     if h[0] != 23 || h[1] != 3 || h[2] != 3 {
         return Err(());
     }
-    (17..=17000).contains(&l).then_some(l).ok_or(())
+    (17..=16640).contains(&l).then_some(l).ok_or(())
 }
 
 fn encode_length(l: usize) -> [u8; 2] {
@@ -288,14 +290,37 @@ pub struct ClientInstance {
     seconds: u32,
     padding_lens: Vec<[i64; 3]>,
     padding_gaps: Vec<[i64; 3]>,
-    ticket: Mutex<Option<TicketState>>,
+    ticket: Arc<Mutex<Option<TicketState>>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TicketState {
     pfs_key: Vec<u8>,
     ticket: [u8; 16],
     expire: std::time::Instant,
+}
+
+fn shared_key(
+    secret: &x25519_dalek::StaticSecret,
+    public: &x25519_dalek::PublicKey,
+) -> io::Result<[u8; 32]> {
+    let shared = secret.diffie_hellman(public);
+    if !shared.was_contributory() {
+        return Err(io::Error::other("vless-enc: invalid X25519 public key"));
+    }
+    Ok(shared.to_bytes())
+}
+
+fn kem_public_key(raw: &[u8]) -> io::Result<EncapsulationKey<MlKem768Params>> {
+    let raw: [u8; MLKEM_EK_LEN] = raw
+        .try_into()
+        .map_err(|_| io::Error::other("invalid ML-KEM key length"))?;
+    let encoded: Encoded<EncapsulationKey<MlKem768Params>> = raw.into();
+    let ek = EncapsulationKey::from_bytes(&encoded);
+    if ek.as_bytes() != encoded {
+        return Err(io::Error::other("invalid ML-KEM encapsulation key"));
+    }
+    Ok(ek)
 }
 
 impl ClientInstance {
@@ -312,13 +337,7 @@ impl ClientInstance {
                 nfs_p_keys.push(NfsPublicKey::X25519(x25519_dalek::PublicKey::from(arr)));
                 relays_length += 32 + 32;
             } else {
-                let raw: [u8; MLKEM_EK_LEN] = k
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid ML-KEM-768 encapsulation key"))?;
-                let ek: Encoded<EncapsulationKey<MlKem768Params>> = raw.into();
-                let ek = <EncapsulationKey<MlKem768Params> as EncodedSizeUser>::from_bytes(&ek);
-                nfs_p_keys.push(NfsPublicKey::Mlkem(Box::new(ek)));
+                nfs_p_keys.push(NfsPublicKey::Mlkem(Box::new(kem_public_key(k)?)));
                 relays_length += MLKEM_CT_LEN + 32;
             }
             hash32s.push(blake3_sum256(k));
@@ -334,7 +353,7 @@ impl ClientInstance {
             seconds: spec.seconds,
             padding_lens,
             padding_gaps,
-            ticket: Mutex::new(None),
+            ticket: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -342,10 +361,13 @@ impl ClientInstance {
         obj: &serde_json::Map<String, Value>,
         at: &str,
     ) -> anyhow::Result<Option<Self>> {
-        let Some(enc) = obj.get("encryption").and_then(Value::as_str) else {
+        let Some(value) = obj.get("encryption") else {
             return Ok(None);
         };
-        if enc.is_empty() || enc == "none" {
+        let enc = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("{at}: expected encryption string"))?;
+        if enc == "none" {
             return Ok(None);
         }
         let spec = core_config::vless_enc::parse_client_encryption(enc)
@@ -358,9 +380,7 @@ impl ClientInstance {
     /// Perform the handshake over a dialed stream; returns the encrypted conn
     /// that carries the inner VLESS flow.
     pub async fn handshake(&self, mut conn: AnyStream) -> io::Result<AnyStream> {
-        // The reference picks AES-GCM when the CPU accelerates it (hasAESGCM
-        // Hardware on every supported path); both sides probe their own CPU
-        // and every realistic peer has AES.
+        // Xray servers accept both AES-256-GCM and ChaCha20-Poly1305.
         let use_aes = true;
 
         let iv_and_relays_len = 16 + self.relays_length;
@@ -377,7 +397,7 @@ impl ClientInstance {
         let mut nfs_key = [0u8; 32];
         {
             let mut relays = &mut client_hello[16..iv_and_relays_len];
-            let mut last_ctr: Option<Aes128Ctr> = None;
+            let mut last_ctr: Option<Aes256Ctr> = None;
             let count = self.nfs_p_keys.len();
             for (j, key) in self.nfs_p_keys.iter().enumerate() {
                 let index;
@@ -388,7 +408,7 @@ impl ClientInstance {
                         let sk = x25519_dalek::StaticSecret::from(sk_bytes);
                         let pk = x25519_dalek::PublicKey::from(&sk);
                         relays[..32].copy_from_slice(pk.as_bytes());
-                        nfs_key = sk.diffie_hellman(server_pub).to_bytes();
+                        nfs_key = shared_key(&sk, server_pub)?;
                         index = 32;
                     }
                     NfsPublicKey::Mlkem(ek) => {
@@ -419,9 +439,7 @@ impl ClientInstance {
             }
         }
 
-        // nfsAEAD with an incrementing counter (client seals: length, pfs
-        // public key, padding length, padding echo — later the padding echo
-        // again in the Read() path).
+        // Length and body are separate AEAD messages, including for 0-RTT.
         let mut nfs_nonce = [0u8; 12];
         let nfs_aead = RecordAead::new(&iv, &nfs_key, use_aes);
         increase_nonce(&mut nfs_nonce);
@@ -440,33 +458,22 @@ impl ClientInstance {
                 let sealed_len = nfs_aead.seal(&nfs_nonce, &encode_length(32), &[]);
                 client_hello[iv_and_relays_len..iv_and_relays_len + 18]
                     .copy_from_slice(&sealed_len);
+                increase_nonce(&mut nfs_nonce);
                 let sealed_ticket = nfs_aead.seal(&nfs_nonce, &t.ticket, &[]);
                 let ticket_end = iv_and_relays_len + 18 + sealed_ticket.len();
                 client_hello[iv_and_relays_len + 18..ticket_end].copy_from_slice(&sealed_ticket);
-                let pre_write_len = ticket_end;
-                let aead_ctx = client_hello[iv_and_relays_len + 18..ticket_end].to_vec();
-                let xor_out = (self.xor_mode == 2).then(|| new_ctr(&united, &iv));
-                return Ok(Box::new(EncryptedConn {
-                    inner: conn,
-                    united_key: united,
-                    aead: Some((aead_ctx, None)),
-                    peer_aead: None,
-                    peer_padding: None,
-                    pre_write: Some(client_hello[..pre_write_len].to_vec()),
-                    raw: BytesMut::new(),
-                    stage: Vec::new(),
-                    rec: None,
-                    out_buf: Vec::new(),
-                    out_pos: 0,
-                    out_flush: false,
-                    out_nonce: [0u8; 12],
-                    in_nonce: [0u8; 12],
-                    is_0rtt: true,
-                    xor_out_ctr: xor_out,
-                    xor_in_ctr: None,
-                    out_skip: pre_write_len,
-                    in_skip: 16,
-                }));
+                let aead = RecordAead::new(&sealed_ticket, &united, use_aes);
+                let mut stream = EncryptedConn::new(conn, aead, None);
+                stream.pre_write = Some(client_hello[..ticket_end].to_vec());
+                if self.xor_mode == 2 {
+                    stream.xor_out_ctr = Some(new_ctr(&united, &iv));
+                }
+                stream.resumption = Some(Resumption {
+                    united,
+                    ticket: t.ticket,
+                    cache: self.ticket.clone(),
+                });
+                return Ok(Box::new(stream));
             }
         }
 
@@ -475,7 +482,7 @@ impl ClientInstance {
         let (dk, x_sk) = {
             let pfs =
                 &mut client_hello[iv_and_relays_len..iv_and_relays_len + pfs_key_exchange_len];
-            let sealed_len = nfs_aead.seal(&nfs_nonce, &encode_length(MLKEM_EK_LEN + 32), &[]);
+            let sealed_len = nfs_aead.seal(&nfs_nonce, &encode_length(MLKEM_EK_LEN + 32 + 16), &[]);
             increase_nonce(&mut nfs_nonce);
             pfs[..18].copy_from_slice(&sealed_len);
             let (dk, ek) = MlKem768::generate(&mut OsRngCore);
@@ -501,24 +508,7 @@ impl ClientInstance {
         increase_nonce(&mut nfs_nonce);
         padding[18..].copy_from_slice(&sealed_pad);
 
-        // Send the hello fragmented with gaps (reference behavior).
-        let mut lens: Vec<usize> = padding_lens.iter().map(|b| b[0].max(0) as usize).collect();
-        lens[0] += iv_and_relays_len + pfs_key_exchange_len;
-        let mut sent = 0usize;
-        for (i, l) in lens.into_iter().enumerate() {
-            if l > 0 && sent + l <= client_hello.len() {
-                conn.write_all(&client_hello[sent..sent + l]).await?;
-                sent += l;
-            }
-            if let Some(gap) = padding_gaps.get(i)
-                && gap[0] > 0
-            {
-                tokio::time::sleep(std::time::Duration::from_millis(gap[0] as u64)).await;
-            }
-        }
-        if sent < client_hello.len() {
-            conn.write_all(&client_hello[sent..]).await?;
-        }
+        send_hello(&mut conn, &client_hello, padding_lens, padding_gaps).await?;
 
         // Server Hello: pfs public key under the max nonce.
         let mut encrypted_pfs_public_key = vec![0u8; MLKEM_CT_LEN + 32 + 16];
@@ -536,7 +526,7 @@ impl ClientInstance {
         let mut x_peer = [0u8; 32];
         x_peer.copy_from_slice(&pfs_server[MLKEM_CT_LEN..MLKEM_CT_LEN + 32]);
         let x_peer = x25519_dalek::PublicKey::from(x_peer);
-        let x_shared = x_sk.diffie_hellman(&x_peer).to_bytes();
+        let x_shared = shared_key(&x_sk, &x_peer)?;
 
         let mut pfs_key = Vec::with_capacity(64 + nfs_key.len());
         pfs_key.extend_from_slice(&shared.0);
@@ -551,17 +541,17 @@ impl ClientInstance {
         // padding-length record that follows (ticket = [1], padding = [2]).
         let mut encrypted_ticket = [0u8; 32];
         conn.read_exact(&mut encrypted_ticket).await?;
-        let ticket_record = encrypted_ticket;
+        let peer_aead = RecordAead::new(&peer_ctx, &united_key, use_aes);
         let mut in_nonce = [0u8; 12];
         increase_nonce(&mut in_nonce);
-        let ticket = RecordAead::new(&peer_ctx, &united_key, use_aes)
-            .open(&in_nonce, &ticket_record, &[])
+        let ticket = peer_aead
+            .open(&in_nonce, &encrypted_ticket, &[])
             .map_err(|_| io::Error::other("vless-enc: ticket decrypt failed"))?;
         let seconds = decode_length(&ticket);
 
         if self.seconds > 0 && seconds > 0 {
             let mut t = [0u8; 16];
-            t.copy_from_slice(&ticket_record[..16]);
+            t.copy_from_slice(&ticket);
             *self.ticket.lock().unwrap_or_else(|e| e.into_inner()) = Some(TicketState {
                 pfs_key,
                 ticket: t,
@@ -573,44 +563,20 @@ impl ClientInstance {
         let mut encrypted_length = [0u8; 18];
         conn.read_exact(&mut encrypted_length).await?;
         increase_nonce(&mut in_nonce);
-        let length_record = RecordAead::new(&peer_ctx, &united_key, use_aes)
+        let length_record = peer_aead
             .open(&in_nonce, &encrypted_length, &[])
             .map_err(|_| io::Error::other("vless-enc: padding length decrypt failed"))?;
         let peer_padding_len = decode_length(&length_record);
 
-        let (xor_out_ctr, xor_in_ctr, in_skip) = if self.xor_mode == 2 {
-            (
-                Some(new_ctr(&united_key, &iv)),
-                Some(new_ctr(&united_key, &ticket_record[..16])),
-                peer_padding_len,
-            )
-        } else {
-            (None, None, 0)
-        };
-
-        let our_aead_ready = RecordAead::new(&our_ctx, &united_key, use_aes);
-        let peer_aead_ready = RecordAead::new(&peer_ctx, &united_key, use_aes);
-        Ok(Box::new(EncryptedConn {
-            inner: conn,
-            united_key,
-            aead: Some((our_ctx, Some(our_aead_ready))),
-            peer_aead: Some(peer_aead_ready),
-            peer_padding: Some(peer_padding_len),
-            pre_write: None,
-            raw: BytesMut::new(),
-            stage: Vec::new(),
-            rec: None,
-            out_buf: Vec::new(),
-            out_pos: 0,
-            out_flush: false,
-            out_nonce: [0u8; 12],
-            in_nonce,
-            is_0rtt: false,
-            xor_out_ctr,
-            xor_in_ctr,
-            out_skip: 0,
-            in_skip,
-        }))
+        let aead = RecordAead::new(&our_ctx, &united_key, use_aes);
+        let mut stream = EncryptedConn::new(conn, aead, Some(peer_aead));
+        stream.in_nonce = in_nonce;
+        stream.peer_padding = Some(peer_padding_len);
+        if self.xor_mode == 2 {
+            stream.xor_out_ctr = Some(new_ctr(&united_key, &iv));
+            stream.xor_in_ctr = Some(new_ctr(&united_key, &ticket));
+        }
+        Ok(Box::new(stream))
     }
 }
 
@@ -666,14 +632,40 @@ fn create_padding(
 // The encrypted record conn.
 // ---------------------------------------------------------------------------
 
+async fn send_hello(
+    conn: &mut AnyStream,
+    hello: &[u8],
+    lens: PaddingBlocks,
+    gaps: PaddingBlocks,
+) -> io::Result<()> {
+    let prefix = hello.len() - lens.iter().map(|l| l[0] as usize).sum::<usize>();
+    let mut sent = 0;
+    for (i, l) in lens.iter().enumerate() {
+        let end = sent + l[0] as usize + if i == 0 { prefix } else { 0 };
+        if sent < end {
+            conn.write_all(&hello[sent..end]).await?;
+            conn.flush().await?;
+            sent = end;
+        }
+        if let Some(gap) = gaps.get(i)
+            && gap[0] > 0
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(gap[0] as u64)).await;
+        }
+    }
+    Ok(())
+}
+
+struct Resumption {
+    united: Vec<u8>,
+    ticket: [u8; 16],
+    cache: Arc<Mutex<Option<TicketState>>>,
+}
+
 pub struct EncryptedConn {
     inner: AnyStream,
-    united_key: Vec<u8>,
-    /// `(ctx, aead)` — our uplink AEAD; the 0-RTT path builds it from the
-    /// sealed ticket record.
-    aead: Option<(Vec<u8>, Option<RecordAead>)>,
-    /// downlink AEAD, derived once per connection — rebuilding it per
-    /// record cost a blake3 derive on every read
+    aead: RecordAead,
+    resumption: Option<Resumption>,
     peer_aead: Option<RecordAead>,
     peer_padding: Option<usize>,
     pre_write: Option<Vec<u8>>,
@@ -692,27 +684,39 @@ pub struct EncryptedConn {
     out_flush: bool,
     out_nonce: [u8; 12],
     in_nonce: [u8; 12],
-    is_0rtt: bool,
-    xor_out_ctr: Option<Aes128Ctr>,
-    xor_in_ctr: Option<Aes128Ctr>,
-    out_skip: usize,
-    in_skip: usize,
+    xor_out_ctr: Option<Aes256Ctr>,
+    xor_in_ctr: Option<Aes256Ctr>,
 }
 
 const RECORD_MAX: usize = 8192;
 
 impl EncryptedConn {
+    fn new(inner: AnyStream, aead: RecordAead, peer_aead: Option<RecordAead>) -> Self {
+        Self {
+            inner,
+            aead,
+            peer_aead,
+            resumption: None,
+            peer_padding: None,
+            pre_write: None,
+            raw: BytesMut::new(),
+            stage: Vec::new(),
+            rec: None,
+            out_buf: Vec::new(),
+            out_pos: 0,
+            out_flush: false,
+            out_nonce: [0; 12],
+            in_nonce: [0; 12],
+            xor_out_ctr: None,
+            xor_in_ctr: None,
+        }
+    }
+
     /// Append one encrypted record for `chunk` (capped at `RECORD_MAX`)
     /// directly onto `out`, which may already hold the pre_write bytes.
-    fn poll_build_record_into(&mut self, buf: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    fn build_record_into(&mut self, buf: &[u8], out: &mut Vec<u8>) {
         let chunk_len = buf.len().min(RECORD_MAX);
         let chunk = &buf[..chunk_len];
-        let Some((_ctx, aead_opt)) = self.aead.as_mut() else {
-            return Err(io::Error::other("vless-enc: no aead"));
-        };
-        let Some(aead) = aead_opt.as_ref() else {
-            return Err(io::Error::other("vless-enc: 0rtt aead not ready"));
-        };
         let l = chunk_len + 16;
         let mut header = [0u8; RECORD_HEADER];
         encode_header(&mut header, l);
@@ -720,26 +724,14 @@ impl EncryptedConn {
         let start = out.len();
         out.extend_from_slice(&header);
         out.extend_from_slice(chunk);
-        let tag = aead.seal_region(&self.out_nonce, &header, &mut out[start + RECORD_HEADER..]);
+        let tag =
+            self.aead
+                .seal_region(&self.out_nonce, &header, &mut out[start + RECORD_HEADER..]);
         out.extend_from_slice(&tag);
         if let Some(ctr) = &mut self.xor_out_ctr {
-            xor_stream(ctr, &mut self.out_skip, &mut out[start..]);
+            ctr.apply_keystream(&mut out[start..start + RECORD_HEADER]);
         }
-        Ok(())
     }
-}
-
-/// XOR the 5-byte record headers (skipping handshake bytes and record
-/// bodies), mirroring `XorConn` for one record per call.
-fn xor_stream(ctr: &mut Aes128Ctr, skip: &mut usize, buf: &mut [u8]) {
-    if *skip >= buf.len() {
-        *skip -= buf.len();
-        return;
-    }
-    let start = *skip;
-    *skip = 0;
-    let end = (start + RECORD_HEADER).min(buf.len());
-    ctr.apply_keystream(&mut buf[start..end]);
 }
 
 impl AsyncWrite for EncryptedConn {
@@ -764,20 +756,13 @@ impl AsyncWrite for EncryptedConn {
             // nothing staged: pre_write (0-RTT client hello) leads, then the
             // record is built straight into the same buffer — no intermediate
             // Vec, no second copy of the payload
-            if this.aead.as_ref().and_then(|a| a.1.as_ref()).is_none() {
-                return Poll::Ready(Err(io::Error::other("vless-enc: 0rtt aead not ready")));
-            }
             let pre_write = this.pre_write.take();
             let mut staged = std::mem::take(&mut this.out_buf);
             staged.clear();
             if let Some(pre) = &pre_write {
                 staged.extend_from_slice(pre);
             }
-            if let Err(err) = this.poll_build_record_into(buf, &mut staged) {
-                this.pre_write = pre_write;
-                this.out_buf = staged;
-                return Poll::Ready(Err(err));
-            }
+            this.build_record_into(buf, &mut staged);
             this.out_buf = staged;
             this.out_pos = 0;
         }
@@ -812,19 +797,22 @@ impl AsyncRead for EncryptedConn {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = &mut *self;
         // 0-RTT: the first read carries the 16-byte server random, which
         // seeds the downlink AEAD (and the XOR stream for `random`).
-        if this.is_0rtt && this.peer_aead.is_none() {
+        if this.peer_aead.is_none() {
             ready!(fill_stage(this, cx, 16))?;
             let mut server_random = [0u8; 16];
             server_random.copy_from_slice(&this.stage[..16]);
             this.stage.clear();
-            this.peer_aead = Some(RecordAead::new(&server_random, &this.united_key, true));
-            if this.xor_in_ctr.is_none() {
-                this.xor_in_ctr = Some(new_ctr(&this.united_key, &server_random));
+            let state = this.resumption.as_ref().expect("0-RTT client");
+            this.peer_aead = Some(RecordAead::new(&server_random, &state.united, true));
+            if this.xor_out_ctr.is_some() {
+                this.xor_in_ctr = Some(new_ctr(&state.united, &server_random));
             }
-            this.is_0rtt = false;
         }
         // 1-RTT: a padded `[len]AEAD` record precedes the data.
         if let Some(peer_padding_len) = this.peer_padding {
@@ -839,14 +827,28 @@ impl AsyncRead for EncryptedConn {
         }
         if this.raw.is_empty() {
             if this.rec.is_none() {
-                ready!(fill_stage(this, cx, RECORD_HEADER))?;
+                // EOF is clean only between complete authenticated records.
+                match ready!(fill_stage(this, cx, RECORD_HEADER)) {
+                    Err(e) if this.stage.is_empty() && e.kind() == io::ErrorKind::UnexpectedEof => {
+                        return Poll::Ready(Ok(()));
+                    }
+                    result => result?,
+                }
                 let mut header = [0u8; RECORD_HEADER];
                 header.copy_from_slice(&this.stage[..RECORD_HEADER]);
                 if let Some(ctr) = &mut this.xor_in_ctr {
-                    xor_stream(ctr, &mut this.in_skip, &mut header);
+                    ctr.apply_keystream(&mut header);
                 }
-                let l = decode_header(&header)
-                    .map_err(|_| io::Error::other("vless-enc: invalid record header"))?;
+                let l = decode_header(&header).map_err(|_| {
+                    if let Some(state) = this.resumption.take() {
+                        let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.as_ref().is_some_and(|t| t.ticket == state.ticket) {
+                            *cache = None;
+                        }
+                    }
+                    io::Error::other("vless-enc: invalid record header")
+                })?;
+                this.resumption = None;
                 this.rec = Some((header, l));
                 // the header now lives in `rec`; the stage is free to hold
                 // the body, which may arrive over several polls

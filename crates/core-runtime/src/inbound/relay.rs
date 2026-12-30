@@ -28,11 +28,6 @@ fn pipe_size() -> usize {
 /// Chunk of the buffered fallback, deliberately small: it only runs when fds
 /// are scarce, and so is memory.
 const FALLBACK_CHUNK: usize = 16 * 1024;
-/// Maximum time to wait for the remaining direction after one direction closes.
-/// Prevents TCP sockets from lingering in CLOSE_WAIT indefinitely when client
-/// or upstream does not close cleanly.
-const HALF_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
 /// A non-blocking pipe pair that closes with its owner.
 struct Pipe {
     read: RawFd,
@@ -40,7 +35,7 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new() -> io::Result<Self> {
+    fn new(size: usize) -> io::Result<Self> {
         let mut fds = [0 as RawFd; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
             return Err(io::Error::last_os_error());
@@ -49,7 +44,7 @@ impl Pipe {
             read: fds[0],
             write: fds[1],
         };
-        let _ = unsafe { libc::fcntl(pipe.write, libc::F_SETPIPE_SZ, pipe_size() as libc::c_int) };
+        let _ = unsafe { libc::fcntl(pipe.write, libc::F_SETPIPE_SZ, size as libc::c_int) };
         Ok(pipe)
     }
 }
@@ -146,6 +141,7 @@ async fn one_way(
     from: &TcpStream,
     to: &TcpStream,
     head: bool,
+    chunk: usize,
     count: impl Fn(u64),
 ) -> io::Result<()> {
     if head {
@@ -153,11 +149,10 @@ async fn one_way(
     }
     // an idle connection takes no pipe: wait for the first byte
     from.readable().await?;
-    let Ok(pipe) = Pipe::new() else {
-        return one_way_buffered(from, to, count).await;
+    let Ok(pipe) = Pipe::new(chunk) else {
+        return one_way_buffered(from, to, chunk, count).await;
     };
     let (from_fd, to_fd) = (from.as_raw_fd(), to.as_raw_fd());
-    let chunk = pipe_size();
     loop {
         let n = match splice(from_fd, pipe.write, chunk) {
             Ok(n) => n,
@@ -191,8 +186,13 @@ async fn one_way(
 }
 
 /// The same direction through a small userspace buffer.
-async fn one_way_buffered(from: &TcpStream, to: &TcpStream, count: impl Fn(u64)) -> io::Result<()> {
-    let mut buf = vec![0u8; FALLBACK_CHUNK];
+async fn one_way_buffered(
+    from: &TcpStream,
+    to: &TcpStream,
+    chunk: usize,
+    count: impl Fn(u64),
+) -> io::Result<()> {
+    let mut buf = vec![0u8; FALLBACK_CHUNK.min(chunk)];
     loop {
         let n = match from.try_read(&mut buf) {
             Ok(n) => n,
@@ -214,10 +214,8 @@ async fn one_way_buffered(from: &TcpStream, to: &TcpStream, count: impl Fn(u64))
 /// Relay both directions of an established connection until both sides are
 /// done. `prefix` is what the sniffer already read off the client: it goes
 /// upstream first. `vless_head` says the upstream still owes a vless response
-/// head. A `tracker` feeds the Clash view and makes `DELETE
-/// /connections/{id}` end the relay; without one the loop just moves the bytes
-/// — the kernel path must not cost the connection its `splice(2)` because the
-/// connection registry happens to be off.
+/// head. The optional tracker accounts traffic, applies the session limits
+/// and interrupts both directions when the node closes the connection.
 pub(crate) async fn relay(
     client: &TcpStream,
     upstream: &TcpStream,
@@ -231,47 +229,16 @@ pub(crate) async fn relay(
             tracker.add_upload(prefix.len() as u64);
         }
     }
-    let client_to_up = one_way(client, upstream, false, |n| {
+    let chunk = tracker.map_or_else(pipe_size, |t| t.limits.chunk(pipe_size()));
+    let client_to_up = one_way(client, upstream, false, chunk, |n| {
         if let Some(tracker) = tracker {
             tracker.add_upload(n);
         }
     });
-    let up_to_client = one_way(upstream, client, vless_head, |n| {
+    let up_to_client = one_way(upstream, client, vless_head, chunk, |n| {
         if let Some(tracker) = tracker {
             tracker.add_download(n);
         }
     });
-    let both = async {
-        let mut client_to_up = std::pin::pin!(client_to_up);
-        let mut up_to_client = std::pin::pin!(up_to_client);
-        tokio::select! {
-            res = &mut client_to_up => {
-                res?;
-                // Client closed write (sent FIN). Upstream write is shut down.
-                // Allow upstream to finish sending its reply within HALF_CLOSE_TIMEOUT.
-                if let Ok(Err(err)) = tokio::time::timeout(HALF_CLOSE_TIMEOUT, up_to_client).await {
-                    return Err(err);
-                }
-                Ok(())
-            }
-            res = &mut up_to_client => {
-                res?;
-                // Upstream closed write (sent FIN). Client write is shut down.
-                // Allow client to finish sending its tail within HALF_CLOSE_TIMEOUT.
-                if let Ok(Err(err)) = tokio::time::timeout(HALF_CLOSE_TIMEOUT, client_to_up).await {
-                    return Err(err);
-                }
-                Ok(())
-            }
-        }
-    };
-    let Some(tracker) = tracker else {
-        return both.await;
-    };
-    let signal = tracker.close_signal();
-    tokio::select! {
-        biased;
-        result = both => result,
-        _ = signal.wait() => Err(super::closed_by_api()),
-    }
+    super::relay_pair(client_to_up, up_to_client, tracker).await
 }

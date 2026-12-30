@@ -1,4 +1,4 @@
-//! Mux.Cool multiplexing over a vmess stream (reference `sing-mux`).
+//! sing-mux multiplexing over a VLESS or VMess stream.
 //!
 //! The session is a CONNECT request to the magic destination
 //! `sp.mux.sing-box.arpa:444`, in front of which sits the protocol handshake
@@ -42,7 +42,6 @@ pub struct MuxOptions {
     pub min_streams: usize,
     pub max_streams: usize,
     pub padding: bool,
-    pub explicit_min_streams: bool,
 }
 
 impl MuxOptions {
@@ -71,7 +70,6 @@ impl MuxOptions {
         let max_connections = number("max_connections");
         let raw_min_streams = number("min_streams");
         let max_streams = number("max_streams");
-        let explicit_min_streams = raw_min_streams > 0;
         let min_streams = if max_streams == 0 && max_connections == 0 && raw_min_streams == 0 {
             8
         } else {
@@ -91,7 +89,6 @@ impl MuxOptions {
                 .get("padding")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            explicit_min_streams,
         })
     }
 
@@ -575,12 +572,7 @@ impl Client {
             return Some(Arc::clone(session));
         }
         if sessions.len() < max_conns {
-            let threshold = if self.options.explicit_min_streams {
-                self.options.min_streams.max(1)
-            } else {
-                1
-            };
-            if (streams as usize) < threshold {
+            if (streams as usize) < self.options.min_streams.max(1) {
                 return Some(Arc::clone(session));
             }
             return None;

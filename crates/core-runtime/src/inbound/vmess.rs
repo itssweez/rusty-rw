@@ -1,27 +1,24 @@
-//! vmess as a server inbound (F5). The request header is the mirror of what
-//! `outbound::vmess` seals, so every piece comes from there: the same KDF
-//! salts, the same auth id, the same framing -- with the request and response
-//! keys swapped, because on the other side of the connection they are the
-//! other way round. Reference: `sing-vmess.Service.NewConnection` and
-//! `rawServerConn.writeResponse`.
+//! VMess server inbound. Shares header and body primitives with `outbound::vmess`.
+//! For direct UDP each decoded VMess record supplies one datagram to the relay.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::sync::watch;
 
-use super::tls::ServerTls;
+use super::proxy::{Listener, Settings, UserTable};
 use super::transport::Transport;
-use super::udp::{relay_stream_datagrams, udp_destination};
-use crate::inbound::{AnyStream, AnyWrite, ClientConn, Target, drive_framed, parse_listen};
+use super::udp::{CarrierActivity, relay_stream_datagrams};
+use crate::inbound::{AnyStream, AnyWrite, ClientConn, Target, drive_authenticated};
 use crate::logging;
-use crate::outbound::vmess::framing::{BodyWriter, FrameAssembler, WRITE_CHUNK, write_batch};
+use crate::outbound::vmess::framing::{BodyWriter, FrameAssembler};
 use crate::outbound::vmess::kdf::{cmd_key, crc32_ieee, kdf, kdf16, parse_uuid};
 use crate::outbound::vmess::wire::{derive_response_keys, gcm_open, gcm_seal};
 use crate::route::Router;
@@ -38,11 +35,8 @@ const SALT_RESP_IV: &[u8] = b"AEAD Resp Header IV";
 
 const COMMAND_TCP: u8 = 1;
 const COMMAND_UDP: u8 = 2;
+const COMMAND_MUX: u8 = 3;
 
-/// `[version][addonsLen]`, what the UDP command answers with instead of the
-/// sealed response header: the packet path has no codec, so there is nothing
-/// to key a header with.
-const PACKET_RESPONSE_HEAD: [u8; 2] = [0x00, 0x00];
 const OPT_CHUNK_STREAM: u8 = 0x01;
 const OPT_CHUNK_MASKING: u8 = 0x04;
 const OPT_GLOBAL_PADDING: u8 = 0x08;
@@ -54,13 +48,13 @@ const AUTH_WINDOW_SECS: i64 = 120;
 
 /// The edge belongs to the window, one second past it does not.
 fn timestamp_fresh(now: i64, timestamp: i64) -> bool {
-    (now - timestamp).abs() <= AUTH_WINDOW_SECS
+    now.abs_diff(timestamp) <= AUTH_WINDOW_SECS as u64
 }
 
 /// One configured user. The auth id is an AES block encrypted under a key only
 /// this user's uuid produces, so a server tries every user and checks whether
 /// the decrypted block is a well-formed, fresh timestamp.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct User {
     name: String,
     key: [u8; 16],
@@ -69,7 +63,7 @@ struct User {
 
 /// `replay.NewSimple(120s)`: one decrypted id may be used once.
 #[derive(Default)]
-struct Replay {
+pub(super) struct Replay {
     seen: Mutex<HashMap<[u8; 16], i64>>,
 }
 
@@ -90,18 +84,69 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
+type Users = HashMap<[u8; 16], User>;
+
+fn accounts(obj: &Value, at: &str) -> anyhow::Result<Users> {
+    let list = obj["users"]
+        .as_array()
+        .filter(|users| !users.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("{at}: missing users or empty user list"))?;
+    let mut users = Users::with_capacity(list.len());
+    for (index, entry) in list.iter().enumerate() {
+        let raw = entry
+            .get("id")
+            .or_else(|| entry.get("uuid"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("{at}.users[{index}]: missing uuid"))?;
+        let uuid = parse_uuid(raw).map_err(|e| anyhow::anyhow!("{at}.users[{index}]: {e}"))?;
+        let name = entry
+            .get("email")
+            .or_else(|| entry.get("name"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| index.to_string(), str::to_owned);
+        let key = cmd_key(&uuid);
+        let user = User {
+            name,
+            auth_key: kdf16(&key, &[SALT_AUTH_ID]),
+            key,
+        };
+        anyhow::ensure!(
+            users.insert(key, user).is_none(),
+            "{at}.users[{index}]: duplicate uuid"
+        );
+    }
+    Ok(users)
+}
+
+pub(super) fn check_users(obj: &Value, at: &str) -> anyhow::Result<()> {
+    accounts(obj, at).map(drop)
+}
+
 pub struct Vmess {
-    listener: TcpListener,
+    connections: super::Connections,
+    listener: Listener,
+    pub(crate) settings: watch::Sender<Settings>,
     tag: String,
     router: Arc<Router>,
-    users: Arc<Vec<User>>,
+    users: watch::Sender<Users>,
     replay: Arc<Replay>,
-    tls: Option<Arc<ServerTls>>,
-    transport: Option<Arc<Transport>>,
 }
 
 impl Vmess {
+    pub(crate) fn users(&self) -> UserTable {
+        UserTable::new(&self.users, accounts, |t| t, |t| t)
+    }
+
     pub async fn bind(obj: &Value, router: Arc<Router>) -> anyhow::Result<Self> {
+        Self::bind_with(obj, router, &mut Default::default())
+    }
+
+    pub(crate) fn bind_with(
+        obj: &Value,
+        router: Arc<Router>,
+        sockets: &mut super::Sockets,
+    ) -> anyhow::Result<Self> {
         let object = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("inbound: must be an object"))?;
@@ -111,47 +156,17 @@ impl Vmess {
             .unwrap_or("vmess")
             .to_string();
         let at = format!("inbound[{tag}]");
-        let list = object
-            .get("users")
-            .and_then(Value::as_array)
-            .ok_or_else(|| anyhow::anyhow!("{at}: missing users"))?;
-        if list.is_empty() {
-            anyhow::bail!("{at}: users is required and must not be empty");
-        }
-        let mut users = Vec::with_capacity(list.len());
-        for (index, entry) in list.iter().enumerate() {
-            let raw = entry
-                .get("uuid")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("{at}.users[{index}]: missing uuid"))?;
-            let uuid = parse_uuid(raw).map_err(|e| anyhow::anyhow!("{at}.users[{index}]: {e}"))?;
-            let name = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let key = cmd_key(&uuid);
-            users.push(User {
-                name: if name.is_empty() {
-                    index.to_string()
-                } else {
-                    name
-                },
-                auth_key: kdf16(&key, &[SALT_AUTH_ID]),
-                key,
-            });
-        }
-        let listen = parse_listen(object, &at)?;
-        let listener = super::bind_tcp(std::net::SocketAddr::from(listen))
-            .map_err(|e| anyhow::anyhow!("{at}: bind {}:{}: {e}", listen.0, listen.1))?;
+        let users = sockets.sessions.users(|| accounts(obj, &at))?;
+        let settings = sockets.settings(obj, &at)?;
+        let listener = Listener::bind(obj, &at, sockets)?;
         Ok(Self {
+            connections: sockets.sessions.connections(),
             listener,
             tag,
             router,
-            users: Arc::new(users),
-            replay: Arc::new(Replay::default()),
-            tls: ServerTls::from_inbound(obj, &at)?,
-            transport: Transport::from_inbound(obj, &at)?.map(Arc::new),
+            users,
+            settings,
+            replay: sockets.sessions.replay.get_or_insert_default().clone(),
         })
     }
 
@@ -159,31 +174,105 @@ impl Vmess {
         self.listener.local_addr()
     }
 
+    pub(crate) fn shutdown_endpoint(&self) -> Option<crate::QuicEndpoint> {
+        self.listener.shutdown_endpoint()
+    }
+
     pub async fn serve(self) {
+        let listener = match self.listener {
+            Listener::Tcp(listener) => listener,
+            Listener::Unix(listener) => {
+                return super::unix::serve(
+                    listener,
+                    self.connections,
+                    self.settings,
+                    move |stream, peer, settings| {
+                        wrapped(
+                            stream,
+                            settings.transport(),
+                            peer,
+                            super::unix::ADDRESS,
+                            self.users.subscribe(),
+                            self.replay.clone(),
+                            self.tag.clone(),
+                            self.router.clone(),
+                        )
+                    },
+                )
+                .await;
+            }
+            Listener::Kcp(_) => unreachable!("mKCP does not support VMess"),
+            Listener::H3(h3) => {
+                return h3
+                    .serve(&self.settings, |stream, peer, local| {
+                        handle(
+                            stream,
+                            peer,
+                            local,
+                            self.users.subscribe(),
+                            self.replay.clone(),
+                            self.tag.clone(),
+                            self.router.clone(),
+                        )
+                    })
+                    .await;
+            }
+        };
+        let mut connections = self.connections.lock().await;
         loop {
-            match self.listener.accept().await {
-                Ok((stream, peer)) => {
+            match listener.accept().await {
+                Ok((mut stream, peer)) => {
                     logging::debug(format_args!("vmess accept from {peer}"));
                     let _ = stream.set_nodelay(true);
-                    let users = Arc::clone(&self.users);
+                    let users = self.users.subscribe();
                     let replay = Arc::clone(&self.replay);
                     let tag = self.tag.clone();
                     let router = Arc::clone(&self.router);
-                    let tls = self.tls.clone();
-                    let transport = self.transport.clone();
-                    tokio::spawn(async move {
+                    let (tls, mask, transport, proxy_protocol) = {
+                        let settings = self.settings.borrow();
+                        (
+                            settings.tls.clone(),
+                            settings.mask.clone(),
+                            settings.transport(),
+                            settings.proxy_protocol,
+                        )
+                    };
+                    while connections.try_join_next().is_some() {}
+                    connections.spawn(async move {
+                        let Some(peer) =
+                            super::proxy_protocol::source(&mut stream, peer, proxy_protocol).await
+                        else {
+                            return;
+                        };
                         let local = stream.local_addr().unwrap_or(peer);
-                        let result = match tls {
-                            Some(tls) => match tls.accept(stream).await {
-                                Ok(stream) => {
-                                    wrapped(
-                                        stream, transport, peer, local, users, replay, tag, router,
-                                    )
+                        let result = match (mask, tls) {
+                            (Some(mask), tls) => {
+                                match super::proxy::accept_masked(stream, mask, tls, peer, local)
                                     .await
+                                {
+                                    Ok(stream) => {
+                                        wrapped(
+                                            stream, transport, peer, local, users, replay, tag,
+                                            router,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
                                 }
-                                Err(err) => Err(err),
-                            },
-                            None => {
+                            }
+                            (None, Some(tls)) => {
+                                match tls.accept_from(stream, Some((peer, local))).await {
+                                    Ok(stream) => {
+                                        wrapped(
+                                            stream, transport, peer, local, users, replay, tag,
+                                            router,
+                                        )
+                                        .await
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            (None, None) => {
                                 wrapped(stream, transport, peer, local, users, replay, tag, router)
                                     .await
                             }
@@ -210,7 +299,7 @@ async fn wrapped<S>(
     transport: Option<Arc<Transport>>,
     peer: SocketAddr,
     local: SocketAddr,
-    users: Arc<Vec<User>>,
+    users: watch::Receiver<Users>,
     replay: Arc<Replay>,
     tag: String,
     router: Arc<Router>,
@@ -228,7 +317,8 @@ where
             // anything else here carries exactly one session. The session's
             // own error is the one line that describes it, logged here
             // whatever the shape.
-            crate::inbound::transport::serve_sessions(accepted, move |stream| {
+            crate::inbound::transport::serve_sessions(accepted, move |stream, forwarded| {
+                let peer = forwarded.unwrap_or(peer);
                 let users = users.clone();
                 let replay = replay.clone();
                 let tag = tag.clone();
@@ -254,14 +344,14 @@ struct Request {
     option: u8,
     security: u8,
     command: u8,
-    destination: Target,
+    destination: Option<Target>,
 }
 
 async fn handle<S>(
     mut stream: S,
     peer: SocketAddr,
     local: SocketAddr,
-    users: Arc<Vec<User>>,
+    mut users: watch::Receiver<Users>,
     replay: Arc<Replay>,
     tag: String,
     router: Arc<Router>,
@@ -269,22 +359,44 @@ async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let request = read_request(&mut stream, &users, &replay).await?;
-    if request.command != COMMAND_TCP && request.command != COMMAND_UDP {
-        return Err(io::Error::other(format!(
-            "command {} is not implemented by this server",
-            request.command
-        )));
+    let request = super::before(
+        super::handshake_deadline(),
+        read_request(&mut stream, &users, &replay),
+    )
+    .await?;
+    let user = request.user.clone();
+    let carrier = request.command != COMMAND_TCP
+        || request
+            .destination
+            .as_ref()
+            .is_some_and(crate::inbound::mux::is_mux_target);
+    tokio::select! {
+        biased;
+        _ = users.wait_for(|table| table.get(&user.key) != Some(&user)) => Ok(()),
+        _ = crate::clash_state::carrier_kicked(&user.name, peer.ip()), if carrier => Ok(()),
+        result = relay(stream, peer, local, request, tag, router) => result,
     }
+}
+
+async fn relay<S>(
+    mut stream: S,
+    peer: SocketAddr,
+    local: SocketAddr,
+    request: Request,
+    tag: String,
+    router: Arc<Router>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     // legacy: aes-128-cfb under a key hashed from the auth id's timestamp
     if request.security == crate::outbound::vmess::SEC_LEGACY {
         return Err(io::Error::other(
             "aes-128-cfb with a SHA1 key is not implemented by this server",
         ));
     }
-    // 3 and 4 seal the body; 5 (none) and 6 (zero) leave it in the clear. sing-box
-    // picks zero for a vmess outbound that sits on TLS, and without the option
-    // bit for chunked bodies the payload is the bare stream, no frames at all.
+    // Security 3 and 4 seal the body. With none (5) or zero (6) and chunking
+    // disabled the relay reads the TCP stream or length-prefixed UDP directly.
     if !matches!(request.security, 3..=6) {
         return Err(io::Error::other(format!(
             "vmess security {} is not implemented by this server",
@@ -294,46 +406,19 @@ where
     let bare_body = matches!(request.security, 5 | 6) && request.option & OPT_CHUNK_STREAM == 0;
     let (response_key, response_iv) =
         derive_response_keys(&request.request_key, &request.request_iv);
-    // The answer is four bytes -- `[responseHeader][option][0][0]` -- behind an
-    // AEAD length block. The client reads it before anything else, so it goes
-    // out now; the reference defers it to the first write, which only a client
-    // that speaks first can tell apart.
-    let answer = seal_response_header(
-        &response_key,
-        &response_iv,
-        request.response_header,
-        request.option,
-    );
-
-    if request.command == COMMAND_UDP {
-        // vmess datagrams ride the raw stream, not the body codec: `[len:u16]`
-        // in front of each one delimits itself, so the codec that carries a TCP
-        // stream has nothing to do here. What the client reads first is the bare
-        // `[version][addonsLen]` pair rather than the sealed header above --
-        // `serverPacketConn` writes those two bytes and nothing else, because
-        // there is no codec here to key them with.
-        let dest = udp_destination(&request.destination)?;
-        logging::info(format_args!(
-            "vmess [{}] inbound packet connection to {dest}",
-            request.user.name
-        ));
-        stream.write_all(&PACKET_RESPONSE_HEAD).await?;
-        let (reader, writer) = tokio::io::split(stream);
-        return relay_stream_datagrams(
-            reader,
-            Arc::new(tokio::sync::Mutex::new(Box::new(writer) as AnyWrite)),
-            peer,
-            dest,
-            &tag,
-            &router,
-        )
-        .await;
+    let datagram = request.command == COMMAND_UDP;
+    if datagram && bare_body {
+        // Unchunked none/zero packet connections use a bare response.
+        stream.write_all(&[0, 0]).await?;
+    } else {
+        let answer = seal_response_header(
+            &response_key,
+            &response_iv,
+            request.response_header,
+            request.option,
+        );
+        stream.write_all(&answer).await?;
     }
-
-    // The client reads it before anything else, so it goes out now; the
-    // reference defers it to the first write, which only a client that speaks
-    // first can tell apart.
-    stream.write_all(&answer).await?;
 
     let global_padding = request.option & OPT_GLOBAL_PADDING != 0;
     let chunk_masking = request.option & OPT_CHUNK_MASKING != 0;
@@ -342,6 +427,7 @@ where
         Box::new(stream)
     } else {
         Box::new(ServerStream {
+            datagram,
             inner: Box::new(stream),
             // what the client writes is keyed with the request keys on both sides
             read: FrameAssembler::new(
@@ -362,7 +448,7 @@ where
                     &response_iv,
                     global_padding,
                     chunk_masking,
-                    authenticated_length,
+                    authenticated_length.then_some((&request.request_key, &request.request_iv)),
                 ),
                 flushing: None,
                 spare: Vec::new(),
@@ -370,35 +456,88 @@ where
             },
         })
     };
-    if request.command == 3 || crate::inbound::mux::is_mux_target(&request.destination) {
+    let Some(destination) = request.destination else {
+        use super::proxy::mux_cool::{self, Carrier};
+        let name = &request.user.name;
+        let seconds = crate::clash_state::policy::limits_for(Some(&tag), Some(name)).idle;
+        if seconds == 0 {
+            return Ok(());
+        }
+        let activity = CarrierActivity::default();
+        let relay = mux_cool::serve(
+            Box::new(MuxStream(framed, activity.clone())),
+            peer,
+            local,
+            &tag,
+            &router,
+            Carrier::Vmess(name),
+        );
+        return tokio::select! {
+            result = relay => result,
+            _ = activity.idle(Duration::from_secs(seconds.into())) => Ok(()),
+        };
+    };
+    if datagram {
+        logging::info(format_args!(
+            "vmess [{}] inbound packet connection to {destination}",
+            request.user.name
+        ));
+        let (reader, writer) = tokio::io::split(framed);
+        return relay_stream_datagrams(
+            reader,
+            Arc::new(tokio::sync::Mutex::new(Box::new(writer) as AnyWrite)),
+            peer,
+            destination,
+            &tag,
+            &router,
+            request.user.name,
+            (local, None),
+        )
+        .await;
+    }
+
+    if crate::inbound::mux::is_mux_target(&destination) {
         logging::info(format_args!(
             "vmess [{}] inbound mux session",
             request.user.name
         ));
-        return crate::inbound::mux::serve_mux(framed, peer, local, &tag, &router).await;
+        return crate::inbound::mux::serve_mux(
+            framed,
+            peer,
+            local,
+            &tag,
+            &router,
+            request.user.name,
+        )
+        .await;
     }
     logging::info(format_args!(
         "vmess [{}] inbound connection to {}",
-        request.user.name, request.destination
+        request.user.name, destination
     ));
-    drive_framed(
+    drive_authenticated(
         ClientConn::framed(framed, local),
         peer,
-        request.destination,
+        destination,
         &tag,
         &router,
+        Some(request.user.name),
     )
     .await
 }
 
 /// authID || GCM(length, AAD=authID) || connNonce(8) || GCM(header, AAD=authID).
-async fn read_request<S>(stream: &mut S, users: &[User], replay: &Replay) -> io::Result<Request>
+async fn read_request<S>(
+    stream: &mut S,
+    users: &watch::Receiver<Users>,
+    replay: &Replay,
+) -> io::Result<Request>
 where
     S: AsyncRead + Unpin,
 {
     let mut auth_id = [0u8; 16];
     stream.read_exact(&mut auth_id).await?;
-    let (user, decoded, timestamp) = find_user(users, &auth_id)?;
+    let (user, decoded, timestamp) = find_user(users.borrow().values(), &auth_id)?;
     if !timestamp_fresh(unix_now(), timestamp) {
         return Err(io::Error::other("bad timestamp"));
     }
@@ -424,7 +563,7 @@ where
     let hdr_key = kdf16(&user.key, &[SALT_HDR_KEY, &auth_id, &conn_nonce]);
     let hdr_nonce = nonce(&user.key, SALT_HDR_IV, &auth_id, &conn_nonce);
     let plain = gcm_open(&hdr_key, &hdr_nonce, &auth_id, &mut sealed_header)?;
-    parse_header(&user, &sealed_header[..plain])
+    parse_header(user, &sealed_header[..plain])
 }
 
 fn nonce(key: &[u8; 16], salt: &[u8], auth_id: &[u8; 16], conn_nonce: &[u8; 8]) -> [u8; 12] {
@@ -435,7 +574,10 @@ fn nonce(key: &[u8; 16], salt: &[u8], auth_id: &[u8; 16], conn_nonce: &[u8; 8]) 
 
 /// The auth id decrypts to `i64 seconds || 4 random || crc32 of the first 12`
 /// under this user's key, so a wrong user leaves no valid checksum behind.
-fn find_user(users: &[User], auth_id: &[u8; 16]) -> io::Result<(User, [u8; 16], i64)> {
+fn find_user<'a>(
+    users: impl IntoIterator<Item = &'a User>,
+    auth_id: &[u8; 16],
+) -> io::Result<(User, [u8; 16], i64)> {
     use aes::cipher::{BlockDecrypt as _, KeyInit as _};
     for user in users {
         let cipher = aes::Aes128::new_from_slice(&user.auth_key).expect("aes key length");
@@ -452,11 +594,11 @@ fn find_user(users: &[User], auth_id: &[u8; 16]) -> io::Result<(User, [u8; 16], 
     Err(io::Error::other("bad request"))
 }
 
-fn parse_header(user: &User, header: &[u8]) -> io::Result<Request> {
+fn parse_header(user: User, header: &[u8]) -> io::Result<Request> {
     if header.first() != Some(&1) {
         return Err(io::Error::other("bad version"));
     }
-    if header.len() < 38 {
+    if header.len() < 41 {
         return Err(io::Error::other("bad header"));
     }
     let request_iv: [u8; 16] = header[1..17].try_into().expect("16 bytes");
@@ -467,45 +609,50 @@ fn parse_header(user: &User, header: &[u8]) -> io::Result<Request> {
     let security = header[35] & 0x0f;
     let command = header[37];
     match command {
-        1..=3 => {}
+        COMMAND_TCP | COMMAND_UDP | COMMAND_MUX => {}
         other => return Err(io::Error::other(format!("unknown command: {other}"))),
     }
-    // the address follows the fixed 38 bytes, port first (`portFirst` serializer)
+    // Mux.Cool puts each destination in its New frame, not in this header.
     let mut at = 38usize;
-    let port = u16::from_be_bytes([header[at], header[at + 1]]);
-    at += 2;
-    let destination = match header.get(at) {
-        Some(0x01) => {
-            let addr: [u8; 4] = header
-                .get(at + 1..at + 5)
-                .ok_or_else(|| io::Error::other("bad header"))?
-                .try_into()
-                .expect("4 bytes");
-            at += 5;
-            Target::Ip(SocketAddr::from((addr, port)))
-        }
-        Some(0x02) => {
-            let len = usize::from(
-                *header
-                    .get(at + 1)
-                    .ok_or_else(|| io::Error::other("bad header"))?,
-            );
-            let host = header
-                .get(at + 2..at + 2 + len)
-                .ok_or_else(|| io::Error::other("bad header"))?;
-            at += 2 + len;
-            Target::Domain(String::from_utf8_lossy(host).into_owned(), port)
-        }
-        Some(0x03) => {
-            let addr: [u8; 16] = header
-                .get(at + 1..at + 17)
-                .ok_or_else(|| io::Error::other("bad header"))?
-                .try_into()
-                .expect("16 bytes");
-            at += 17;
-            Target::Ip(SocketAddr::from((addr, port)))
-        }
-        _ => return Err(io::Error::other("bad address type")),
+    let destination = if command == COMMAND_MUX {
+        None
+    } else {
+        let port = u16::from_be_bytes([header[at], header[at + 1]]);
+        at += 2;
+        let destination = match header.get(at) {
+            Some(0x01) => {
+                let addr: [u8; 4] = header
+                    .get(at + 1..at + 5)
+                    .ok_or_else(|| io::Error::other("bad header"))?
+                    .try_into()
+                    .expect("4 bytes");
+                at += 5;
+                Target::Ip(SocketAddr::from((addr, port)))
+            }
+            Some(0x02) => {
+                let len = usize::from(
+                    *header
+                        .get(at + 1)
+                        .ok_or_else(|| io::Error::other("bad header"))?,
+                );
+                let host = header
+                    .get(at + 2..at + 2 + len)
+                    .ok_or_else(|| io::Error::other("bad header"))?;
+                at += 2 + len;
+                Target::Domain(String::from_utf8_lossy(host).into_owned(), port)
+            }
+            Some(0x03) => {
+                let addr: [u8; 16] = header
+                    .get(at + 1..at + 17)
+                    .ok_or_else(|| io::Error::other("bad header"))?
+                    .try_into()
+                    .expect("16 bytes");
+                at += 17;
+                Target::Ip(SocketAddr::from((addr, port)))
+            }
+            _ => return Err(io::Error::other("bad address type")),
+        };
+        Some(destination)
     };
     // padding and the trailing four bytes are skipped unread, exactly as the
     // reference does -- the header is authenticated with AEAD either way
@@ -513,7 +660,7 @@ fn parse_header(user: &User, header: &[u8]) -> io::Result<Request> {
         return Err(io::Error::other("bad padding"));
     }
     Ok(Request {
-        user: user.clone(),
+        user,
         request_key,
         request_iv,
         response_header,
@@ -546,9 +693,50 @@ fn seal_response_header(
     out
 }
 
-/// The framed connection: reads with the request keys, writes with the response
-/// keys, which is the client's `VmessStream` with the two sides swapped.
+// Count decoded VMess traffic, including Mux control frames and replies on other streams.
+struct MuxStream(AnyStream, CarrierActivity);
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        if buf.filled().len() > before {
+            self.1.update();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = ready!(Pin::new(&mut self.0).poll_write(cx, buf))?;
+        if n > 0 {
+            self.1.update();
+        }
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// Reads the request body and writes the response body with their respective
+/// keys. Authenticated lengths use the request keys in both directions.
 struct ServerStream {
+    datagram: bool,
     inner: AnyStream,
     read: FrameAssembler,
     write: WriterState,
@@ -558,8 +746,7 @@ struct WriterState {
     body: BodyWriter,
     /// a frame being drained onto the socket, and how far it has got
     flushing: Option<(Vec<u8>, usize)>,
-    /// the frame buffer between writes: a batch is 60 KiB, so a fresh one per
-    /// `poll_write` is an allocation and a cold page fault every 60 KiB of stream
+    /// Reused for the next stream batch or datagram.
     spare: Vec<u8>,
     consumed: usize,
 }
@@ -571,7 +758,7 @@ impl AsyncRead for ServerStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.as_mut().get_mut();
-        this.read.poll_read(&mut this.inner, cx, buf)
+        this.read.poll_read(&mut this.inner, cx, buf, this.datagram)
     }
 }
 
@@ -604,17 +791,8 @@ impl AsyncWrite for ServerStream {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            let batch = buf.len().min(write_batch());
             let mut frame = std::mem::take(&mut this.write.spare);
-            frame.clear();
-            let mut taken = 0;
-            while taken < batch {
-                let take = (batch - taken).min(WRITE_CHUNK);
-                this.write
-                    .body
-                    .frame_into(&buf[taken..taken + take], &mut frame)?;
-                taken += take;
-            }
+            let taken = this.write.body.write_into(buf, &mut frame, this.datagram)?;
             this.write.flushing = Some((frame, 0));
             this.write.consumed = taken;
         }

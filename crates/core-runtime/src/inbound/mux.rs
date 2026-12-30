@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::inbound::{ClientConn, Target, drive_framed};
+use crate::inbound::{ClientConn, Target, drive_authenticated};
 use crate::logging;
 use crate::outbound::mux::{MUX_DESTINATION, MUX_PORT};
 use crate::outbound::transport::h2io::{H2Io, H2Stream, server_builder};
@@ -39,6 +39,7 @@ pub async fn serve_mux(
     local: SocketAddr,
     tag: &str,
     router: &Arc<Router>,
+    user: String,
 ) -> io::Result<()> {
     // 1. Read session handshake: [version, protocol]
     let mut session_head = [0u8; 2];
@@ -86,7 +87,9 @@ pub async fn serve_mux(
     ));
 
     // 3. Accept multiplexed streams
+    let mut streams = tokio::task::JoinSet::new();
     while let Some(result) = connection.accept().await {
+        while streams.try_join_next().is_some() {}
         let (request, mut respond) = match result {
             Ok(v) => v,
             Err(e) => {
@@ -116,7 +119,8 @@ pub async fn serve_mux(
         let router = Arc::clone(router);
         let tag = tag.to_string();
 
-        tokio::spawn(async move {
+        let user = user.clone();
+        streams.spawn(async move {
             // Read stream request: 2 bytes flags, then Target
             let mut flags = [0u8; 2];
             if let Err(e) = h2_io.read_exact(&mut flags).await {
@@ -155,10 +159,13 @@ pub async fn serve_mux(
                 } else {
                     crate::inbound::udp::DatagramFrame::LengthPrefixed
                 };
-                let hub = crate::inbound::udp::UdpHub::new(
+                let hub = crate::inbound::udp::UdpHub::with_metadata(
                     Arc::clone(&router),
                     crate::inbound::udp::DEFAULT_UDP_TIMEOUT,
                     frame,
+                    Some(user),
+                    Some(local),
+                    None,
                 );
                 let _stop_hub = crate::inbound::udp::StopHub(Arc::clone(&hub));
                 let reply = crate::inbound::udp::Reply::Stream(writer);
@@ -195,7 +202,7 @@ pub async fn serve_mux(
                 ));
 
                 let client = ClientConn::framed(Box::new(h2_io), local);
-                let _ = drive_framed(client, peer, target, &tag, &router).await;
+                let _ = drive_authenticated(client, peer, target, &tag, &router, Some(user)).await;
             }
         });
     }
@@ -247,14 +254,14 @@ where
 }
 
 /// Helper stream that yields prefixed bytes before reading from inner stream.
-struct PrefixedStream {
+pub(super) struct PrefixedStream {
     prefix: Vec<u8>,
     pos: usize,
-    inner: crate::inbound::AnyStream,
+    pub(super) inner: crate::inbound::AnyStream,
 }
 
 impl PrefixedStream {
-    fn new(prefix: Vec<u8>, inner: crate::inbound::AnyStream) -> Self {
+    pub(super) fn new(prefix: Vec<u8>, inner: crate::inbound::AnyStream) -> Self {
         Self {
             prefix,
             pos: 0,

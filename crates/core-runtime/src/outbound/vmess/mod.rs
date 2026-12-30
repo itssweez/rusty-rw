@@ -1,7 +1,6 @@
 //! vmess outbound: AEAD request header (alterId == 0) with AES-128-GCM,
 //! chacha20-poly1305, or no body encryption, plus optional chunk masking,
-//! global padding, and authenticated length. Legacy CFB headers, transports,
-//! and UDP packet commands are not implemented yet.
+//! global padding, authenticated length and XUDP.
 
 pub(crate) mod framing;
 pub(crate) mod kdf;
@@ -9,7 +8,6 @@ pub(crate) mod wire;
 
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use cfb_mode::cipher::KeyIvInit;
@@ -17,14 +15,12 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use crate::inbound::{AnyStream, Target};
-use crate::outbound::mux;
-use crate::outbound::packet::{CMD_TCP, PacketEncoding, spawn_packet_bridge};
+use crate::outbound::packet::{CMD_UDP, PacketEncoding, spawn_packet_bridge};
 use crate::outbound::proxy::server_endpoint;
+use crate::outbound::secure::{Carrier, Multiplex};
 use crate::outbound::shadowsocks::crypto::random_bytes;
 use crate::outbound::transport::Transport;
-use crate::outbound::vmess::framing::{
-    BodyWriter, CfbDecrypt, CfbEncrypt, FrameAssembler, WRITE_CHUNK, write_batch,
-};
+use crate::outbound::vmess::framing::{BodyWriter, CfbDecrypt, CfbEncrypt, FrameAssembler};
 use crate::outbound::vmess::wire::{
     derive_response_keys, legacy_header_hash, legacy_response_keys, legacy_time_iv,
     response_header_keys, seal_request_header, unix_now,
@@ -52,11 +48,17 @@ pub struct Vmess {
     alter_key: Option<[u8; 16]>,
     transport: Transport,
     tls: Option<TlsOptions>,
-    /// how datagrams are framed on the stream, see `packet`
+    /// Selects the command and packet bridge. For direct AEAD UDP, framing
+    /// replaces the bridge's length prefix with the VMess record boundary.
     packet_encoding: PacketEncoding,
-    /// Mux.Cool session pool; `None` when multiplexing is off
-    mux: Option<Arc<mux::Client>>,
+    mux: Multiplex,
     pub dial: crate::outbound::dial::DialOptions,
+}
+
+impl Carrier for Vmess {
+    async fn dial_stream(&self, command: u8, target: &Target) -> io::Result<AnyStream> {
+        self.connect_direct(command, target, false).await
+    }
 }
 
 impl Vmess {
@@ -73,12 +75,6 @@ impl Vmess {
         let alter_key = match alter_id {
             0 => None,
             _ => Some(kdf::alter_key(&uuid)),
-        };
-        let multiplex = match obj.get("multiplex") {
-            Some(value) if !value.is_null() => {
-                mux::MuxOptions::parse(value, &format!("{at}.multiplex"))?
-            }
-            _ => mux::MuxOptions::default(),
         };
         let packet_encoding =
             PacketEncoding::parse(obj.get("packet_encoding").and_then(Value::as_str), at)?;
@@ -122,14 +118,7 @@ impl Vmess {
             transport: Transport::parse(obj, at)?,
             tls,
             packet_encoding,
-            mux: if multiplex.min_streams > 0
-                || multiplex.max_connections > 0
-                || multiplex.max_streams > 0
-            {
-                Some(mux::Client::new(multiplex)?)
-            } else {
-                None
-            },
+            mux: Multiplex::parse(obj.get("multiplex"), false, at)?,
             dial: crate::outbound::dial::DialOptions::parse(obj)?,
         })
     }
@@ -181,68 +170,32 @@ impl Vmess {
         }
     }
 
-    /// A datagram relay. vmess packets ride the raw stream after the request
-    /// head, not the body cipher, so only the response header is consumed.
     pub async fn connect_udp(&self, target: &Target) -> io::Result<tokio::net::UdpSocket> {
-        let mut request_key = [0u8; 16];
-        let mut request_iv = [0u8; 16];
-        let mut response_header = [0u8; 1];
-        random_bytes(&mut request_key)?;
-        random_bytes(&mut request_iv)?;
-        random_bytes(&mut response_header)?;
+        if let Some(socket) = self.mux.connect_udp(self, target).await? {
+            return Ok(socket);
+        }
         let mode = self.packet_encoding;
-        let first = self.request(
-            mode.command(),
-            &mode.request_target(target),
-            &request_key,
-            &request_iv,
-            response_header[0],
-        )?;
+        let stream = if mode == PacketEncoding::PacketAddr {
+            self.connect_direct(mode.command(), &mode.request_target(target), true)
+                .await?
+        } else {
+            self.connect_direct(mode.command(), target, false).await?
+        };
         let (local, peer) = crate::outbound::quic::udp_loopback_pair().await?;
-        let (mut stream, consumed) = self
-            .transport
-            .connect_or_dial(
-                self.tls.as_ref(),
-                &self.server,
-                self.port,
-                &first,
-                &self.dial,
-            )
-            .await?;
-        stream.write_all(&first[consumed..]).await?;
-        // The packet path has no codec, so the server answers with the bare
-        // `[version][addonsLen]` pair rather than the sealed response header.
-        // It has to be swallowed here: the relay reads the raw stream, and a
-        // header left in it would be taken for the length of the first
-        // datagram. Both bytes are zero, which is the answer and not a refusal
-        // -- a refused request gets no answer at all, only a closed connection.
-        let mut head = [0u8; 2];
-        stream.read_exact(&mut head).await?;
-        let stream: AnyStream = Box::new(stream);
         spawn_packet_bridge(stream, peer, mode, target.clone());
         Ok(local)
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<AnyStream> {
-        if let Some(mux) = &self.mux {
-            if !mux.has_dialer().await {
-                // a session is opened against the magic destination through the
-                // same request machinery a normal connection uses
-                let copy = self.clone();
-                mux.set_dialer(Arc::new(move || {
-                    let copy = copy.clone();
-                    let target = mux::mux_target();
-                    Box::pin(async move { copy.connect_direct(&target).await })
-                }))
-                .await;
-            }
-            let stream = mux.open(target).await?;
-            return Ok(Box::new(stream));
-        }
-        self.connect_direct(target).await
+        self.mux.connect(self, target).await
     }
 
-    async fn connect_direct(&self, target: &Target) -> io::Result<AnyStream> {
+    async fn connect_direct(
+        &self,
+        command: u8,
+        target: &Target,
+        packet_addr: bool,
+    ) -> io::Result<AnyStream> {
         let mut request_key = [0u8; 16];
         let mut request_iv = [0u8; 16];
         let mut response_header = [0u8; 1];
@@ -251,7 +204,7 @@ impl Vmess {
         random_bytes(&mut response_header)?;
 
         let first = self.request(
-            CMD_TCP,
+            command,
             target,
             &request_key,
             &request_iv,
@@ -270,6 +223,12 @@ impl Vmess {
             .await?;
         stream.write_all(&first[consumed..]).await?;
 
+        let datagram = command == CMD_UDP;
+        if (datagram && self.security == SEC_NONE) || packet_addr {
+            // These unframed packet connections have a two-byte response.
+            stream.read_exact(&mut [0; 2]).await?;
+            return Ok(stream);
+        }
         let (response_key, response_iv) = derive_response_keys(&request_key, &request_iv);
         let (len_key, len_nonce, hdr_key, hdr_nonce) =
             response_header_keys(&response_key, &response_iv);
@@ -280,6 +239,7 @@ impl Vmess {
             None
         };
         Ok(Box::new(VmessStream {
+            datagram,
             inner: stream,
             security: self.security,
             response_header: response_header[0],
@@ -308,7 +268,8 @@ impl Vmess {
                         &request_iv,
                         self.global_padding,
                         true,
-                        self.authenticated_length,
+                        self.authenticated_length
+                            .then_some((&request_key, &request_iv)),
                     ),
                     flushing: None,
                     spare: Vec::new(),
@@ -320,6 +281,7 @@ impl Vmess {
 }
 
 struct VmessStream {
+    datagram: bool,
     inner: AnyStream,
     security: u8,
     response_header: u8,
@@ -361,9 +323,7 @@ enum WritePhase {
 struct WriterState {
     body: BodyWriter,
     flushing: Option<(Vec<u8>, usize)>,
-    /// the frame buffer between writes. A batch is 60 KiB, so allocating one per
-    /// `poll_write` is an allocation and a cold page fault every 60 KiB of stream;
-    /// shadowsocks already keeps its buffer the same way.
+    /// Reused for the next stream batch or datagram.
     spare: Vec<u8>,
     consumed: usize,
 }
@@ -395,7 +355,7 @@ impl AsyncRead for VmessStream {
                     let ReadPhase::Body(assembler) = &mut this.read else {
                         unreachable!("just stored")
                     };
-                    return assembler.poll_read(&mut this.inner, cx, out);
+                    return assembler.poll_read(&mut this.inner, cx, out, this.datagram);
                 }
             };
             match step {
@@ -549,19 +509,8 @@ impl AsyncWrite for VmessStream {
                 if buf.is_empty() {
                     return Poll::Ready(Ok(0));
                 }
-                // everything the caller handed over, up to one batch, leaves in
-                // one frame buffer and one write
-                let batch = buf.len().min(write_batch());
                 let mut frame = std::mem::take(&mut state.spare);
-                frame.clear();
-                let mut taken = 0;
-                while taken < batch {
-                    let take = (batch - taken).min(WRITE_CHUNK);
-                    state
-                        .body
-                        .frame_into(&buf[taken..taken + take], &mut frame)?;
-                    taken += take;
-                }
+                let taken = state.body.write_into(buf, &mut frame, this.datagram)?;
                 state.flushing = Some((frame, 0));
                 state.consumed = taken;
             }

@@ -6,10 +6,82 @@ use tokio::io::AsyncWriteExt;
 
 use crate::inbound::{AnyStream, Target};
 use crate::outbound::mux;
-use crate::outbound::packet::{CMD_MUX, CMD_TCP, PacketEncoding, spawn_packet_bridge};
+use crate::outbound::packet::{CMD_MUX, CMD_RVS, CMD_TCP, PacketEncoding, spawn_packet_bridge};
 use crate::outbound::proxy::server_endpoint;
 use crate::outbound::transport::Transport;
 use crate::tls_client::TlsOptions;
+
+mod mux_cool;
+pub use mux_cool::Portal;
+
+pub(super) trait Carrier: Clone + Send + Sync + 'static {
+    fn dial_stream(
+        &self,
+        command: u8,
+        target: &Target,
+    ) -> impl Future<Output = io::Result<AnyStream>> + Send;
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Multiplex {
+    cool: Option<Arc<mux_cool::Client>>,
+    sing: Option<Arc<mux::Client>>,
+}
+
+impl Multiplex {
+    pub(super) fn parse(value: Option<&Value>, vision: bool, at: &str) -> anyhow::Result<Self> {
+        let Some(value) = value.filter(|v| !v.is_null()) else {
+            return Ok(Self::default());
+        };
+        let mut result = Self::default();
+        if value["protocol"] == "mux.cool" {
+            if value["enabled"] == true {
+                result.cool = Some(Arc::new(mux_cool::Client::new(value, vision, at)?));
+            }
+        } else {
+            let options = mux::MuxOptions::parse(value, &format!("{at}.multiplex"))?;
+            if options.max_connections > 0 {
+                result.sing = Some(mux::Client::new(options)?);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) async fn connect(
+        &self,
+        client: &impl Carrier,
+        target: &Target,
+    ) -> io::Result<AnyStream> {
+        if let Some(pool) = self.cool.as_ref().and_then(|c| c.tcp.as_ref()) {
+            return pool.connect(Some(client), target).await;
+        }
+        if let Some(mux) = &self.sing {
+            if !mux.has_dialer().await {
+                let copy = client.clone();
+                mux.set_dialer(Arc::new(move || {
+                    let copy = copy.clone();
+                    Box::pin(async move { copy.dial_stream(CMD_TCP, &mux::mux_target()).await })
+                }))
+                .await;
+            }
+            return Ok(Box::new(mux.open(target).await?));
+        }
+        client.dial_stream(CMD_TCP, target).await
+    }
+
+    pub(super) async fn connect_udp(
+        &self,
+        client: &impl Carrier,
+        target: &Target,
+    ) -> io::Result<Option<tokio::net::UdpSocket>> {
+        if let Some(cool) = &self.cool
+            && let Some(pool) = cool.udp(target)?
+        {
+            return pool.connect_udp(Some(client), target).await.map(Some);
+        }
+        Ok(None)
+    }
+}
 
 /// vless address block: port first, then ATYP (1=v4, 2=domain, 3=v6) + addr.
 fn encode_vless_target(target: &Target) -> io::Result<Vec<u8>> {
@@ -39,8 +111,7 @@ fn encode_vless_target(target: &Target) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// vless wants a canonical UUID and nothing else, which is not what vmess and
-/// tuic want: those fall back to a UUIDv5 of the raw string
+/// vless wants a canonical UUID. vmess falls back to a UUIDv5 of the raw string
 /// (`vmess::kdf::parse_uuid`). Two functions on purpose -- sharing one would
 /// either hand vless a UUID nobody configured, or refuse vmess names.
 fn parse_uuid(raw: &str) -> io::Result<[u8; 16]> {
@@ -56,7 +127,7 @@ fn parse_uuid(raw: &str) -> io::Result<[u8; 16]> {
     Ok(uuid)
 }
 
-/// The only flow the reference accepts (`vless.NewClient`).
+/// The UDP/443 suffix is a local policy, never part of the VLESS wire flow.
 const FLOW: &str = "xtls-rprx-vision";
 
 /// vless outbound (TCP command, with the `xtls-rprx-vision` flow).
@@ -66,14 +137,21 @@ pub struct Vless {
     port: u16,
     uuid: [u8; 16],
     transport: Transport,
+    encryption: Option<Arc<super::vless_enc::VlessEncryption>>,
     tls: Option<TlsOptions>,
     /// `flow: xtls-rprx-vision` — the payload is framed, see `vision`.
     vision: bool,
+    reject_udp443: bool,
     /// how datagrams are framed on the stream, see `packet`
     packet_encoding: PacketEncoding,
-    /// Mux.Cool session pool; `None` when multiplexing is off
-    mux: Option<Arc<mux::Client>>,
+    mux: Multiplex,
     pub dial: crate::outbound::dial::DialOptions,
+}
+
+impl Carrier for Vless {
+    async fn dial_stream(&self, command: u8, target: &Target) -> io::Result<AnyStream> {
+        self.dial(command, target).await
+    }
 }
 
 impl Vless {
@@ -87,17 +165,11 @@ impl Vless {
         let flow = obj.get("flow").and_then(Value::as_str).unwrap_or("");
         let vision = match flow {
             "" => false,
-            "xtls-rprx-vision" => true,
+            FLOW | "xtls-rprx-vision-udp443" => true,
             other => anyhow::bail!("{at}: vless flow {other:?} is not supported"),
         };
         let transport = Transport::parse(obj, at)?;
         let tls = TlsOptions::from_outbound(obj, &server, at)?;
-        let multiplex = match obj.get("multiplex") {
-            Some(value) if !value.is_null() => {
-                mux::MuxOptions::parse(value, &format!("{at}.multiplex"))?
-            }
-            _ => mux::MuxOptions::default(),
-        };
         let packet_encoding =
             PacketEncoding::parse(obj.get("packet_encoding").and_then(Value::as_str), at)?;
         Ok(Self {
@@ -105,69 +177,78 @@ impl Vless {
             port,
             uuid,
             transport,
+            encryption: super::vless_enc::VlessEncryption::from_config(obj, at)?.map(Arc::new),
             tls,
             vision,
+            reject_udp443: flow == FLOW,
             packet_encoding,
-            mux: if multiplex.min_streams > 0
-                || multiplex.max_connections > 0
-                || multiplex.max_streams > 0
-            {
-                Some(mux::Client::new(multiplex)?)
-            } else {
-                None
-            },
+            mux: Multiplex::parse(obj.get("multiplex"), vision, at)?,
             dial: crate::outbound::dial::DialOptions::parse(obj)?,
         })
     }
 
     pub async fn connect(&self, target: &Target) -> io::Result<AnyStream> {
-        if let Some(mux) = &self.mux {
-            if !mux.has_dialer().await {
-                // a session is opened against the magic destination through the
-                // same request machinery a normal connection uses
-                let copy = self.clone();
-                mux.set_dialer(Arc::new(move || {
-                    let copy = copy.clone();
-                    let target = mux::mux_target();
-                    Box::pin(async move { copy.connect_direct(&target).await })
-                }))
-                .await;
-            }
-            let stream = mux.open(target).await?;
-            return Ok(Box::new(stream));
-        }
-        self.connect_direct(target).await
+        self.mux.connect(self, target).await
     }
 
-    async fn connect_direct(&self, target: &Target) -> io::Result<AnyStream> {
-        self.dial(CMD_TCP, target).await
+    // Only the configured bridge can request reverse mux. A client-supplied
+    // destination must never switch a normal dial to CommandRvs.
+    pub(crate) async fn connect_reverse(&self) -> io::Result<AnyStream> {
+        self.dial(CMD_RVS, &Target::Domain("v1.rvs.cool".into(), 0))
+            .await
     }
 
     /// A datagram relay: the request head names the destination (or the
     /// packetaddr magic name) and the framing takes over from there.
     pub async fn connect_udp(&self, target: &Target) -> io::Result<tokio::net::UdpSocket> {
+        if let Some(socket) = self.mux.connect_udp(self, target).await? {
+            return Ok(socket);
+        }
+        if self.reject_udp443 && target.port() == 443 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Vision rejects UDP/443",
+            ));
+        }
         let (local, peer) = crate::outbound::quic::udp_loopback_pair().await?;
-        let mode = self.packet_encoding;
+        let mode = if self.vision {
+            PacketEncoding::Xudp
+        } else {
+            self.packet_encoding
+        };
         let stream = self
             .dial(mode.command(), &mode.request_target(target))
             .await?;
-        spawn_packet_bridge(stream, peer, mode, target.clone());
+        if mode == PacketEncoding::Xudp {
+            super::packet::spawn_vless_xudp(stream, peer, target.clone(), self)?;
+        } else {
+            spawn_packet_bridge(stream, peer, mode, target.clone());
+        }
         Ok(local)
     }
 
-    async fn dial(&self, command: u8, target: &Target) -> io::Result<AnyStream> {
+    pub(super) async fn dial(&self, command: u8, target: &Target) -> io::Result<AnyStream> {
         let header = request_head(&self.uuid, command, target, self.vision)?;
-        // a ws transport with early data carries the request in the upgrade head
+        // Never put a plaintext VLESS header in WS early data when the
+        // encryption layer is configured. It runs inside each transport.
+        let early_data = if self.encryption.is_some() {
+            &[][..]
+        } else {
+            &header
+        };
         let (mut stream, consumed) = self
             .transport
             .connect_or_dial(
                 self.tls.as_ref(),
                 &self.server,
                 self.port,
-                &header,
+                early_data,
                 &self.dial,
             )
             .await?;
+        if let Some(encryption) = &self.encryption {
+            stream = encryption.wrap(stream).await?;
+        }
         // The request head goes out on its own, ahead of any payload.
         //
         // This used to be glued to the caller's first write, because a transport
@@ -233,8 +314,8 @@ fn request_head(
     header.push(addons.len() as u8);
     header.extend_from_slice(&addons);
     header.push(command);
-    // Xray's Mux request ends at the command; XUDP names the destination.
-    if command != CMD_MUX {
+    // Mux and reverse carry the destination in their inner frames.
+    if !matches!(command, CMD_MUX | CMD_RVS) {
         header.extend_from_slice(&encode_vless_target(target)?);
     }
     Ok(header)
@@ -370,12 +451,11 @@ impl Trojan {
         self.dial(0x01, target).await
     }
 
-    /// trojan has one datagram form: the request head names the target and
-    /// every packet is length-prefixed on the same stream.
     pub async fn connect_udp(&self, target: &Target) -> io::Result<tokio::net::UdpSocket> {
         let (local, peer) = crate::outbound::quic::udp_loopback_pair().await?;
-        let stream = self.dial(0x03, target).await?;
-        spawn_packet_bridge(stream, peer, PacketEncoding::LengthPrefixed, target.clone());
+        let mode = PacketEncoding::Trojan;
+        let stream = self.dial(mode.command(), target).await?;
+        spawn_packet_bridge(stream, peer, mode, target.clone());
         Ok(local)
     }
 
@@ -387,9 +467,7 @@ impl Trojan {
         header.extend_from_slice(self.password_hash.as_bytes());
         header.extend_from_slice(b"\r\n");
         header.push(command);
-        // trojan uses `M.SocksaddrSerializer`, so the family bytes are the
-        // SOCKS ones: 1 = IPv4, 4 = IPv6, 3 = domain
-        header.extend_from_slice(&crate::outbound::proxy::encode_target_with(target, 0x03)?);
+        crate::outbound::proxy::put_target(&mut header, target)?;
         header.extend_from_slice(b"\r\n");
         let (mut stream, consumed) = self
             .transport

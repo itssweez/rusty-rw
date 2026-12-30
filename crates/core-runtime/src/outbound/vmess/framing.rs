@@ -58,6 +58,9 @@ pub(crate) fn write_batch() -> usize {
 }
 const CIPHER_OVERHEAD: usize = 16;
 const MAX_PADDING: u16 = 64;
+/// Xray's AuthenticationReader switches to buf.MergeBytes above buf.Size,
+/// which can join consecutive packets or split one across several buffers.
+const MAX_DATAGRAM_BODY: usize = 8192;
 
 /// Read-ahead the frame buffer aims for: enough that one read brings in several
 /// chunks rather than the two bytes of a length block. Sized to match `relay_buf()`
@@ -167,6 +170,7 @@ impl BodyAead {
 
 /// Per-direction SHAKE128 stream seeded with that direction's IV; draws pad
 /// lengths first, then masks, sharing one instance when both are enabled.
+#[derive(Clone)]
 pub(crate) struct Shake(Shake128Reader);
 
 impl Shake {
@@ -183,7 +187,8 @@ impl Shake {
     }
 }
 
-/// Upload frame builder (stream-chunk, auth-len, or legacy checksum variant).
+/// Builds VMess records for either direction, one per direct UDP datagram
+/// or one per chunk of a TCP or multiplexed stream.
 pub(crate) struct BodyWriter {
     body: Option<BodyAead>,
     body_iv: [u8; 16],
@@ -194,7 +199,6 @@ pub(crate) struct BodyWriter {
     shake: Option<Shake>,
     global_padding: bool,
     chunk_masking: bool,
-    authenticated_length: bool,
     /// Legacy body: CFB-128 stream over requestKey/requestIV; frames carry a
     /// FNV1a-32 checksum prefix instead of AEAD protection.
     cfb: Option<CfbEncrypt>,
@@ -204,41 +208,98 @@ pub(crate) struct BodyWriter {
 impl BodyWriter {
     pub(crate) fn new(
         security: u8,
-        request_key: &[u8; 16],
-        request_iv: &[u8; 16],
+        body_key: &[u8; 16],
+        body_iv: &[u8; 16],
         global_padding: bool,
         chunk_masking: bool,
-        authenticated_length: bool,
+        length_keys: Option<(&[u8; 16], &[u8; 16])>,
     ) -> Self {
         let legacy = security == super::SEC_LEGACY;
+        // Both directions use the request keys for authenticated lengths.
+        let length_keys = length_keys.filter(|_| !legacy);
         Self {
-            body: has_aead(security).then(|| BodyAead::new(security, request_key)),
-            body_iv: *request_iv,
+            body: has_aead(security).then(|| BodyAead::new(security, body_key)),
+            body_iv: *body_iv,
             body_count: 0,
-            auth: (!legacy && authenticated_length)
-                .then(|| BodyAead::auth_len(security, request_key)),
-            auth_iv: *request_iv,
+            auth: length_keys.map(|(key, _)| BodyAead::auth_len(security, key)),
+            auth_iv: length_keys.map_or(*body_iv, |(_, iv)| *iv),
             auth_count: 0,
-            shake: (!legacy && (global_padding || chunk_masking)).then(|| Shake::new(request_iv)),
+            shake: (!legacy && (global_padding || chunk_masking)).then(|| Shake::new(body_iv)),
             global_padding: !legacy && global_padding,
             chunk_masking: !legacy && chunk_masking,
-            authenticated_length: !legacy && authenticated_length,
             cfb: legacy.then(|| {
-                CfbEncrypt::new_from_slices(request_key, request_iv).expect("cfb key/iv length")
+                CfbEncrypt::new_from_slices(body_key, body_iv).expect("cfb key/iv length")
             }),
             checksum: legacy,
         }
     }
 
+    fn sealed_len(&self, len: usize) -> usize {
+        len + if self.body.is_some() {
+            CIPHER_OVERHEAD
+        } else if self.checksum {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn datagram_fits(&self, len: usize) -> bool {
+        let size = self.sealed_len(len);
+        if len == 0 || size > MAX_DATAGRAM_BODY {
+            return false;
+        }
+        // Peek only when padding could push this record over the limit.
+        // A dropped packet must leave the next mask and padding intact.
+        if self.global_padding
+            && size + usize::from(MAX_PADDING - 1) > MAX_DATAGRAM_BODY
+            && let Some(shake) = &self.shake
+        {
+            let pad = shake.clone().next_u16() % MAX_PADDING;
+            return size + usize::from(pad) <= MAX_DATAGRAM_BODY;
+        }
+        true
+    }
+
+    pub(crate) fn write_into(
+        &mut self,
+        data: &[u8],
+        out: &mut Vec<u8>,
+        datagram: bool,
+    ) -> io::Result<usize> {
+        out.clear();
+        if datagram {
+            // The packet bridge writes one length-prefixed datagram at a time.
+            // On the wire the VMess record itself delimits the packet.
+            let [hi, lo, payload @ ..] = data else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if usize::from(u16::from_be_bytes([*hi, *lo])) != payload.len() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            // Drop oversized datagrams whole. An empty record means EOF.
+            if self.datagram_fits(payload.len()) {
+                self.frame_into(payload, out)?;
+            }
+            return Ok(data.len());
+        }
+        let batch = data.len().min(write_batch());
+        for chunk in data[..batch].chunks(WRITE_CHUNK) {
+            self.frame_into(chunk, out)?;
+        }
+        Ok(batch)
+    }
+
     /// One frame for one chunk of plaintext (`data.len() <= WRITE_CHUNK`),
     /// appended to `out`, so several chunks of one write leave in one buffer and
     /// one syscall, and the plaintext is sealed where it lies.
-    pub(crate) fn frame_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    fn frame_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
         debug_assert!(!data.is_empty() && data.len() <= WRITE_CHUNK);
 
+        let ct_len = self.sealed_len(data.len());
         if self.checksum {
             let from = out.len();
-            out.extend_from_slice(&(data.len() as u16).wrapping_add(4).to_be_bytes());
+            out.extend_from_slice(&(ct_len as u16).to_be_bytes());
             out.extend_from_slice(&fnv1a32(data).to_be_bytes());
             out.extend_from_slice(data);
             if let Some(cfb) = &mut self.cfb {
@@ -247,12 +308,6 @@ impl BodyWriter {
             return Ok(());
         }
 
-        let ct_len = data.len()
-            + if self.body.is_some() {
-                CIPHER_OVERHEAD
-            } else {
-                0
-            };
         let mut pad_len: u16 = 0;
         if self.global_padding
             && let Some(shake) = &mut self.shake
@@ -261,7 +316,7 @@ impl BodyWriter {
         }
 
         out.reserve(2 + CIPHER_OVERHEAD + ct_len + usize::from(pad_len));
-        if self.authenticated_length {
+        if let Some(auth) = &self.auth {
             let stored = (ct_len as u16)
                 .wrapping_add(pad_len)
                 .wrapping_sub(CIPHER_OVERHEAD as u16);
@@ -269,10 +324,8 @@ impl BodyWriter {
             // where they lie — no per-chunk Vec for the block
             let from = out.len();
             out.extend_from_slice(&stored.to_be_bytes());
-            if let Some(auth) = &self.auth {
-                auth.seal_from(self.auth_count, &self.auth_iv, out, from)?;
-                self.auth_count = self.auth_count.wrapping_add(1);
-            }
+            auth.seal_from(self.auth_count, &self.auth_iv, out, from)?;
+            self.auth_count = self.auth_count.wrapping_add(1);
         } else {
             let mut len16 = (ct_len as u16).wrapping_add(pad_len);
             if self.chunk_masking
@@ -396,6 +449,7 @@ impl FrameAssembler {
         inner: &mut AnyStream,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
+        datagram: bool,
     ) -> Poll<io::Result<()>> {
         // `filled` at entry is not zero for every caller: tokio's `read_to_end`
         // hands over one ReadBuf with everything read so far already in it and
@@ -574,8 +628,18 @@ impl FrameAssembler {
                             .map_err(|e| io::Error::other(format!("body-chunk: {e}")))?;
                     }
                     *body_count = body_count.wrapping_add(1);
-                    *pos = plain_at;
                     *end = plain_at + plain_len;
+                    if datagram {
+                        if plain_len == 0 {
+                            *state = AssembleState::Eof;
+                            continue;
+                        }
+                        // Reuse the consumed length block for the bridge prefix.
+                        plain_at -= 2;
+                        frame[plain_at..plain_at + 2]
+                            .copy_from_slice(&(plain_len as u16).to_be_bytes());
+                    }
+                    *pos = plain_at;
                     *next = head + len_block + total;
                     *state = AssembleState::Frame;
                 }
