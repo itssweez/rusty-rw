@@ -53,7 +53,13 @@ impl Auth {
     }
 
     fn from_secret(encoded: &str, verify_sni: bool) -> Result<Self> {
-        let secret: Secret = serde_json::from_slice(&STANDARD.decode(encoded.trim())?)?;
+        // Environment values can include literal double quotes.
+        let encoded = encoded.trim();
+        let encoded = encoded
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(encoded);
+        let secret: Secret = serde_json::from_slice(&STANDARD.decode(encoded)?)?;
         let ca: CertificateDer<'static> = pem(&secret.ca_cert_pem)?;
         let node: CertificateDer<'static> = pem(&secret.node_cert_pem)?;
         let key: PrivateKeyDer<'static> = pem(&secret.node_key_pem)?;
