@@ -524,7 +524,7 @@ pub(super) fn domain_rule(domains: Domains, registry: &RuleSetRegistry) -> Resul
     }
     if !domains.suffix.is_empty() {
         alternatives.push(Rule {
-            domain_suffix: domains.suffix,
+            domain_suffix: super::rules::normalize_suffixes(domains.suffix),
             ..rule()
         });
     }

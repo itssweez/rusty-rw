@@ -134,7 +134,7 @@ impl Rule {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let domain = string_list(map, "domain", at)?;
-        let domain_suffix = string_list(map, "domain_suffix", at)?;
+        let domain_suffix = normalize_suffixes(string_list(map, "domain_suffix", at)?);
         let domain_keyword = string_list(map, "domain_keyword", at)?;
         let domain_regex = string_list(map, "domain_regex", at)?
             .into_iter()
@@ -561,9 +561,17 @@ pub fn base64_decode(raw: &str) -> anyhow::Result<Vec<u8>> {
         .map_err(|e| anyhow::anyhow!("illegal base64 data: {e}"))
 }
 
+pub(super) fn normalize_suffixes(mut suffixes: Vec<String>) -> Vec<String> {
+    for suffix in &mut suffixes {
+        suffix.truncate(suffix.trim_end_matches('.').len());
+        suffix.make_ascii_lowercase();
+    }
+    suffixes
+}
+
 fn domain_suffix_match(name: &str, suffix: &str) -> bool {
-    let suffix = super::codec::normalize_name(suffix);
-    name == suffix || name.ends_with(&format!(".{suffix}"))
+    name.strip_suffix(suffix)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
 /// `netip.ParsePrefix` with the reference's retry: a bare address is a
