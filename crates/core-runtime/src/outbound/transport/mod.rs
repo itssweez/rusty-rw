@@ -4,7 +4,6 @@
 pub(crate) mod grpc;
 pub(crate) mod h1io;
 pub(crate) mod h2io;
-pub(crate) mod h3io;
 mod http;
 pub(crate) mod xhttp;
 pub(crate) mod xmux;
@@ -19,7 +18,6 @@ use serde_json::Value;
 use sha1::Digest as _;
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 
 use crate::inbound::AnyStream;
 use crate::outbound::proxy::base64_std;
@@ -48,6 +46,7 @@ enum Kind {
         /// `max_early_data`: bytes of the first write that ride in the upgrade
         /// request instead of a websocket frame
         max_early_data: usize,
+        heartbeat_period: u64,
     },
     HttpUpgrade {
         path: String,
@@ -64,6 +63,7 @@ enum Kind {
         headers: Vec<(String, String)>,
     },
     Xhttp(Box<xhttp::XhttpConfig>),
+    Kcp(crate::kcp::Config),
 }
 
 fn parse_headers(value: Option<&Value>, at: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -156,6 +156,14 @@ impl Transport {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("{at}: transport missing type"))?;
         let kind = match ty {
+            "kcp" => {
+                let config = crate::kcp::Config::parse(transport)?;
+                anyhow::ensure!(
+                    !config.has_realm() || !obj.contains_key("detour"),
+                    "{at}: realm requires a direct connection"
+                );
+                Kind::Kcp(config)
+            }
             "ws" => Kind::Ws {
                 path: transport
                     .get("path")
@@ -167,6 +175,10 @@ impl Transport {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 headers: parse_headers(transport.get("headers"), at)?,
+                heartbeat_period: transport
+                    .get("heartbeat_period")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
                 max_early_data: transport
                     .get("max_early_data")
                     .and_then(Value::as_u64)
@@ -226,12 +238,6 @@ impl Transport {
     }
 
     /// The ALPN this transport asks for when the config sets none.
-    ///
-    /// XHTTP is HTTP/1.1 and nothing else: the reference refuses h2 there even
-    /// when the server offers it, on purpose (`transport/v2rayxhttp/http1.go`,
-    /// lx SPEC 104) — a non-nil empty `TLSNextProto` map turns HTTP/2 off for
-    /// the whole transport. Offering `h2` instead is what made Xray 26.9 hand
-    /// the far end our request head plus the payload twice.
     fn default_alpn(&self, secure: bool) -> &'static [&'static [u8]] {
         match &self.kind {
             Kind::Grpc { .. } => &[b"h2"],
@@ -241,11 +247,7 @@ impl Transport {
         }
     }
 
-    /// XHTTP's packet-up / stream-up paths write HTTP/1.1 by hand, so whatever
-    /// `tls.alpn` asked for is narrowed to `http/1.1` here: a server that picks
-    /// `h2` from `[h2, http/1.1]` hangs up on the HTTP/1.1 bytes instead of
-    /// answering them (`xhttp: download: the server sent alert 0`). Returns the
-    /// narrowed copy, or `None` when the config can be used as-is.
+    /// Explicit HTTP/1.1 requests bypass the multiplexed dialer.
     fn h1_forced_tls(&self, tls: Option<&TlsOptions>) -> Option<TlsOptions> {
         match &self.kind {
             Kind::Xhttp(cfg) if cfg.h1_only(tls) => {
@@ -280,73 +282,68 @@ impl Transport {
         early: &[u8],
         dial: &crate::outbound::dial::DialOptions,
     ) -> io::Result<(AnyStream, usize)> {
+        if let Kind::Kcp(config) = &self.kind {
+            let stream = crate::kcp::connect(config.clone(), server, port, dial).await?;
+            let stream = match tls {
+                Some(tls) => tls.establish(stream, &[]).await?,
+                None => stream,
+            };
+            return Ok((stream, 0));
+        }
         if let Kind::Xhttp(cfg) = &self.kind {
-            match cfg.connect_h2_stream(tls, server, port, dial).await? {
-                xhttp::H2Connect::Stream(stream) => return Ok((stream, 0)),
-                xhttp::H2Connect::Fallback(stream) => {
-                    let has_reality = tls.and_then(|t| t.reality()).is_some();
+            match cfg.connect_mux(tls, server, port, dial).await? {
+                xhttp::MuxConnect::Stream(stream) => return Ok((stream, 0)),
+                xhttp::MuxConnect::Fallback(stream) => {
                     let dialer = self.dialer(tls, server, port, dial);
-                    let stream = xhttp::connect(
-                        stream,
-                        tls.is_some(),
-                        has_reality,
-                        server,
-                        port,
-                        cfg,
-                        dialer,
-                    )
-                    .await?;
+                    let stream =
+                        xhttp::connect(stream, tls, server, port, cfg, dialer, dial).await?;
                     return Ok((stream, 0));
                 }
-                xhttp::H2Connect::Skip => {}
+                xhttp::MuxConnect::Skip => {}
             }
         }
 
-        let tcp = crate::outbound::dial::connect_tcp(server, port, dial).await?;
-        match self.connect(tcp, tls, server, port, early, dial).await {
-            Err(e)
-                if crate::tls_client::is_tls13_unsupported(&e)
-                    && tls.is_some_and(|t| t.reality().is_none()) =>
-            {
-                if let Some(t) = tls {
-                    t.mark_tls12(server, port);
-                }
-                let tcp = crate::outbound::dial::connect_tcp(server, port, dial).await?;
-                self.connect(tcp, tls, server, port, early, dial).await
-            }
-            res => res,
-        }
+        let tls_forced = self.h1_forced_tls(tls);
+        let tls = tls_forced.as_ref().or(tls);
+        let stream = dial
+            .connect_stream(server, port, tls, self.default_alpn(tls.is_some()))
+            .await?;
+        self.connect(stream, tls, server, port, early, dial).await
     }
 
-    pub(crate) async fn connect(
+    async fn connect(
         &self,
-        tcp: TcpStream,
+        stream: AnyStream,
         tls: Option<&TlsOptions>,
         server: &str,
         port: u16,
         early: &[u8],
         dial: &crate::outbound::dial::DialOptions,
     ) -> io::Result<(AnyStream, usize)> {
-        let tls_forced = self.h1_forced_tls(tls);
-        let tls = tls_forced.as_ref().or(tls);
-        let default_alpn = self.default_alpn(tls.is_some());
-        let stream: AnyStream = match tls {
-            Some(tls) => tls.wrap_with_defaults(tcp, default_alpn).await?,
-            None => Box::new(tcp),
-        };
         let (stream, consumed) = match &self.kind {
             Kind::None => (stream, 0),
+            Kind::Kcp(_) => unreachable!("mKCP dials UDP"),
             Kind::Ws {
                 path,
                 host,
                 headers,
                 max_early_data,
+                heartbeat_period,
             } => {
                 let host = host
                     .as_deref()
                     .or_else(|| headers_host(headers))
                     .unwrap_or(server);
-                ws_handshake(stream, path, host, headers, early, *max_early_data).await?
+                ws_handshake(
+                    stream,
+                    path,
+                    host,
+                    headers,
+                    early,
+                    *max_early_data,
+                    *heartbeat_period,
+                )
+                .await?
             }
             Kind::HttpUpgrade {
                 path,
@@ -387,19 +384,9 @@ impl Transport {
                 0,
             ),
             Kind::Xhttp(cfg) => {
-                let has_reality = tls.and_then(|t| t.reality()).is_some();
                 let dialer = self.dialer(tls, server, port, dial);
                 (
-                    xhttp::connect(
-                        stream,
-                        tls.is_some(),
-                        has_reality,
-                        server,
-                        port,
-                        cfg,
-                        dialer,
-                    )
-                    .await?,
+                    xhttp::connect(stream, tls, server, port, cfg, dialer, dial).await?,
                     0,
                 )
             }
@@ -431,25 +418,8 @@ impl Transport {
             let server = server.clone();
             let dial = dial.clone();
             let tls = tls.clone();
-            Box::pin(async move {
-                let tcp = crate::outbound::dial::connect_tcp(&server, port, &dial).await?;
-                let stream: AnyStream = match tls {
-                    Some(tls) => match tls.wrap_with_defaults(tcp, alpn).await {
-                        Err(e)
-                            if crate::tls_client::is_tls13_unsupported(&e)
-                                && tls.reality().is_none() =>
-                        {
-                            tls.mark_tls12(&server, port);
-                            let tcp =
-                                crate::outbound::dial::connect_tcp(&server, port, &dial).await?;
-                            tls.wrap_with_defaults(tcp, alpn).await?
-                        }
-                        res => res?,
-                    },
-                    None => Box::new(tcp),
-                };
-                Ok(stream)
-            }) as Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send>>
+            Box::pin(async move { dial.connect_stream(&server, port, tls.as_ref(), alpn).await })
+                as Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send>>
         })
     }
 }
@@ -518,6 +488,7 @@ async fn ws_handshake(
     headers: &[(String, String)],
     early: &[u8],
     max_early_data: usize,
+    heartbeat_period: u64,
 ) -> io::Result<(AnyStream, usize)> {
     let mut key_bytes = [0u8; 16];
     random_bytes(&mut key_bytes)?;
@@ -570,7 +541,7 @@ async fn ws_handshake(
     {
         return Err(io::Error::other("ws handshake: bad Sec-WebSocket-Accept"));
     }
-    Ok((Box::new(WsStream::new(stream)), carried))
+    Ok((Box::new(WsStream::new(stream, heartbeat_period)), carried))
 }
 
 async fn httpupgrade_handshake(
@@ -638,6 +609,8 @@ pub(crate) struct WsStream {
     /// codec serves both ends with this single bit between them. Reading needs no
     /// such flag: a frame says for itself whether it is masked.
     mask_out: bool,
+    heartbeat: Option<tokio::time::Interval>,
+    ping_pending: bool,
 }
 
 /// What one read asks the socket for at least.
@@ -707,19 +680,28 @@ fn xor_mask(buf: &mut [u8], mut mask: [u8; 4], at: usize) {
 
 impl WsStream {
     /// The client end: what it sends is masked, as RFC 6455 §5.3 requires.
-    pub(crate) fn new(inner: AnyStream) -> Self {
-        Self::with_masking(inner, true)
+    pub(crate) fn new(inner: AnyStream, seconds: u64) -> Self {
+        Self::with_masking(inner, true, seconds)
     }
 
     /// The server end: same codec, no mask on the way out. Frames coming *in* are
     /// masked either way, and the reader has always known how to unmask them, so
     /// one codec serves both directions and the handshake is the only difference.
-    pub(crate) fn server(inner: AnyStream) -> Self {
-        Self::with_masking(inner, false)
+    pub(crate) fn server(inner: AnyStream, seconds: u64) -> Self {
+        Self::with_masking(inner, false, seconds)
     }
 
-    fn with_masking(inner: AnyStream, mask_out: bool) -> Self {
+    fn with_masking(inner: AnyStream, mask_out: bool, seconds: u64) -> Self {
+        let heartbeat = (seconds != 0).then(|| {
+            use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
+            let period = Duration::from_secs(seconds);
+            let mut timer = interval_at(Instant::now() + period, period);
+            timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            timer
+        });
         Self {
+            heartbeat,
+            ping_pending: false,
             mask_out,
             inner,
             rbuf: Vec::new(),
@@ -830,6 +812,26 @@ impl AsyncRead for WsStream {
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let me = &mut *self;
+        // The idle reader drives the timer. Never queue another ping behind a stalled write.
+        if !me.close_sent
+            && !me.eof
+            && let Some(timer) = &mut me.heartbeat
+        {
+            if timer.poll_tick(cx).is_ready() {
+                let _ = timer.poll_tick(cx);
+                if !me.ping_pending {
+                    me.push_frame(OP_PING, &[]);
+                    me.ping_pending = true;
+                }
+            }
+            if me.ping_pending
+                && me.consumed.is_none()
+                && let Poll::Ready(result) = Pin::new(&mut *me).poll_flush(cx)
+            {
+                result?;
+                me.ping_pending = false;
+            }
+        }
         loop {
             if me.eof {
                 return Poll::Ready(Ok(()));

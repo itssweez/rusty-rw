@@ -1,10 +1,4 @@
-//! RFC 6455 server side for the Clash API's streaming endpoints.
-//!
-//! The reference upgrades `/logs`, `/traffic` and `/connections` with the
-//! `sagernet/ws` upgrader and then only ever writes text frames — it never
-//! reads from the socket, so a client's pings stay unread in the kernel
-//! buffer and a broken pipe ends the loop. This module is the same shape:
-//! the handshake, the same rejections, and an unmasked text frame.
+//! RFC 6455 handshake for WebSocket transport listeners.
 
 use std::io;
 
@@ -25,9 +19,7 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-/// The request wants a websocket at all (the clash handlers test only the
-/// `Upgrade` header, then hand the request to the upgrader).
-pub fn wants_upgrade(headers: &[(String, String)]) -> bool {
+fn wants_upgrade(headers: &[(String, String)]) -> bool {
     header(headers, "upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
@@ -145,36 +137,9 @@ fn handshake_head(client_key: &str) -> String {
     )
 }
 
-/// One server-to-client text frame (FIN set, unmasked, no extension).
-fn text_frame(payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(payload.len() + 10);
-    frame.push(0x81);
-    match payload.len() {
-        len if len < 126 => frame.push(len as u8),
-        len if len <= u16::MAX as usize => {
-            frame.push(126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        }
-        len => {
-            frame.push(127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-    }
-    frame.extend_from_slice(payload);
-    frame
-}
-
-/// Send the handshake for `client_key` and switch this stream to the socket.
-///
-/// Generic over the writer because a transport listener answers over whatever it
-/// was handed: a bare socket for the Clash API, a TLS stream under a vless inbound.
+/// Upgrade a plain or TLS transport stream.
 pub async fn accept<W: AsyncWrite + Unpin>(stream: &mut W, client_key: &str) -> io::Result<()> {
     stream
         .write_all(handshake_head(client_key).as_bytes())
         .await
-}
-
-/// Write one text frame carrying `payload`.
-pub async fn write_text<W: AsyncWrite + Unpin>(stream: &mut W, payload: &[u8]) -> io::Result<()> {
-    stream.write_all(&text_frame(payload)).await
 }

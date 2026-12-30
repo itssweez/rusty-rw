@@ -569,10 +569,11 @@ impl Stream {
         io: AnyStream,
         request: &http::Request<()>,
         host: &str,
-        close: bool,
     ) -> io::Result<(Self, JoinHandle<io::Result<Body>>)> {
         let mut head = Vec::with_capacity(256);
-        write_head(&mut head, request, host, Framing::Chunked, close);
+        // Streaming requests own this connection. Go HTTP/1 servers can otherwise
+        // drain an unfinished request before flushing their first response.
+        write_head(&mut head, request, host, Framing::Chunked, true);
         let (reader, mut writer) = tokio::io::split(io);
         writer.write_all(&head).await?;
         writer.flush().await?;

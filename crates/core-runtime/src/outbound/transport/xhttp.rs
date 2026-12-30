@@ -1,4 +1,4 @@
-//! XHTTP (Xray "splithttp") client transport — HTTP/1.1.
+//! XHTTP (Xray "splithttp") client transport over HTTP/1.1, HTTP/2 and HTTP/3.
 //!
 //! Wire semantics ported from the reference client (sing-box-lx
 //! `transport/v2rayxhttp`, SPEC 002 / PARAM_MAP): a per-dial session id
@@ -9,30 +9,29 @@
 //!
 //! Modes: packet-up (GET download + sequential POST packets), stream-up
 //! (streamed POST upload + GET download), stream-one (one bidirectional
-//! stream), auto (REALITY → stream-one, otherwise packet-up — REALITY is not
-//! implemented yet, so auto currently resolves to packet-up).
-//!
-//! HTTP/1.1 and nothing else, because that is what the reference speaks. It
-//! refuses h2 on this transport even when the server offers it, on purpose, and
-//! the two connections the protocol wants — a `Connection: close` download GET
-//! and keep-alive pooled upload POSTs — are why the transport layer hands us a
-//! dialer: HTTP/1.1 does not multiplex, so a second request means a second
-//! connection, and ALPN is decided per connection.
+//! stream). Auto streams with REALITY and uses packet-up otherwise.
+
+mod h3;
+mod mux;
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use portable_atomic::AtomicU64;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use self::mux::{Checkout, Lease, Sender};
 use super::h1io;
 use crate::inbound::AnyStream;
+use crate::outbound::dial::DialOptions;
+use crate::tls_client::TlsOptions;
 
 /// Opens one more connection to the same server, with the same TCP options, the
 /// same TLS and the same ALPN as the first.
@@ -53,7 +52,7 @@ const HOP_BY_HOP: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     Auto,
     PacketUp,
     StreamUp,
@@ -61,7 +60,7 @@ enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Placement {
+pub(crate) enum Placement {
     Path,
     Query,
     Header,
@@ -69,7 +68,7 @@ enum Placement {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum XPlacement {
+pub(crate) enum XPlacement {
     Cookie,
     Header,
     Query,
@@ -77,15 +76,23 @@ enum XPlacement {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PadMethod {
+pub(crate) enum PadMethod {
     RepeatX,
     Tokenish,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Range(pub u64, pub u64);
+pub(crate) struct Range(pub u64, pub u64);
 
 impl Range {
+    pub(crate) fn field(t: &Map<String, Value>, key: &str, default: Range) -> anyhow::Result<Self> {
+        match t.get(key) {
+            Some(Value::Number(n)) => Self::parse(&n.to_string(), default),
+            Some(Value::String(s)) => Self::parse(s, default),
+            _ => Ok(default),
+        }
+    }
+
     fn parse(s: &str, def: Range) -> anyhow::Result<Self> {
         if s.is_empty() {
             return Ok(def);
@@ -104,10 +111,13 @@ impl Range {
             .trim()
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid range {s:?}"))?;
-        Ok(Range(lo.min(hi), lo.max(hi)))
+        if hi < lo || hi > i32::MAX as u64 {
+            anyhow::bail!("invalid range {s:?}");
+        }
+        Ok(Range(lo, hi))
     }
 
-    fn rand(&self) -> u64 {
+    pub(crate) fn rand(&self) -> u64 {
         if self.0 == self.1 {
             return self.0;
         }
@@ -118,7 +128,7 @@ impl Range {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UplinkPlacement {
+pub(crate) enum UplinkPlacement {
     Body,
     Header,
     Cookie,
@@ -126,28 +136,40 @@ enum UplinkPlacement {
 
 /// Normalized placement/key/method selection (reference `metaConfig`).
 #[derive(Debug, Clone)]
-struct Meta {
-    session_placement: Placement,
-    session_key: String,
-    seq_placement: Placement,
-    seq_key: String,
+pub(crate) struct Meta {
+    pub(crate) session_placement: Placement,
+    pub(crate) session_key: String,
+    pub(crate) seq_placement: Placement,
+    pub(crate) seq_key: String,
     session_table: String,
     session_len: Range,
-    uplink_data: UplinkPlacement,
-    uplink_key: String,
+    pub(crate) uplink_data: UplinkPlacement,
+    pub(crate) uplink_key: String,
     uplink_chunk: Range,
-    uplink_method: String,
-    x_obfs: bool,
-    x_key: String,
-    x_header: String,
-    x_placement: XPlacement,
-    x_method: PadMethod,
-    sc_max_each_post: Range,
+    pub(crate) uplink_method: String,
+    pub(crate) x_obfs: bool,
+    pub(crate) x_key: String,
+    pub(crate) x_header: String,
+    pub(crate) x_placement: XPlacement,
+    pub(crate) x_method: PadMethod,
+    pub(crate) sc_max_each_post: Range,
     sc_min_interval_ms: Range,
 }
 
+impl Mode {
+    pub(crate) fn parse(t: &Map<String, Value>) -> anyhow::Result<Self> {
+        Ok(match t.get("mode").and_then(Value::as_str).unwrap_or("") {
+            "" | "auto" => Mode::Auto,
+            "packet-up" => Mode::PacketUp,
+            "stream-up" => Mode::StreamUp,
+            "stream-one" => Mode::StreamOne,
+            other => anyhow::bail!("v2ray-xhttp: unknown mode: {other}"),
+        })
+    }
+}
+
 impl Meta {
-    fn resolve(t: &Map<String, Value>, mode: Mode) -> anyhow::Result<Self> {
+    pub(crate) fn resolve(t: &Map<String, Value>, mode: Mode) -> anyhow::Result<Self> {
         let s = |k: &str| match t.get(k) {
             Some(Value::String(value)) => value.trim().to_string(),
             Some(Value::Number(value)) => value.to_string(),
@@ -212,8 +234,10 @@ impl Meta {
                 _ => "X-Data".to_string(),
             },
         };
-        let sc_max_each_post =
-            Range::parse(&s("sc_max_each_post_bytes"), Range(1_000_000, 1_000_000))?;
+        let sc_max_each_post = match Range::parse(&s("sc_max_each_post_bytes"), Range(0, 0))? {
+            Range(0, 0) => Range(1_000_000, 1_000_000),
+            range => range,
+        };
         let uplink_chunk = match s("uplink_chunk_size") {
             v if !v.is_empty() && v != "0" && v != "0-0" => Range::parse(&v, Range(3000, 4000))?,
             _ => match uplink_data {
@@ -222,17 +246,13 @@ impl Meta {
                 UplinkPlacement::Body => sc_max_each_post,
             },
         };
-        // lx soft fallback: GET only makes sense for packet-up uploads; a
-        // non-GET method must carry a body in stream modes.
         let mut uplink_method = s("uplink_http_method").to_uppercase();
         if uplink_method.is_empty() {
             uplink_method = "POST".to_string();
         }
+        http::Method::from_bytes(uplink_method.as_bytes())?;
         if uplink_method == "GET" && mode != Mode::PacketUp {
-            crate::logging::warn(format_args!(
-                "v2ray-xhttp: uplink_http_method GET outside packet-up mode; falling back to POST"
-            ));
-            uplink_method = "POST".to_string();
+            anyhow::bail!("v2ray-xhttp: uplink_http_method GET requires packet-up mode");
         }
         Ok(Self {
             session_placement,
@@ -273,39 +293,9 @@ impl Meta {
     }
 }
 
-struct PooledClient {
-    client: h2::client::SendRequest<Bytes>,
-    active_streams: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-struct H2PoolState {
-    clients: Vec<PooledClient>,
-    active_dials: usize,
-}
-
-pub(crate) struct H2Pool {
-    state: tokio::sync::Mutex<H2PoolState>,
-    notify: tokio::sync::Notify,
-}
-
-pub(crate) enum H2Acquire {
-    Ready(
-        h2::client::SendRequest<Bytes>,
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ),
-    NeedDial,
-}
-
-pub(crate) struct TrackedStream {
+struct TrackedStream {
     inner: AnyStream,
-    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl Drop for TrackedStream {
-    fn drop(&mut self) {
-        self.counter
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    _lease: Arc<Lease>,
 }
 
 impl tokio::io::AsyncRead for TrackedStream {
@@ -342,120 +332,150 @@ impl tokio::io::AsyncWrite for TrackedStream {
     }
 }
 
-struct CounterGuard(Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>);
+struct Endpoint<'a> {
+    tls: &'a TlsOptions,
+    server: &'a str,
+    port: u16,
+    dial: &'a DialOptions,
+}
 
-impl CounterGuard {
-    fn new(c: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        Self(Some(c))
-    }
-
-    fn into_inner(mut self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-        self.0.take().expect("counter present")
+impl Endpoint<'_> {
+    async fn tcp(&self) -> io::Result<AnyStream> {
+        let mut filtered;
+        let mut tls = self.tls;
+        if tls.alpn().iter().any(|a| a == b"h3") {
+            filtered = tls.clone();
+            let protocols: Vec<_> = tls
+                .alpn()
+                .iter()
+                .filter(|a| *a != b"h3")
+                .map(Vec::as_slice)
+                .collect();
+            filtered.set_alpn(&protocols);
+            tls = &filtered;
+        }
+        let alpn: &[&[u8]] = &[b"h2", b"http/1.1"];
+        self.dial
+            .connect_stream(self.server, self.port, Some(tls), alpn)
+            .await
     }
 }
 
-impl Drop for CounterGuard {
-    fn drop(&mut self) {
-        if let Some(c) = self.0.take() {
-            c.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
+struct MuxUpload {
+    lease: Arc<Lease>,
+    reserved: bool,
+    endpoint: Option<(TlsOptions, String, u16, DialOptions)>,
 }
 
-impl H2Pool {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: tokio::sync::Mutex::new(H2PoolState {
-                clients: Vec::new(),
-                active_dials: 0,
-            }),
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    pub(crate) async fn acquire(&self, max_conns: usize) -> H2Acquire {
-        loop {
-            let (candidate, active_streams) = {
-                let mut guard = self.state.lock().await;
-
-                if guard.clients.len() + guard.active_dials < max_conns {
-                    guard.active_dials += 1;
-                    return H2Acquire::NeedDial;
-                }
-
-                if guard.clients.is_empty()
-                    || (guard.clients.len() < max_conns && guard.active_dials > 0)
-                {
-                    let notified = self.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    drop(guard);
-                    notified.await;
-                    continue;
-                }
-
-                let (_idx, best) = guard
-                    .clients
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, c)| {
-                        c.active_streams.load(std::sync::atomic::Ordering::Relaxed)
-                    })
-                    .expect("non-empty");
-
-                let client = best.client.clone();
-                let active = best.active_streams.clone();
-                active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                (client, active)
+impl MuxUpload {
+    async fn next(
+        &mut self,
+        cfg: &XhttpConfig,
+        ep: Option<&Endpoint<'_>>,
+    ) -> io::Result<&Arc<Lease>> {
+        if !std::mem::take(&mut self.reserved) && !self.lease.take_request() {
+            let owned = self
+                .endpoint
+                .as_ref()
+                .map(|(tls, server, port, dial)| Endpoint {
+                    tls,
+                    server,
+                    port: *port,
+                    dial,
+                });
+            let ep = ep
+                .or(owned.as_ref())
+                .ok_or_else(|| io::Error::other("xhttp: no endpoint for connection renewal"))?;
+            let HttpClient::Mux(lease) = cfg.tls_client(ep).await? else {
+                return Err(io::Error::other(
+                    "xhttp: protocol changed while renewing upload",
+                ));
             };
-
-            let client = candidate;
-            match client.ready().await {
-                Ok(client) => {
-                    return H2Acquire::Ready(client, active_streams);
-                }
-                Err(_) => {
-                    active_streams.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    self.evict(&active_streams).await;
-                }
-            }
+            self.lease = lease;
         }
+        Ok(&self.lease)
+    }
+}
+
+struct Download {
+    server: String,
+    port: u16,
+    tls: Option<TlsOptions>,
+    dial: DialOptions,
+    cfg: XhttpConfig,
+}
+
+enum HttpClient {
+    H1(AnyStream),
+    Mux(Arc<Lease>),
+}
+
+impl Download {
+    fn parse(value: &Value) -> anyhow::Result<Self> {
+        let at = "xhttp.download_settings";
+        let obj = value
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("{at}: expected an object"))?;
+        let (server, port) = crate::outbound::proxy::server_endpoint(obj, at)?;
+        let t = obj
+            .get("transport")
+            .and_then(Value::as_object)
+            .filter(|t| t.get("type").and_then(Value::as_str) == Some("xhttp"))
+            .ok_or_else(|| anyhow::anyhow!("{at}: expected xhttp transport"))?;
+        if t.contains_key("download_settings") {
+            anyhow::bail!("{at}: recursive download_settings");
+        }
+        let tls = TlsOptions::from_outbound(obj, &server, at)?;
+        Ok(Self {
+            server,
+            port,
+            tls,
+            dial: DialOptions::parse(obj)?,
+            cfg: XhttpConfig::parse(t)?,
+        })
     }
 
-    pub(crate) async fn evict(
-        &self,
-        active_streams: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        let mut guard = self.state.lock().await;
-        guard
-            .clients
-            .retain(|c| !std::sync::Arc::ptr_eq(&c.active_streams, active_streams));
-        drop(guard);
-        self.notify.notify_waiters();
-    }
-
-    pub(crate) async fn finish_dial(
-        &self,
-        client: Option<h2::client::SendRequest<Bytes>>,
-        max_conns: usize,
-    ) -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
-        let mut guard = self.state.lock().await;
-        guard.active_dials = guard.active_dials.saturating_sub(1);
-        let mut counter = None;
-        if let Some(c) = client {
-            let cnt = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
-            if guard.clients.len() >= max_conns {
-                guard.clients.remove(0);
+    async fn start(&self, conn: &mut SplitConn, upload: Option<&DialOptions>) -> io::Result<()> {
+        // A separate GET endpoint must not bypass the outbound's proxy.
+        let dial = upload.filter(|d| d.detour.is_some()).unwrap_or(&self.dial);
+        let (scheme, host, client) = if let Some(tls) = &self.tls {
+            let client = self
+                .cfg
+                .tls_client(&Endpoint {
+                    tls,
+                    server: &self.server,
+                    port: self.port,
+                    dial,
+                })
+                .await?;
+            ("https", tls.server_name(), client)
+        } else {
+            let tcp = dial
+                .connect_stream(&self.server, self.port, None, &[])
+                .await?;
+            ("http", self.server.as_str(), HttpClient::H1(tcp))
+        };
+        // Xray's download authority falls back to SNI, then the destination
+        // address. The socket port is independent of the HTTP Host field.
+        let authority = self.cfg.host.clone().unwrap_or_else(|| {
+            if host.contains(':') && !host.starts_with('[') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
             }
-            guard.clients.push(PooledClient {
-                client: c,
-                active_streams: cnt.clone(),
-            });
-            counter = Some(cnt);
+        });
+        let request = self.cfg.build_request(
+            scheme,
+            &authority,
+            "GET",
+            Some(&conn.session_id),
+            None,
+            false,
+        )?;
+        match client {
+            HttpClient::H1(io) => conn.start_h1_download(io, request, &authority).await,
+            HttpClient::Mux(lease) => conn.start_download(lease, request).await,
         }
-        drop(guard);
-        self.notify.notify_waiters();
-        counter
     }
 }
 
@@ -471,18 +491,20 @@ pub(crate) struct XhttpConfig {
     /// keep-alive connections shared by the upload POSTs of every dial of this
     /// transport
     pool: std::sync::Arc<super::xmux::Pool>,
-    h2_pool: std::sync::Arc<H2Pool>,
+    mux: Arc<mux::Pool>,
+    download: Option<std::sync::Arc<Download>>,
 }
 
 impl XhttpConfig {
     pub(crate) fn parse(t: &Map<String, Value>) -> anyhow::Result<Self> {
-        let mode = match t.get("mode").and_then(Value::as_str).unwrap_or("") {
-            "" | "auto" => Mode::Auto,
-            "packet-up" => Mode::PacketUp,
-            "stream-up" => Mode::StreamUp,
-            "stream-one" => Mode::StreamOne,
-            other => anyhow::bail!("v2ray-xhttp: unknown mode: {other}"),
-        };
+        let mode = Mode::parse(t)?;
+        let download = t
+            .get("download_settings")
+            .map(Download::parse)
+            .transpose()?;
+        if download.is_some() && mode == Mode::StreamOne {
+            anyhow::bail!("xhttp: download_settings is incompatible with stream-one");
+        }
         let mut path = t
             .get("path")
             .and_then(Value::as_str)
@@ -505,29 +527,23 @@ impl XhttpConfig {
                 headers.push((k.clone(), v.to_string()));
             }
         }
+        let xmux = super::xmux::XmuxConfig::parse(t.get("xmux"), "v2ray-xhttp.xmux")?;
         Ok(Self {
             host,
             path,
             mode,
             headers,
-            padding: Range::parse(
-                t.get("x_padding_bytes")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                Range(100, 1000),
-            )?,
+            padding: Range::field(t, "x_padding_bytes", Range(100, 1000))?,
             no_grpc_header: t.get("no_grpc_header").and_then(Value::as_bool) == Some(true),
             meta: Meta::resolve(t, mode)?,
-            pool: super::xmux::Pool::new(super::xmux::XmuxConfig::parse(
-                t.get("xmux"),
-                "v2ray-xhttp.xmux",
-            )?),
-            h2_pool: std::sync::Arc::new(H2Pool::new()),
+            pool: super::xmux::Pool::new(xmux),
+            mux: Arc::new(mux::Pool::new(xmux)),
+            download: download.map(std::sync::Arc::new),
         })
     }
 }
 
-pub(crate) enum H2Connect {
+pub(crate) enum MuxConnect {
     Stream(AnyStream),
     Fallback(AnyStream),
     Skip,
@@ -548,16 +564,18 @@ impl XhttpConfig {
         }
     }
 
-    async fn open_h2_session(
+    async fn open_session(
         &self,
-        mut send_req: h2::client::SendRequest<Bytes>,
-        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        lease: Arc<Lease>,
+        endpoint: Option<&Endpoint<'_>>,
         scheme: &str,
         authority: &str,
         mode: Mode,
     ) -> io::Result<AnyStream> {
-        let guard = CounterGuard::new(counter);
-        if mode == Mode::StreamOne {
+        // The common REALITY stream-one path needs no split session or tasks.
+        if mode == Mode::StreamOne
+            && let Sender::H2(sender) = lease.sender()
+        {
             let request = self.build_request(
                 scheme,
                 authority,
@@ -566,239 +584,185 @@ impl XhttpConfig {
                 None,
                 true,
             )?;
-            let (response, send) = send_req
+            let mut client = sender.clone().ready().await.map_err(io::Error::other)?;
+            let (response, send) = client
                 .send_request(request, false)
-                .map_err(|e| io::Error::other(format!("xhttp: send_request: {e}")))?;
-            let stream: AnyStream = Box::new(super::h2io::H2Io {
+                .map_err(io::Error::other)?;
+            let inner = Box::new(super::h2io::H2Io {
                 h2: super::h2io::H2Stream::shared(response, send),
             });
             return Ok(Box::new(TrackedStream {
-                inner: stream,
-                counter: guard.into_inner(),
+                inner,
+                _lease: lease,
             }));
         }
-
         let mut this = SplitConn::new(self);
-        let get_req = self.build_request(
-            scheme,
-            authority,
-            "GET",
-            Some(&this.session_id),
-            None,
-            false,
-        )?;
-        let (get_resp, _get_send) = send_req
-            .send_request(get_req, true)
-            .map_err(|e| io::Error::other(format!("xhttp: h2 GET send_request: {e}")))?;
-        this.spawn_h2_download_stream(get_resp);
-
-        match mode {
-            Mode::StreamUp => {
-                let up_req = self.build_request(
+        if mode != Mode::StreamOne {
+            if let Some(download) = &self.download {
+                download
+                    .start(&mut this, endpoint.map(|ep| ep.dial))
+                    .await?;
+            } else {
+                let request = self.build_request(
                     scheme,
                     authority,
-                    &self.meta.uplink_method,
+                    "GET",
                     Some(&this.session_id),
                     None,
-                    true,
+                    false,
                 )?;
-                let mut up_client = send_req
-                    .ready()
-                    .await
-                    .map_err(|e| io::Error::other(format!("xhttp: h2 upload ready: {e}")))?;
-                let (up_resp, up_send) = up_client
-                    .send_request(up_req, false)
-                    .map_err(|e| io::Error::other(format!("xhttp: h2 upload send_request: {e}")))?;
-                let failure = Failure::default();
-                this.up = Up::H2Stream(Box::new(H2StreamUp {
-                    io: super::h2io::H2Io {
-                        h2: super::h2io::H2Stream::upload_only(up_send),
-                    },
-                    failure: failure.clone(),
-                }));
-                this.spawn_h2_upload_ack(up_resp, failure);
-            }
-            _ => {
-                let (client_write, worker_read) = tokio::io::duplex(128 * 1024);
-                let failure = Failure::default();
-                let writer = PostWriter {
-                    cfg: self.clone(),
-                    scheme: scheme.to_string(),
-                    authority: authority.to_string(),
-                    session_id: this.session_id.clone(),
-                    seq: 0,
-                    dialer: std::sync::Arc::new(|| {
-                        Box::pin(async {
-                            Err(io::Error::other(
-                                "xhttp: h2 packet-up does not use h1 dialer",
-                            ))
-                        })
-                    }),
-                    h2_client: Some(send_req),
-                };
-                let bytes_written = std::sync::Arc::new(AtomicU64::new(0));
-                let bytes_flushed = std::sync::Arc::new(AtomicU64::new(0));
-                let flush_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-                let task = tokio::spawn(packet_upload_worker(
-                    worker_read,
-                    writer,
-                    failure.clone(),
-                    std::sync::Arc::clone(&bytes_flushed),
-                    std::sync::Arc::clone(&flush_notify),
-                ));
-                this.up = Up::Packets(Box::new(PacketsUp {
-                    io: client_write,
-                    failure,
-                    bytes_written,
-                    bytes_flushed,
-                    flush_notify,
-                    flush_wait: None,
-                    task,
-                }));
+                this.start_download(lease.clone(), request).await?;
             }
         }
 
-        Ok(Box::new(TrackedStream {
-            inner: Box::new(XhttpConn {
-                split: Box::new(this),
+        // Checkout already reserved the first request. With a shared address
+        // the GET consumed it. Subsequent POSTs need their own request slots.
+        let mut upload = MuxUpload {
+            lease,
+            reserved: self.download.is_some() || mode == Mode::StreamOne,
+            endpoint: endpoint.filter(|_| mode == Mode::PacketUp).map(|ep| {
+                (
+                    ep.tls.clone(),
+                    ep.server.to_owned(),
+                    ep.port,
+                    ep.dial.clone(),
+                )
             }),
-            counter: guard.into_inner(),
+        };
+        if mode == Mode::PacketUp {
+            this.start_packets(self, scheme, authority, Upload::Mux(Box::new(upload)));
+        } else {
+            let session = (mode != Mode::StreamOne).then_some(this.session_id.as_str());
+            let request = self.build_request(
+                scheme,
+                authority,
+                &self.meta.uplink_method,
+                session,
+                None,
+                true,
+            )?;
+            let lease = upload.next(self, endpoint).await?;
+            let failure = Failure::default();
+            let io: Box<dyn AsyncWrite + Send + Unpin> = match lease.sender() {
+                Sender::H2(sender) => {
+                    let mut client = sender.clone().ready().await.map_err(io::Error::other)?;
+                    let (response, send) = client
+                        .send_request(request, false)
+                        .map_err(io::Error::other)?;
+                    this.spawn_h2_upload_ack(response, failure.clone());
+                    Box::new(super::h2io::H2Io {
+                        h2: super::h2io::H2Stream::upload_only(send),
+                    })
+                }
+                Sender::H3(client) => {
+                    let (writer, recv) = client.stream(request).await?;
+                    if mode == Mode::StreamOne {
+                        this.spawn_h3_download_stream(recv, lease.clone());
+                    } else {
+                        let error = failure.clone();
+                        this.ack_task = Some(tokio::spawn(async move {
+                            if let Err(e) = h3::response(recv, None).await {
+                                error.set(e);
+                            }
+                        }));
+                    }
+                    Box::new(writer)
+                }
+            };
+            this.up = Up::Stream(Box::new(StreamUp {
+                io,
+                failure,
+                _lease: Some(lease.clone()),
+            }));
+        }
+        Ok(Box::new(XhttpConn {
+            split: Box::new(this),
         }))
     }
 
-    pub(crate) async fn connect_h2_stream(
+    pub(crate) async fn connect_mux(
         &self,
-        tls: Option<&crate::tls_client::TlsOptions>,
+        tls: Option<&TlsOptions>,
         server: &str,
         port: u16,
-        dial: &crate::outbound::dial::DialOptions,
-    ) -> io::Result<H2Connect> {
+        dial: &DialOptions,
+    ) -> io::Result<MuxConnect> {
         let Some(tls) = tls else {
-            return Ok(H2Connect::Skip);
+            return Ok(MuxConnect::Skip);
         };
         if self.h1_only(Some(tls)) {
-            return Ok(H2Connect::Skip);
+            return Ok(MuxConnect::Skip);
         }
-        let has_reality = tls.reality().is_some();
-        let mode = self.resolved_mode(true, true, has_reality);
+        let mode = self.resolved_mode(tls.reality().is_some());
         let authority = self.authority_for(tls.server_name(), server, port);
-        let scheme = "https";
-        let max_conns = self.pool.max_connections();
-
-        for attempt in 0..2 {
-            let acq = self.h2_pool.acquire(max_conns).await;
-            match acq {
-                H2Acquire::Ready(send_req, counter) => {
-                    match self
-                        .open_h2_session(send_req, counter.clone(), scheme, &authority, mode)
-                        .await
-                    {
-                        Ok(stream) => return Ok(H2Connect::Stream(stream)),
-                        Err(_) if attempt == 0 => {
-                            self.h2_pool.evict(&counter).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            self.h2_pool.evict(&counter).await;
-                            return Err(e);
-                        }
-                    }
+        let endpoint = Endpoint {
+            tls,
+            server,
+            port,
+            dial,
+        };
+        match self.tls_client(&endpoint).await? {
+            HttpClient::H1(stream) => Ok(MuxConnect::Fallback(stream)),
+            HttpClient::Mux(lease) => {
+                let result = self
+                    .open_session(lease.clone(), Some(&endpoint), "https", &authority, mode)
+                    .await;
+                if result.is_err() {
+                    lease.retire();
                 }
-                H2Acquire::NeedDial => {
-                    let dialed: io::Result<Result<h2::client::SendRequest<Bytes>, AnyStream>> =
-                        async {
-                            let tcp =
-                                crate::outbound::dial::connect_tcp(server, port, dial).await?;
-                            let alpn: &[&[u8]] = &[b"h2", b"http/1.1"];
-                            let stream: AnyStream = match tls.wrap_with_defaults(tcp, alpn).await {
-                                Err(e)
-                                    if crate::tls_client::is_tls13_unsupported(&e)
-                                        && tls.reality().is_none() =>
-                                {
-                                    tls.mark_tls12(server, port);
-                                    let tcp =
-                                        crate::outbound::dial::connect_tcp(server, port, dial)
-                                            .await?;
-                                    tls.wrap_with_defaults(tcp, alpn).await?
-                                }
-                                res => res?,
-                            };
-                            let negotiated = crate::inbound::stream_alpn(&stream);
-                            // Xray REALITY sets NextProtos = nil on the server (so EncryptedExtensions
-                            // carries no ALPN, logged as alpn=[]) while serving HTTP/2 (SetUnencryptedHTTP2)
-                            // on the inner listener. Standard TLS servers without h2 ALPN fall back to
-                            // the HTTP/1.1 xhttp::connect path on the already-established stream.
-                            let is_h2 = negotiated == Some(b"h2")
-                                || (has_reality && negotiated != Some(b"http/1.1"));
-                            if !is_h2 {
-                                return Ok(Err(stream));
-                            }
-                            let (send_request, connection) = super::h2io::client_builder()
-                                .handshake(stream)
-                                .await
-                                .map_err(|e| {
-                                    io::Error::other(format!("xhttp: h2 handshake: {e}"))
-                                })?;
-                            tokio::spawn(async move {
-                                if let Err(e) = connection.await {
-                                    crate::logging::debug(format_args!("xhttp h2 connection: {e}"));
-                                }
-                            });
-                            Ok(Ok(send_request))
-                        }
-                        .await;
-
-                    return match dialed {
-                        Ok(Ok(send_request)) => {
-                            let counter = self
-                                .h2_pool
-                                .finish_dial(Some(send_request.clone()), max_conns)
-                                .await
-                                .expect("counter present");
-                            let guard = CounterGuard::new(counter.clone());
-                            let send_req = match send_request.ready().await {
-                                Ok(req) => req,
-                                Err(e) => {
-                                    drop(guard);
-                                    self.h2_pool.evict(&counter).await;
-                                    return Err(io::Error::other(format!("xhttp: h2 ready: {e}")));
-                                }
-                            };
-                            let stream = self
-                                .open_h2_session(
-                                    send_req,
-                                    guard.into_inner(),
-                                    scheme,
-                                    &authority,
-                                    mode,
-                                )
-                                .await?;
-                            Ok(H2Connect::Stream(stream))
-                        }
-                        Ok(Err(fallback_stream)) => {
-                            self.h2_pool.finish_dial(None, max_conns).await;
-                            Ok(H2Connect::Fallback(fallback_stream))
-                        }
-                        Err(e) => {
-                            self.h2_pool.finish_dial(None, max_conns).await;
-                            Err(e)
-                        }
-                    };
-                }
+                result.map(MuxConnect::Stream)
             }
         }
-        Err(io::Error::other("xhttp: h2 connect exhausted retries"))
     }
 
-    fn resolved_mode(&self, secure: bool, is_h2: bool, has_reality: bool) -> Mode {
-        match self.mode {
-            // Reference sing-box: REALITY or H2 in auto resolves to stream-one; otherwise packet-up.
-            Mode::Auto if has_reality || is_h2 => Mode::StreamOne,
-            Mode::Auto => Mode::PacketUp,
-            other => {
-                let _ = (secure, is_h2, has_reality);
-                other
+    // Both endpoints negotiate independently, with their own connection pools.
+    async fn tls_client(&self, ep: &Endpoint<'_>) -> io::Result<HttpClient> {
+        loop {
+            let checkout = self.mux.acquire().await;
+            let lease = match checkout {
+                Checkout::Reuse(lease) => lease,
+                Checkout::Dial(_slot) => {
+                    let sender = if ep.tls.alpn().len() == 1 && ep.tls.alpn()[0] == b"h3" {
+                        Sender::H3(
+                            h3::Client::dial(
+                                ep.tls,
+                                ep.server,
+                                ep.port,
+                                ep.dial,
+                                self.mux.keep_alive(10),
+                            )
+                            .await?,
+                        )
+                    } else {
+                        let stream = ep.tcp().await?;
+                        let negotiated = crate::inbound::stream_alpn(&stream);
+                        // Xray's REALITY server can speak H2 without a negotiated ALPN.
+                        if negotiated != Some(b"h2")
+                            && (ep.tls.reality().is_none() || negotiated == Some(b"http/1.1"))
+                        {
+                            return Ok(HttpClient::H1(stream));
+                        }
+                        self.mux.h2(stream).await?
+                    };
+                    return Ok(HttpClient::Mux(self.mux.insert(sender)));
+                }
+            };
+            if let Sender::H2(sender) = lease.sender()
+                && sender.clone().ready().await.is_err()
+            {
+                lease.retire();
+                continue;
             }
+            return Ok(HttpClient::Mux(lease));
+        }
+    }
+
+    fn resolved_mode(&self, has_reality: bool) -> Mode {
+        match self.mode {
+            Mode::Auto if self.download.is_some() && has_reality => Mode::StreamUp,
+            Mode::Auto if has_reality => Mode::StreamOne,
+            Mode::Auto => Mode::PacketUp,
+            other => other,
         }
     }
 
@@ -820,52 +784,40 @@ pub(crate) struct XhttpConn {
 
 pub(crate) async fn connect(
     stream: AnyStream,
-    secure: bool,
-    has_reality: bool,
+    tls: Option<&TlsOptions>,
     server: &str,
     port: u16,
     cfg: &XhttpConfig,
     dialer: std::sync::Arc<Dialer>,
+    dial: &DialOptions,
 ) -> io::Result<AnyStream> {
+    let secure = tls.is_some();
+    let has_reality = tls.and_then(TlsOptions::reality).is_some();
     let negotiated = crate::inbound::stream_alpn(&stream);
     let is_h2 = negotiated == Some(b"h2") || (has_reality && negotiated != Some(b"http/1.1"));
     let authority = cfg.authority_for("", server, port);
     let scheme = if secure { "https" } else { "http" };
-    let mode = cfg.resolved_mode(secure, is_h2, has_reality);
+    let mode = cfg.resolved_mode(has_reality);
     crate::logging::debug(format_args!(
         "xhttp: connect {server}:{port} secure={secure} is_h2={is_h2} mode={mode:?}"
     ));
 
-    // Over HTTP/2, stream-one, stream-up, and packet-up all multiplex streams
-    // over the pooled HTTP/2 connection.
     if is_h2 {
-        let (send_request, connection) = super::h2io::client_builder()
-            .handshake(stream)
-            .await
-            .map_err(|e| io::Error::other(format!("xhttp: h2 handshake: {e}")))?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                crate::logging::debug(format_args!("xhttp h2 connection: {e}"));
-            }
+        let sender = cfg.mux.h2(stream).await?;
+        let endpoint = tls.map(|tls| Endpoint {
+            tls,
+            server,
+            port,
+            dial,
         });
-
-        let max_conns = cfg.pool.max_connections();
-        let counter = cfg
-            .h2_pool
-            .finish_dial(Some(send_request.clone()), max_conns)
-            .await
-            .expect("counter present");
-        let guard = CounterGuard::new(counter.clone());
-        let send_req = match send_request.ready().await {
-            Ok(req) => req,
-            Err(e) => {
-                drop(guard);
-                cfg.h2_pool.evict(&counter).await;
-                return Err(io::Error::other(format!("xhttp: h2 ready: {e}")));
-            }
-        };
         return cfg
-            .open_h2_session(send_req, guard.into_inner(), scheme, &authority, mode)
+            .open_session(
+                cfg.mux.insert(sender),
+                endpoint.as_ref(),
+                scheme,
+                &authority,
+                mode,
+            )
             .await;
     }
 
@@ -882,10 +834,11 @@ pub(crate) async fn connect(
             None,
             true,
         )?;
-        let (io, resp) = h1io::Stream::start(stream, &request, &authority, true).await?;
+        let (io, resp) = h1io::Stream::start(stream, &request, &authority).await?;
         let failure = Failure::default();
         this.up = Up::Stream(Box::new(StreamUp {
-            io,
+            io: Box::new(io),
+            _lease: None,
             failure: failure.clone(),
         }));
         this.spawn_upload_download(resp, failure);
@@ -894,31 +847,23 @@ pub(crate) async fn connect(
         }));
     }
 
-    // The download GET is a long request, so it takes a connection of its own
-    // with `Connection: close` — the reference says outright that a download GET
-    // never shares one. The connection the caller dialled is exactly that, so
-    // nothing extra is opened for it.
-    let mut io = stream;
-    let request = cfg.build_request(
-        scheme,
-        &authority,
-        "GET",
-        Some(&this.session_id),
-        None,
-        false,
-    )?;
-    let mut head_bytes = Vec::with_capacity(256);
-    h1io::write_head(
-        &mut head_bytes,
-        &request,
-        &authority,
-        h1io::Framing::None,
-        true,
-    );
-    io.write_all(&head_bytes).await?;
-    io.flush().await?;
-    crate::logging::debug(format_args!("h1: >> GET {} (close=true)", request.uri()));
-    this.spawn_download_stream(io);
+    // With a separate GET endpoint the already connected socket belongs to
+    // the first upload. Without one it carries the long-lived HTTP/1.1 GET.
+    let initial = if let Some(download) = &cfg.download {
+        download.start(&mut this, Some(dial)).await?;
+        Some(stream)
+    } else {
+        let request = cfg.build_request(
+            scheme,
+            &authority,
+            "GET",
+            Some(&this.session_id),
+            None,
+            false,
+        )?;
+        this.start_h1_download(stream, request, &authority).await?;
+        None
+    };
 
     match mode {
         Mode::StreamUp => {
@@ -930,50 +875,22 @@ pub(crate) async fn connect(
                 None,
                 true,
             )?;
-            let io = (dialer)().await?;
-            let (io, resp) = h1io::Stream::start(io, &request, &authority, false).await?;
+            let io = match initial {
+                Some(io) => io,
+                None => (dialer)().await?,
+            };
+            let (io, resp) = h1io::Stream::start(io, &request, &authority).await?;
             let failure = Failure::default();
             this.up = Up::Stream(Box::new(StreamUp {
-                io,
+                io: Box::new(io),
+                _lease: None,
                 failure: failure.clone(),
             }));
             // the upload's own response carries nothing back: it only says
             // whether the server took the request
             this.spawn_upload_ack(resp, failure);
         }
-        // packet-up (and auto→packet-up)
-        _ => {
-            let (client_write, worker_read) = tokio::io::duplex(128 * 1024);
-            let failure = Failure::default();
-            let writer = PostWriter {
-                cfg: cfg.clone(),
-                scheme: scheme.to_string(),
-                authority: authority.clone(),
-                session_id: this.session_id.clone(),
-                seq: 0,
-                dialer,
-                h2_client: None,
-            };
-            let bytes_written = std::sync::Arc::new(AtomicU64::new(0));
-            let bytes_flushed = std::sync::Arc::new(AtomicU64::new(0));
-            let flush_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-            let task = tokio::spawn(packet_upload_worker(
-                worker_read,
-                writer,
-                failure.clone(),
-                std::sync::Arc::clone(&bytes_flushed),
-                std::sync::Arc::clone(&flush_notify),
-            ));
-            this.up = Up::Packets(Box::new(PacketsUp {
-                io: client_write,
-                failure,
-                bytes_written,
-                bytes_flushed,
-                flush_notify,
-                flush_wait: None,
-                task,
-            }));
-        }
+        _ => this.start_packets(cfg, scheme, &authority, Upload::H1 { dialer, initial }),
     }
     Ok(Box::new(XhttpConn {
         split: Box::new(this),
@@ -1000,18 +917,18 @@ impl Failure {
     }
 }
 
-/// One streamed upload POST over HTTP/1.1: the request body goes up while a
-/// task reads the response.
 struct StreamUp {
-    io: h1io::Stream,
+    io: Box<dyn AsyncWrite + Send + Unpin>,
     failure: Failure,
+    _lease: Option<Arc<Lease>>,
 }
 
-/// One streamed upload POST over HTTP/2: the request body goes up on an H2
-/// stream while an ack task checks the response status and drains any body.
-struct H2StreamUp {
-    io: super::h2io::H2Io,
-    failure: Failure,
+enum Upload {
+    H1 {
+        dialer: Arc<Dialer>,
+        initial: Option<AnyStream>,
+    },
+    Mux(Box<MuxUpload>),
 }
 
 struct PostWriter {
@@ -1020,41 +937,12 @@ struct PostWriter {
     authority: String,
     session_id: String,
     seq: u64,
-    dialer: std::sync::Arc<Dialer>,
-    h2_client: Option<h2::client::SendRequest<Bytes>>,
+    upload: Upload,
 }
 
 impl PostWriter {
-    /// A keep-alive connection for one upload POST, out of the pool when there
-    /// is a free one and dialled when there is not.
-    async fn connection(
-        &self,
-    ) -> io::Result<(std::sync::Arc<super::xmux::Client>, AnyStream, bool)> {
-        if let Some(client) = self.cfg.pool.acquire().await {
-            if let Some(io) = client.take() {
-                return Ok((client, io, true));
-            }
-            self.cfg.pool.release(&client).await;
-        }
-        let (client, io) = self.fresh_connection().await?;
-        Ok((client, io, false))
-    }
-
-    /// Always dial a fresh HTTP/1.1 connection and register it in the pool.
-    async fn fresh_connection(
-        &self,
-    ) -> io::Result<(std::sync::Arc<super::xmux::Client>, AnyStream)> {
-        let io = (self.dialer)().await?;
-        let client = self.cfg.pool.insert(io).await;
-        let io = client
-            .take()
-            .ok_or_else(|| io::Error::other("xhttp: pooled connection unavailable"))?;
-        Ok((client, io))
-    }
-
     /// Send one upload chunk as an HTTP/2 request stream over the pooled H2 connection.
     async fn send_packet_h2(
-        &self,
         client: h2::client::SendRequest<Bytes>,
         req: http::Request<()>,
         payload: Bytes,
@@ -1131,114 +1019,74 @@ impl PostWriter {
             Some(&seq.to_string()),
             payload.is_some(),
         )?;
-        // header/cookie payload: base64url chunks under <key>-<i> / <key>_<i>.
-        // Only when the payload is not in the body: with `Body` placement the same
-        // bytes in a header as well reach the far end twice, and Xray 26.9 reads
-        // both (25.9 only reads the body, which is why this looked healthy).
-        let mut pieces: Vec<&str> = Vec::new();
-        let b64 = if payload.is_none() {
-            base64_url(chunk)
-        } else {
-            String::new()
-        };
         if payload.is_none() {
-            let chunk_size = self.cfg.meta.uplink_chunk.rand().max(1) as usize;
-            let bytes = b64.as_bytes();
-            let mut at = 0;
-            while at < bytes.len() {
-                let end = (at + chunk_size).min(bytes.len());
-                pieces.push(std::str::from_utf8(&bytes[at..end]).expect("base64 ascii"));
-                at = end;
-            }
-            if pieces.is_empty() {
-                pieces.push("");
-            }
-        }
-        for (i, piece) in pieces.iter().enumerate() {
-            let name = match self.cfg.meta.uplink_data {
-                UplinkPlacement::Cookie => format!("{}_{}", self.cfg.meta.uplink_key, i),
-                _ => format!("{}-{}", self.cfg.meta.uplink_key, i),
-            };
-            let hname = http::HeaderName::try_from(name.as_str())
-                .map_err(|e| io::Error::other(format!("xhttp: header name: {e}")))?;
-            let hvalue = http::HeaderValue::try_from(*piece)
-                .map_err(|e| io::Error::other(format!("xhttp: header value: {e}")))?;
-            if let UplinkPlacement::Cookie = self.cfg.meta.uplink_data {
-                if let Some(h) = req.headers_mut().get_mut("cookie") {
-                    let mut v = h.as_bytes().to_vec();
-                    v.extend_from_slice(format!("; {}={}", name, piece).as_bytes());
-                    *h = v
-                        .try_into()
-                        .map_err(|e| io::Error::other(format!("xhttp: cookie: {e}")))?;
-                    continue;
+            let meta = &self.cfg.meta;
+            let encoded = base64_url(chunk);
+            let mut cookies = String::new();
+            let size = meta.uplink_chunk.rand().max(64) as usize;
+            for (i, piece) in encoded.as_bytes().chunks(size).enumerate() {
+                if meta.uplink_data == UplinkPlacement::Cookie {
+                    use std::fmt::Write;
+                    if !cookies.is_empty() {
+                        cookies.push_str("; ");
+                    }
+                    write!(
+                        cookies,
+                        "{}_{i}={}",
+                        meta.uplink_key,
+                        std::str::from_utf8(piece).unwrap()
+                    )
+                    .unwrap();
+                } else {
+                    let name = http::HeaderName::try_from(format!("{}-{i}", meta.uplink_key))
+                        .map_err(io::Error::other)?;
+                    req.headers_mut()
+                        .insert(name, http::HeaderValue::from_bytes(piece).unwrap());
                 }
-                req.headers_mut().insert("cookie", hvalue);
-            } else {
-                req.headers_mut().insert(hname, hvalue);
+            }
+            if !cookies.is_empty() {
+                req.headers_mut().append(
+                    http::header::COOKIE,
+                    cookies.parse().map_err(io::Error::other)?,
+                );
             }
         }
         let payload = payload.unwrap_or_default();
 
-        if let Some(h2_client) = &self.h2_client {
-            return self.send_packet_h2(h2_client.clone(), req, payload).await;
+        if let Upload::Mux(upload) = &mut self.upload {
+            let lease = upload.next(&self.cfg, None).await?;
+            return match lease.sender() {
+                Sender::H2(client) => Self::send_packet_h2(client.clone(), req, payload).await,
+                Sender::H3(client) => client.packet(req, payload).await,
+            };
         }
 
-        let (client, io, reused) = self.connection().await?;
-        // one HTTP request against the pool's h_max_request_times: a packet-up
-        // stream issues one POST per write, and a connection that ignored those
-        // would outlive the limit the server was told about
-        client.take_request();
-        let res = Self::post(io, &req, &self.authority, &payload).await;
-        let (client, mut body) = match res {
-            Ok((head, body)) => {
-                if let Err(e) = h1io::expect_ok(&head, "upload") {
-                    client.close();
-                    self.cfg.pool.release(&client).await;
-                    return Err(e);
-                }
-                (client, body)
-            }
-            Err(e) if reused => {
-                client.close();
-                self.cfg.pool.release(&client).await;
-                crate::logging::debug(format_args!(
-                    "xhttp: pooled connection failed ({e}), retrying with fresh connection"
-                ));
-                let (client, io) = self.fresh_connection().await?;
-                client.take_request();
-                let (head, body) = match Self::post(io, &req, &self.authority, &payload).await {
-                    Ok(res) => res,
-                    Err(e) => {
-                        client.close();
-                        self.cfg.pool.release(&client).await;
-                        return Err(e);
-                    }
-                };
-                if let Err(e) = h1io::expect_ok(&head, "upload") {
-                    client.close();
-                    self.cfg.pool.release(&client).await;
-                    return Err(e);
-                }
-                (client, body)
-            }
-            Err(e) => {
-                client.close();
-                self.cfg.pool.release(&client).await;
-                return Err(e);
-            }
+        let Upload::H1 { initial, dialer } = &mut self.upload else {
+            unreachable!()
         };
-        // Drain the (usually empty) response body, so the connection is whole
-        // again and can carry the next POST.
-        let drained = body.drain().await;
-        if drained.is_ok()
-            && let Some(io) = body.into_inner()
-        {
-            client.give(io);
+        let pool = &self.cfg.pool;
+        let (mut client, reused) = if let Some(io) = initial.take() {
+            (pool.fresh(io), false)
+        } else if let Some(client) = pool.acquire() {
+            (client, true)
         } else {
-            client.close();
+            (pool.fresh(dialer().await?), false)
+        };
+        let (head, mut body) = match Self::post(client.io, &req, &self.authority, &payload).await {
+            Err(_) if reused => {
+                // A server can close an idle HTTP/1.1 connection at any time.
+                client = pool.fresh(dialer().await?);
+                Self::post(client.io, &req, &self.authority, &payload).await?
+            }
+            result => result?,
+        };
+        h1io::expect_ok(&head, "upload")?;
+        body.drain().await?;
+        if let Some(io) = body.into_inner() {
+            client.io = io;
+            pool.release(client);
         }
-        self.cfg.pool.release(&client).await;
-        drained
+        Ok(())
     }
 
     /// One `Content-Length` POST plus its response head, over one connection.
@@ -1260,9 +1108,9 @@ impl PostWriter {
 }
 
 struct SplitConn {
-    pending: BytesMut,
-    dl: mpsc::Receiver<io::Result<Vec<u8>>>,
-    dl_task: tokio::task::JoinHandle<()>,
+    pending: Bytes,
+    dl: mpsc::Receiver<io::Result<Bytes>>,
+    dl_task: Option<JoinHandle<()>>,
     ack_task: Option<tokio::task::JoinHandle<()>>,
     up: Up,
     session_id: String,
@@ -1281,7 +1129,6 @@ struct PacketsUp {
 
 enum Up {
     Stream(Box<StreamUp>),
-    H2Stream(Box<H2StreamUp>),
     Packets(Box<PacketsUp>),
     None,
 }
@@ -1291,20 +1138,98 @@ impl SplitConn {
         let session_id = new_session_id(&cfg.meta);
         let (_, dl) = mpsc::channel(4);
         Self {
-            pending: BytesMut::new(),
+            pending: Bytes::new(),
             dl,
-            dl_task: tokio::spawn(async {}),
+            dl_task: None,
             ack_task: None,
             up: Up::None,
             session_id,
         }
     }
 
+    async fn start_h1_download(
+        &mut self,
+        mut io: AnyStream,
+        request: http::Request<()>,
+        authority: &str,
+    ) -> io::Result<()> {
+        let mut bytes = Vec::with_capacity(256);
+        h1io::write_head(&mut bytes, &request, authority, h1io::Framing::None, true);
+        io.write_all(&bytes).await?;
+        io.flush().await?;
+        self.spawn_download_stream(io);
+        Ok(())
+    }
+
+    async fn start_download(
+        &mut self,
+        lease: Arc<Lease>,
+        request: http::Request<()>,
+    ) -> io::Result<()> {
+        match lease.sender() {
+            Sender::H2(send) => {
+                let mut sender = send.clone().ready().await.map_err(io::Error::other)?;
+                let (response, _) = sender
+                    .send_request(request, true)
+                    .map_err(io::Error::other)?;
+                self.spawn_h2_download_stream(response, lease);
+            }
+            Sender::H3(client) => {
+                let recv = client.download(request).await?;
+                self.spawn_h3_download_stream(recv, lease);
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_h3_download_stream(&mut self, recv: h3::Recv, lease: Arc<Lease>) {
+        let (tx, rx) = mpsc::channel(16);
+        self.dl = rx;
+        self.dl_task = Some(tokio::spawn(async move {
+            let _lease = lease;
+            if let Err(e) = h3::response(recv, Some(&tx)).await {
+                let _ = tx.send(Err(e)).await;
+            }
+        }));
+    }
+
+    fn start_packets(&mut self, cfg: &XhttpConfig, scheme: &str, authority: &str, upload: Upload) {
+        let (client_write, worker_read) = tokio::io::duplex(128 * 1024);
+        let failure = Failure::default();
+        let writer = PostWriter {
+            cfg: cfg.clone(),
+            scheme: scheme.to_string(),
+            authority: authority.to_string(),
+            session_id: self.session_id.clone(),
+            seq: 0,
+            upload,
+        };
+        let bytes_written = Arc::new(AtomicU64::new(0));
+        let bytes_flushed = Arc::new(AtomicU64::new(0));
+        let flush_notify = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(packet_upload_worker(
+            worker_read,
+            writer,
+            failure.clone(),
+            bytes_flushed.clone(),
+            flush_notify.clone(),
+        ));
+        self.up = Up::Packets(Box::new(PacketsUp {
+            io: client_write,
+            failure,
+            bytes_written,
+            bytes_flushed,
+            flush_notify,
+            flush_wait: None,
+            task,
+        }));
+    }
+
     /// Feed the download channel from the GET connection without blocking initial dial.
     fn spawn_download_stream(&mut self, mut io: AnyStream) {
-        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(16);
+        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(16);
         self.dl = rx;
-        self.dl_task = tokio::spawn(async move {
+        self.dl_task = Some(tokio::spawn(async move {
             let (head, pending) = match h1io::read_head(&mut io).await {
                 Ok(res) => res,
                 Err(e) => {
@@ -1319,14 +1244,19 @@ impl SplitConn {
                 return;
             }
             pump(h1io::Body::new(io, &head, pending), tx).await;
-        });
+        }));
     }
 
     /// Feed the download channel from an HTTP/2 GET stream without blocking initial dial.
-    fn spawn_h2_download_stream(&mut self, response: h2::client::ResponseFuture) {
-        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(16);
+    fn spawn_h2_download_stream(
+        &mut self,
+        response: h2::client::ResponseFuture,
+        guard: Arc<Lease>,
+    ) {
+        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(16);
         self.dl = rx;
-        self.dl_task = tokio::spawn(async move {
+        self.dl_task = Some(tokio::spawn(async move {
+            let _guard = guard;
             let resp = match response.await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1353,7 +1283,7 @@ impl SplitConn {
                     Ok(bytes) => {
                         let len = bytes.len();
                         let _ = body.flow_control().release_capacity(len);
-                        if !bytes.is_empty() && tx.send(Ok(bytes.to_vec())).await.is_err() {
+                        if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
                             return;
                         }
                     }
@@ -1367,7 +1297,7 @@ impl SplitConn {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// The upload request's response when it *is* the download stream, which is
@@ -1377,9 +1307,9 @@ impl SplitConn {
         task: JoinHandle<io::Result<h1io::Body>>,
         failure: Failure,
     ) {
-        let (tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(4);
+        let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
         self.dl = rx;
-        self.dl_task = tokio::spawn(async move {
+        self.dl_task = Some(tokio::spawn(async move {
             match task.await {
                 Ok(Ok(body)) => pump(body, tx).await,
                 Ok(Err(e)) => {
@@ -1392,7 +1322,7 @@ impl SplitConn {
                     let _ = tx.send(Err(e)).await;
                 }
             }
-        });
+        }));
     }
 
     /// The upload request's response when nothing comes back through it, which
@@ -1458,7 +1388,7 @@ impl SplitConn {
 }
 
 /// Read a response body into the download channel. Channel close is EOF.
-async fn pump(mut body: h1io::Body, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
+async fn pump(mut body: h1io::Body, tx: mpsc::Sender<io::Result<Bytes>>) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = match body.read(&mut buf).await {
@@ -1469,7 +1399,11 @@ async fn pump(mut body: h1io::Body, tx: mpsc::Sender<io::Result<Vec<u8>>>) {
                 return;
             }
         };
-        if tx.send(Ok(buf[..n].to_vec())).await.is_err() {
+        if tx
+            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+            .await
+            .is_err()
+        {
             return;
         }
     }
@@ -1490,7 +1424,7 @@ impl AsyncRead for XhttpConn {
                 return Poll::Ready(Ok(()));
             }
             match ready!(split.dl.poll_recv(cx)) {
-                Some(Ok(chunk)) => split.pending.extend_from_slice(&chunk),
+                Some(Ok(chunk)) => split.pending = chunk,
                 Some(Err(e)) => return Poll::Ready(Err(e)),
                 None => return Poll::Ready(Ok(())), // EOF
             }
@@ -1509,12 +1443,6 @@ impl AsyncWrite for XhttpConn {
             Up::Stream(state) => {
                 // a refused upload POST is reported here, not on the write that
                 // was already in flight when the answer came back
-                if let Some(e) = state.failure.take() {
-                    return Poll::Ready(Err(e));
-                }
-                Pin::new(&mut state.io).poll_write(cx, buf)
-            }
-            Up::H2Stream(state) => {
                 if let Some(e) = state.failure.take() {
                     return Poll::Ready(Err(e));
                 }
@@ -1540,7 +1468,6 @@ impl AsyncWrite for XhttpConn {
         let split = &mut *self.split;
         match &mut split.up {
             Up::Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
-            Up::H2Stream(state) => Pin::new(&mut state.io).poll_flush(cx),
             Up::Packets(state) => {
                 if let Some(e) = state.failure.take() {
                     return Poll::Ready(Err(e));
@@ -1587,9 +1514,6 @@ impl AsyncWrite for XhttpConn {
             Up::Stream(state) => {
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
             }
-            Up::H2Stream(state) => {
-                ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
-            }
             Up::Packets(state) => {
                 ready!(Pin::new(&mut state.io).poll_shutdown(cx))?;
             }
@@ -1604,7 +1528,9 @@ impl AsyncWrite for XhttpConn {
 
 impl Drop for SplitConn {
     fn drop(&mut self) {
-        self.dl_task.abort();
+        if let Some(download) = self.dl_task.take() {
+            download.abort();
+        }
         if let Some(ack) = self.ack_task.take() {
             ack.abort();
         }
@@ -1624,6 +1550,12 @@ async fn packet_upload_worker(
 ) {
     let max_each = writer.cfg.meta.sc_max_each_post.rand().max(1) as usize;
     let min_interval = std::time::Duration::from_millis(writer.cfg.meta.sc_min_interval_ms.rand());
+    // The write pipe holds 128 KiB. Header uploads also need room for
+    // base64 expansion, request metadata and padding.
+    let max_each = match writer.cfg.meta.uplink_data {
+        UplinkPlacement::Body => max_each.min(128 * 1024),
+        _ => max_each.min(4096),
+    };
     let mut buf = vec![0u8; max_each];
     let mut last_post: Option<std::time::Instant> = None;
 
@@ -1654,9 +1586,9 @@ async fn packet_upload_worker(
         }
 
         bytes_flushed.fetch_add(n as u64, std::sync::atomic::Ordering::Release);
-        flush_notify.notify_waiters();
+        flush_notify.notify_one();
     }
-    flush_notify.notify_waiters();
+    flush_notify.notify_one();
 }
 
 impl XhttpConfig {
@@ -1671,7 +1603,11 @@ impl XhttpConfig {
         seq: Option<&str>,
         has_body: bool,
     ) -> io::Result<http::Request<()>> {
-        let mut path = self.path.clone();
+        let (base, fixed_query) = self.path.split_once('?').unwrap_or((&self.path, ""));
+        let mut path = base.to_owned();
+        if !path.ends_with('/') {
+            path.push('/');
+        }
         let mut query: Vec<(String, String)> = Vec::new();
         let mut extra_headers: Vec<(String, String)> = Vec::new();
 
@@ -1679,22 +1615,13 @@ impl XhttpConfig {
         // stream-one targets the bare path (no session id segment).
         if let Some(sid) = session {
             match m.session_placement {
-                Placement::Path => {
-                    if !path.ends_with('/') {
-                        path.push('/');
-                    }
-                    path.push_str(sid);
-                }
+                Placement::Path => path.push_str(sid),
                 Placement::Query => query.push((m.session_key.clone(), sid.to_string())),
                 Placement::Header => extra_headers.push((m.session_key.clone(), sid.to_string())),
                 Placement::Cookie => {
                     extra_headers.push(("cookie".to_string(), format!("{}={}", m.session_key, sid)))
                 }
             }
-        } else if !path.ends_with('/') {
-            // stream-one: the reference client and Xray server expect the path to end
-            // with a trailing slash when matching the route.
-            path.push('/');
         }
         if let Some(seq) = seq {
             match m.seq_placement {
@@ -1743,8 +1670,12 @@ impl XhttpConfig {
         }
 
         let mut uri = format!("{scheme}://{authority}{path}");
-        if !query.is_empty() {
+        if !fixed_query.is_empty() {
             uri.push('?');
+            uri.push_str(fixed_query);
+        }
+        if !query.is_empty() {
+            uri.push(if fixed_query.is_empty() { '?' } else { '&' });
             let parts: Vec<String> = query.iter().map(|(k, v)| format!("{k}={v}")).collect();
             uri.push_str(&parts.join("&"));
         }
@@ -1831,7 +1762,7 @@ pub(crate) const HUF_BITS: [u8; 257] = [
 ];
 
 /// HPACK-Huffman-encoded byte length of `s` (RFC 7541 Appendix B).
-fn huffman_len(s: &str) -> usize {
+pub(crate) fn huffman_len(s: &str) -> usize {
     let bits: usize = s.bytes().map(|b| HUF_BITS[b as usize] as usize).sum();
     bits.div_ceil(8)
 }
@@ -1840,7 +1771,7 @@ fn huffman_len(s: &str) -> usize {
 /// `target` (reference `GenerateTokenishPaddingBase62`): random base62 of
 /// roughly the right raw length, then filler `X`/`Z` (8-bit Huffman codes,
 /// stable length) tune the encoded size in, bounded by 150 iterations.
-fn tokenish(target: usize) -> String {
+pub(crate) fn tokenish(target: usize) -> String {
     const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let rng_byte = || -> u8 {
         let mut b = [0u8; 1];
@@ -1874,20 +1805,6 @@ fn tokenish(target: usize) -> String {
 }
 
 fn base64_url(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let n = ((chunk[0] as u32) << 16)
-            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
-            | (*chunk.get(2).unwrap_or(&0) as u32);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[n as usize & 63] as char);
-        }
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }

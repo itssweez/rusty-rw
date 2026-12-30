@@ -231,3 +231,301 @@ fn socket(
     }
     Ok(proxy)
 }
+
+// The transport owns request framing and the upgrade handshake.
+fn transport_header(name: &str, at: &str) -> Result<()> {
+    let name = http::HeaderName::try_from(name)
+        .map_err(|_| anyhow::anyhow!("{at}.headers: invalid name"))?;
+    ensure!(
+        !matches!(
+            name.as_str(),
+            "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "upgrade"
+                | "trailer"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
+        ),
+        "{at}.headers: reserved transport header"
+    );
+    Ok(())
+}
+
+fn websocket(value: &Value, ws: bool, at: &str) -> Result<Value> {
+    let mut t = json!({"type": if ws {"ws"} else {"httpupgrade"}});
+    fields(
+        value,
+        &[
+            "host",
+            "path",
+            "headers",
+            "heartbeatPeriod",
+            "acceptProxyProtocol",
+        ],
+        at,
+    )?;
+    if let Some(period) = value.get("heartbeatPeriod") {
+        ensure!(
+            ws && period.as_u64().is_some_and(|p| u32::try_from(p).is_ok()),
+            "{at}.heartbeatPeriod: expected unsigned seconds for WebSocket"
+        );
+        t["heartbeat_period"] = period.clone();
+    }
+    if let Some(host) = value.get("host") {
+        ensure!(host.is_string(), "{at}.host: expected a string");
+        if host != "" {
+            t["host"] = text(host, at)?.into();
+        }
+    }
+    if let Some(headers) = value.get("headers") {
+        let mut list = Vec::new();
+        for (name, value) in headers
+            .as_object()
+            .with_context(|| format!("{at}.headers: expected an object"))?
+        {
+            transport_header(name, at)?;
+            let values = value
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(value));
+            for value in values {
+                ensure!(
+                    value
+                        .as_str()
+                        .is_some_and(|s| http::HeaderValue::try_from(s).is_ok()),
+                    "{at}.headers: invalid value"
+                );
+                list.push(json!({"name":name,"value":value}));
+            }
+        }
+        t["headers"] = Value::Array(list);
+    }
+    if let Some(path) = value.get("path") {
+        let path = path
+            .as_str()
+            .filter(|s| !s.contains(char::is_whitespace) && !s.contains('\0'))
+            .with_context(|| format!("{at}.path: invalid path"))?;
+        t["path"] = if path.is_empty() { "/" } else { path }.into();
+        if ws && let Some((base, query)) = path.split_once('?') {
+            let mut retain = Vec::new();
+            for pair in query.split('&') {
+                if let Some(n) = pair.strip_prefix("ed=")
+                    && !n.is_empty()
+                {
+                    let size = n
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|_| n.bytes().all(|b| b.is_ascii_digit()))
+                        .with_context(|| format!("{at}.path: invalid early data length"))?;
+                    ensure!(t.get("max_early_data").is_none(), "{at}.path: duplicate ed");
+                    t["max_early_data"] = size.into();
+                    t["early_data_header_name"] = "Sec-WebSocket-Protocol".into();
+                } else {
+                    retain.push(pair);
+                }
+            }
+            if t.get("max_early_data").is_some() {
+                t["path"] = if retain.is_empty() {
+                    if base.is_empty() { "/" } else { base }.into()
+                } else {
+                    format!("{base}?{}", retain.join("&")).into()
+                };
+            }
+        }
+    }
+    Ok(t)
+}
+
+pub(crate) fn apply(stream: &Value, opt: &mut Options, inbound: bool, at: &str) -> Result<()> {
+    if stream.is_null() {
+        return Ok(());
+    }
+    let at = &format!("{at}.streamSettings");
+    fields(
+        stream,
+        &[
+            "network",
+            "method",
+            "security",
+            "tcpSettings",
+            "rawSettings",
+            "wsSettings",
+            "httpupgradeSettings",
+            "hysteriaSettings",
+            "kcpSettings",
+            "finalmask",
+            "xhttpSettings",
+            "splithttpSettings",
+            "sockopt",
+            "tlsSettings",
+            "realitySettings",
+        ],
+        at,
+    )?;
+    let network = network(stream);
+    ensure!(
+        stream
+            .get("method")
+            .is_none_or(|v| v == network && !network.is_empty())
+            && stream
+                .get("network")
+                .is_none_or(|v| v == network && !network.is_empty()),
+        "{at}.network: conflicting network and method"
+    );
+    let mut proxy = match stream.get("sockopt") {
+        Some(s) => socket(s, opt, inbound, false, at)?,
+        None => false,
+    };
+    ensure!(
+        !opt.contains_key("trusted_x_forwarded_for")
+            || matches!(
+                network,
+                "ws" | "websocket" | "httpupgrade" | "xhttp" | "splithttp"
+            ),
+        "{at}.sockopt.trustedXForwardedFor: expected WS, HTTPUpgrade or XHTTP"
+    );
+    for (name, valid) in [
+        ("rawSettings", matches!(network, "" | "tcp" | "raw")),
+        ("tcpSettings", matches!(network, "" | "tcp" | "raw")),
+        ("wsSettings", matches!(network, "ws" | "websocket")),
+        ("httpupgradeSettings", network == "httpupgrade"),
+        ("hysteriaSettings", network == "hysteria"),
+        ("kcpSettings", matches!(network, "kcp" | "mkcp")),
+        ("xhttpSettings", matches!(network, "xhttp" | "splithttp")),
+        (
+            "splithttpSettings",
+            matches!(network, "xhttp" | "splithttp"),
+        ),
+    ] {
+        let Some(settings) = stream.get(name) else {
+            continue;
+        };
+        ensure!(
+            valid && settings.is_object(),
+            "{at}.{name}: network mismatch or invalid object"
+        );
+        if matches!(name, "rawSettings" | "tcpSettings") {
+            fields(settings, &["acceptProxyProtocol", "header"], at)?;
+            // Xray's rawSettings overrides tcpSettings when both are supplied.
+            if name == "tcpSettings" && stream.get("rawSettings").is_some() {
+                continue;
+            }
+            if let Some(header) = settings.get("header") {
+                if inbound && header["type"] == "http" {
+                    opt.insert(
+                        "transport".into(),
+                        json!({"type":"tcp_http","header":header}),
+                    );
+                } else {
+                    ensure!(
+                        header == &json!({"type":"none"}),
+                        "{at}.{name}.header: unsupported header"
+                    );
+                }
+            }
+        }
+        if let Some(flag) = settings.get("acceptProxyProtocol") {
+            proxy |= bool_field(flag, at)?;
+        }
+    }
+    ensure!(!proxy || inbound, "{at}: PROXY protocol is inbound only");
+    if proxy {
+        ensure!(
+            network != "hysteria",
+            "{at}.sockopt.acceptProxyProtocol: unsupported on Hysteria 2"
+        );
+        opt.insert("proxy_protocol".into(), true.into());
+    }
+    tls::apply(stream, opt, inbound, at)?;
+    if stream.get("finalmask").is_some() {
+        finalmask::apply(stream, opt, network, inbound, &format!("{at}.finalmask"))?;
+    }
+    let empty = json!({});
+    let mut transport = match network {
+        "" | "raw" | "tcp" => return Ok(()),
+        "ws" | "websocket" => websocket(stream.get("wsSettings").unwrap_or(&empty), true, at)?,
+        "httpupgrade" => websocket(
+            stream.get("httpupgradeSettings").unwrap_or(&empty),
+            false,
+            at,
+        )?,
+        "kcp" | "mkcp" => {
+            ensure!(
+                !proxy && stream["security"] != "reality" && (!inbound || !opt.contains_key("tls")),
+                "{at}: unsupported mKCP security or PROXY protocol"
+            );
+            let cfg = fields(
+                stream.get("kcpSettings").unwrap_or(&empty),
+                &[
+                    "mtu",
+                    "tti",
+                    "uplinkCapacity",
+                    "downlinkCapacity",
+                    "cwndMultiplier",
+                    "maxSendingWindow",
+                    "clientMtu",
+                    "clientTti",
+                    "congestion",
+                ],
+                &format!("{at}.kcpSettings"),
+            )?;
+            crate::kcp::Config::parse(cfg).with_context(|| format!("{at}.kcpSettings"))?;
+            // Remnawave subscription metadata does not change the local mKCP transport.
+            let mut transport = json!({"type":"kcp"});
+            for (key, value) in cfg {
+                match key.as_str() {
+                    "clientMtu" | "clientTti" => ensure!(
+                        value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+                        "{at}.kcpSettings.{key}: expected unsigned integer"
+                    ),
+                    "congestion" => ensure!(
+                        value.is_boolean(),
+                        "{at}.kcpSettings.congestion: expected a boolean"
+                    ),
+                    _ => transport[key] = value.clone(),
+                }
+            }
+            if let Some(mask) = opt.remove("obfs") {
+                transport["obfs"] = mask;
+            }
+            transport
+        }
+        "xhttp" | "splithttp" => xhttp::read(stream, inbound, false, at)?,
+        "hysteria" => {
+            if let Some(hy) = stream.get("hysteriaSettings") {
+                fields(
+                    hy,
+                    if inbound {
+                        &["version", "udpIdleTimeout"]
+                    } else {
+                        &["version", "auth", "udpIdleTimeout"]
+                    },
+                    &format!("{at}.hysteriaSettings"),
+                )?;
+                ensure!(
+                    hy.get("version").is_none_or(|v| v == 2),
+                    "{at}.hysteriaSettings.version: expected 2"
+                );
+                let timeout = &hy["udpIdleTimeout"];
+                if !timeout.is_null() && timeout != 0 {
+                    ensure!(
+                        matches!(timeout.as_u64(), Some(2..=600)),
+                        "{at}.hysteriaSettings.udpIdleTimeout: expected 0 or 2..600 seconds"
+                    );
+                    // Xray validates both directions but only the server expires session IDs.
+                    if inbound {
+                        opt.insert("udp_idle_timeout_secs".into(), timeout.clone());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        _ => bail!("{at}.network: unsupported transport"),
+    };
+    if let Some(trusted) = opt.remove("trusted_x_forwarded_for") {
+        transport["trusted_x_forwarded_for"] = trusted;
+    }
+    opt.insert("transport".into(), transport);
+    Ok(())
+}

@@ -10,15 +10,19 @@
 //! this module knows a transport exists -- `handle` gets an
 //! `AsyncRead + AsyncWrite` either way.
 //!
-//! Only what a listener can actually serve lives here. `http` and `quic` are
-//! still refused by the config validator with a message saying so, because a
-//! listener that binds a port and then hangs on every connection is worse than
-//! one that refuses to start. The XHTTP half is HTTP/1.1 only -- the wire our
-//! own client speaks, and the one a reference client falls back to on a
-//! cleartext dial -- so an `h2` XHTTP server is the piece still missing there.
+//! XHTTP uses the same request routing for HTTP/1.1, HTTP/2 and HTTP/3.
 
+mod tcp_http;
+mod xhttp_h3;
+pub(super) use xhttp_h3::H3Listener;
+
+use crate::outbound::transport::xhttp::{
+    Meta, Mode, PadMethod, Placement, Range, UplinkPlacement, XPlacement, huffman_len,
+};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -38,6 +42,7 @@ const MAX_HEAD: usize = 8 * 1024;
 /// What a listener wraps the connection in before the protocol reads it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
+    TcpHttp,
     Ws,
     HttpUpgrade,
     Http,
@@ -48,6 +53,7 @@ pub(crate) enum Kind {
 impl Kind {
     fn parse(at: &str, ty: &str) -> anyhow::Result<Self> {
         Ok(match ty {
+            "tcp_http" => Kind::TcpHttp,
             "ws" => Kind::Ws,
             "httpupgrade" => Kind::HttpUpgrade,
             "http" | "h2" => Kind::Http,
@@ -63,31 +69,29 @@ impl Kind {
 
 /// Every live XHTTP session of this listener, keyed by session id. One
 /// session spans several connections, so it cannot live on any of them.
-type SessionTable = Arc<Mutex<HashMap<String, Arc<XhttpSession>>>>;
+type SessionTable = Arc<Mutex<HashMap<String, SplitSession>>>;
+type PendingChannels = (mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>);
+
+#[derive(Debug)]
+struct SplitSession {
+    session: Arc<XhttpSession>,
+    pending: Option<PendingChannels>,
+}
 
 #[derive(Debug)]
 pub(crate) struct Transport {
     kind: Kind,
+    tcp_http: Option<Box<tcp_http::Header>>,
+    max_early_data: usize,
+    heartbeat_period: u64,
+    trusted_xff: Vec<String>,
+    early_data_header: String,
     /// Path the request line must carry. `/` when the config gave none, which is
     /// also what the reference treats an absent path as.
     path: String,
     /// `service_name` for gRPC, empty for the transports that have none.
     service: String,
-    /// XHTTP only: where the session id lives and under which key. The
-    /// placement engine is the reference's (`session_placement`), and the
-    /// default keys are its too: `x_session` everywhere but in a header, where
-    /// it is `X-Session`.
-    session: Place,
-    session_key: String,
-    /// Where the packet sequence number lives. The server never reads the
-    /// number -- order is the connection's -- but it has to know whether one
-    /// is there at all: a `GET` with a session and no sequence is the download
-    /// stream, and with one it is an upload written with `uplink_http_method:
-    /// GET`.
-    seq: Place,
-    seq_key: String,
-    /// Every live XHTTP session of this listener, keyed by session id.
-    sessions: SessionTable,
+    xhttp: Option<Arc<Xhttp>>,
 }
 
 impl Transport {
@@ -107,6 +111,10 @@ impl Transport {
         let kind = Kind::parse(at, ty)?;
         let path = match transport.get("path").and_then(Value::as_str) {
             None => "/".to_string(),
+            Some(p) if kind == Kind::Xhttp => {
+                let base = p.split('?').next().unwrap().trim_matches('/');
+                format!("/{base}")
+            }
             Some(p) => {
                 if !p.starts_with('/') {
                     anyhow::bail!("{at}.transport.path: must start with a slash, got {p:?}");
@@ -119,96 +127,82 @@ impl Transport {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        // The placement fields are XHTTP's; the other transports read the
-        // object above for their one field and never look at these. Their
-        // defaults are the reference's (`metaConfig`), and an unsupported
-        // value refuses at startup rather than after the first connection.
-        let place = |key: &str, what: &str| -> anyhow::Result<Place> {
-            let raw = transport.get(key).and_then(Value::as_str).unwrap_or("");
-            Place::parse(at, what, raw)
+        let mut trusted_xff: Vec<String> = transport
+            .get("trusted_x_forwarded_for")
+            .map(serde::Deserialize::deserialize)
+            .transpose()?
+            .unwrap_or_default();
+        // Go's HTTP server removes these fields from Request.Header before Xray sees it.
+        trusted_xff.retain(|name| {
+            !name.eq_ignore_ascii_case("host") && !name.eq_ignore_ascii_case("transfer-encoding")
+        });
+        let xhttp = if kind == Kind::Xhttp {
+            let mut config = Xhttp::new(transport, &path)?;
+            config.trusted_xff = std::mem::take(&mut trusted_xff);
+            Some(Arc::new(config))
+        } else {
+            None
         };
-        let session = place("session_placement", "session placement")?;
-        let seq = place("seq_placement", "seq placement")?;
-        let session_key = match transport.get("session_key").and_then(Value::as_str) {
-            Some(key) if !key.is_empty() => key.to_string(),
-            _ => match session {
-                Place::Header => "X-Session".to_string(),
-                _ => "x_session".to_string(),
-            },
-        };
-        let seq_key = match transport.get("seq_key").and_then(Value::as_str) {
-            Some(key) if !key.is_empty() => key.to_string(),
-            _ => match seq {
-                Place::Header => "X-Seq".to_string(),
-                _ => "x_seq".to_string(),
-            },
-        };
-        if kind == Kind::Xhttp
-            && let Some(raw) = transport
-                .get("uplink_data_placement")
-                .and_then(Value::as_str)
-            && !matches!(raw, "" | "body" | "auto")
-        {
-            anyhow::bail!(
-                "{at}.transport: uplink_data_placement {raw:?} is not served yet, \
-                 only the payload in the body"
-            );
-        }
         Ok(Some(Self {
             kind,
+            tcp_http: (kind == Kind::TcpHttp)
+                .then(|| tcp_http::Header::parse(&obj["transport"]["header"], at).map(Box::new))
+                .transpose()?,
+            heartbeat_period: transport
+                .get("heartbeat_period")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            trusted_xff,
+            max_early_data: transport
+                .get("max_early_data")
+                .and_then(Value::as_u64)
+                .unwrap_or_default() as usize,
+            early_data_header: transport
+                .get("early_data_header_name")
+                .and_then(Value::as_str)
+                .unwrap_or("Sec-WebSocket-Protocol")
+                .to_owned(),
             path,
             service,
-            session,
-            session_key,
-            seq,
-            seq_key,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            xhttp,
         }))
     }
 
     /// Unwrap the request off `stream`, leaving protocol bytes behind.
     pub(crate) async fn accept(&self, stream: AnyStream) -> anyhow::Result<Accepted> {
+        if let Some(header) = &self.tcp_http {
+            return Ok(Accepted::Once(header.accept(stream).await?, None));
+        }
         // gRPC does not read an HTTP/1.1 request head at all: the stream
         // already IS the HTTP/2 request, preface and all, so everything
         // happens inside the h2 handshake.
         if self.kind == Kind::Grpc {
             return Accepted::grpc(stream, &self.service).await;
         }
-        if self.kind == Kind::Xhttp {
+        if let Some(xhttp) = &self.xhttp {
             if crate::inbound::stream_alpn(&stream) == Some(b"h2") {
-                return Accepted::xhttp_h2(stream, self).await;
+                return Accepted::xhttp_h2(stream, xhttp).await;
             }
             let mut stream = stream;
-            let (raw, pending) = read_head_split(&mut stream).await?;
+            let (raw, pending) = read_head_split(&mut stream, xhttp.max_head).await?;
             if raw.starts_with(b"PRI * HTTP/2.0\r\n") {
                 let mut combined = raw;
                 combined.extend_from_slice(&pending);
-                let pref_stream: AnyStream = Box::new(PrefixStream {
-                    prefix: combined,
-                    prefix_pos: 0,
-                    inner: stream,
-                });
-                return Accepted::xhttp_h2(pref_stream, self).await;
+                let pref_stream: AnyStream = Box::new(PrefixStream::new(combined, stream));
+                return Accepted::xhttp_h2(pref_stream, xhttp).await;
             }
-            return self
-                .xhttp_accept(stream, raw, pending)
-                .await
-                .map(Accepted::Once);
+            return xhttp.xhttp_accept(stream, raw, pending).await;
         }
         if self.kind == Kind::Http {
             if crate::inbound::stream_alpn(&stream) == Some(b"h2") {
                 return Accepted::http_h2(stream, &self.path).await;
             }
             let mut stream = stream;
-            let (head, leftover) = read_head_split(&mut stream).await?;
+            let (head, leftover) = read_head_split(&mut stream, MAX_HEAD).await?;
             if head.starts_with(b"PRI * HTTP/2.0\r\n") {
                 let mut combined = head;
                 combined.extend_from_slice(&leftover);
-                let pref_stream: AnyStream = Box::new(PrefixStream {
-                    prefix: combined,
-                    prefix_pos: 0,
-                    inner: stream,
-                });
+                let pref_stream: AnyStream = Box::new(PrefixStream::new(combined, stream));
                 return Accepted::http_h2(pref_stream, &self.path).await;
             }
             let (_method, target, _headers) = parse_head(&head)?;
@@ -222,28 +216,21 @@ impl Transport {
             let body_stream: AnyStream = if leftover.is_empty() {
                 stream
             } else {
-                Box::new(PrefixStream {
-                    prefix: leftover,
-                    prefix_pos: 0,
-                    inner: stream,
-                })
+                Box::new(PrefixStream::new(leftover, stream))
             };
-            return Ok(Accepted::Once(body_stream));
+            return Ok(Accepted::Once(body_stream, None));
         }
         let mut stream = stream;
-        let (head, leftover) = read_head_split(&mut stream).await?;
+        let (head, leftover) = read_head_split(&mut stream, MAX_HEAD).await?;
         let (method, target, headers) = parse_head(&head)?;
+        let forwarded = forwarded_peer(&headers, &self.trusted_xff);
         if !path_matches(&target, &self.path) {
             anyhow::bail!("ws: path {target:?} does not match {:?}", self.path);
         }
         let mut stream: AnyStream = if leftover.is_empty() {
             stream
         } else {
-            Box::new(PrefixStream {
-                prefix: leftover,
-                prefix_pos: 0,
-                inner: stream,
-            })
+            Box::new(PrefixStream::new(leftover, stream))
         };
         match self.kind {
             Kind::Ws => {
@@ -259,8 +246,32 @@ impl Transport {
                     }
                 };
                 let _ = method;
+                let early = if self.max_early_data > 0
+                    && let Some(data) = lookup_header(&headers, &self.early_data_header)
+                {
+                    use base64::Engine as _;
+                    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+                    let bytes = URL_SAFE_NO_PAD
+                        .decode(&data)
+                        .or_else(|_| STANDARD.decode(&data))?;
+                    anyhow::ensure!(
+                        bytes.len() <= self.max_early_data,
+                        "ws: early data exceeds configured limit"
+                    );
+                    Some(bytes)
+                } else {
+                    None
+                };
                 crate::ws::accept(&mut stream, &key).await?;
-                Ok(Accepted::Once(Box::new(WsStream::server(stream))))
+                let frames: AnyStream = Box::new(WsStream::server(stream, self.heartbeat_period));
+                // Early data contains the beginning of the protocol stream, not WS frames.
+                Ok(Accepted::Once(
+                    match early {
+                        Some(prefix) => Box::new(PrefixStream::new(prefix, frames)),
+                        None => frames,
+                    },
+                    forwarded,
+                ))
             }
             Kind::HttpUpgrade => {
                 use tokio::io::AsyncWriteExt as _;
@@ -274,9 +285,10 @@ impl Transport {
                     )
                     .await?;
                 stream.flush().await?;
-                Ok(Accepted::Once(stream))
+                Ok(Accepted::Once(stream, forwarded))
             }
             // returned before the request head above
+            Kind::TcpHttp => unreachable!("tcp_http returns before the upgrade"),
             Kind::Http => unreachable!("http returns before the request head"),
             Kind::Grpc => unreachable!("grpc returns before the request head"),
             Kind::Xhttp => unreachable!("xhttp returns before the request head"),
@@ -288,6 +300,7 @@ impl Transport {
 /// and return unconsumed bytes that arrived in the same chunk.
 async fn read_head_split<S: AsyncRead + Unpin>(
     stream: &mut S,
+    limit: usize,
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -297,17 +310,14 @@ async fn read_head_split<S: AsyncRead + Unpin>(
             anyhow::bail!("http: connection closed inside the request head");
         }
         buf.extend_from_slice(&chunk[..n]);
-        let end = if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            Some(pos + 4)
-        } else {
-            buf.windows(2).position(|w| w == b"\n\n").map(|pos| pos + 2)
-        };
+        let start = buf.len().saturating_sub(n + 3);
+        let end = head_end(&buf[start..]).map(|end| start + end);
+        if end.unwrap_or(buf.len()) > limit {
+            anyhow::bail!("http: request head over {limit} bytes");
+        }
         if let Some(pos) = end {
             let leftover = buf.split_off(pos);
             return Ok((buf, leftover));
-        }
-        if buf.len() > MAX_HEAD {
-            anyhow::bail!("http: request head over {MAX_HEAD} bytes");
         }
     }
 }
@@ -362,7 +372,7 @@ fn path_matches(target: &str, configured: &str) -> bool {
 pub(crate) enum Accepted {
     /// The single session this connection carries -- every transport except
     /// gRPC. When the session ends, so does the connection.
-    Once(AnyStream),
+    Once(AnyStream, Option<SocketAddr>),
     /// A gRPC connection: one session per stream, the connection outliving
     /// them. Clients pool these -- sing-box reuses the TCP a finished session
     /// ran on for the next one -- so closing the connection together with the
@@ -404,19 +414,15 @@ impl Accepted {
     }
 
     /// The XHTTP HTTP/2 half: handshake, and accept streams on the path.
-    async fn xhttp_h2(stream: AnyStream, transport: &Transport) -> anyhow::Result<Self> {
+    async fn xhttp_h2(stream: AnyStream, transport: &Arc<Xhttp>) -> anyhow::Result<Self> {
         let conn = crate::outbound::transport::h2io::server_builder()
+            .max_header_list_size(transport.max_head as u32)
             .handshake(stream)
             .await
             .map_err(|e| anyhow::anyhow!("xhttp h2: handshake: {e}"))?;
         Ok(Self::XhttpH2(Box::new(XhttpH2Accept {
-            conn: Some(conn),
-            path: transport.path.clone(),
-            session_place: transport.session,
-            session_key: transport.session_key.clone(),
-            seq_place: transport.seq,
-            seq_key: transport.seq_key.clone(),
-            sessions: Arc::clone(&transport.sessions),
+            conn,
+            config: Arc::clone(transport),
             first: true,
         })))
     }
@@ -546,9 +552,19 @@ impl HttpH2Accept {
 }
 
 struct PrefixStream {
-    prefix: Vec<u8>,
-    prefix_pos: usize,
+    prefix: Bytes,
+    response: Bytes,
     inner: AnyStream,
+}
+
+impl PrefixStream {
+    fn new(prefix: Vec<u8>, inner: AnyStream) -> Self {
+        Self {
+            prefix: prefix.into(),
+            response: Bytes::new(),
+            inner,
+        }
+    }
 }
 
 impl AsyncRead for PrefixStream {
@@ -558,11 +574,10 @@ impl AsyncRead for PrefixStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        if this.prefix_pos < this.prefix.len() {
-            let left = &this.prefix[this.prefix_pos..];
-            let take = left.len().min(buf.remaining());
-            buf.put_slice(&left[..take]);
-            this.prefix_pos += take;
+        if !this.prefix.is_empty() {
+            let take = this.prefix.len().min(buf.remaining());
+            buf.put_slice(&this.prefix[..take]);
+            bytes::Buf::advance(&mut this.prefix, take);
             return Poll::Ready(Ok(()));
         }
         Pin::new(&mut this.inner).poll_read(cx, buf)
@@ -575,6 +590,14 @@ impl AsyncWrite for PrefixStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        while !this.response.is_empty() {
+            let sent = std::task::ready!(Pin::new(&mut this.inner).poll_write(cx, &this.response))?;
+            if sent == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            bytes::Buf::advance(&mut this.response, sent);
+        }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -592,18 +615,18 @@ impl AsyncWrite for PrefixStream {
 /// taking the next stream off the connection.
 pub(crate) async fn serve_sessions<F, Fut>(accepted: Accepted, make: F) -> io::Result<()>
 where
-    F: Fn(AnyStream) -> Fut + Send + 'static,
+    F: Fn(AnyStream, Option<SocketAddr>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     match accepted {
-        Accepted::Once(stream) => {
-            make(stream).await;
+        Accepted::Once(stream, forwarded) => {
+            make(stream, forwarded).await;
             Ok(())
         }
         Accepted::Grpc(mut grpc) => {
             let mut sessions = Vec::new();
             while let Some(stream) = grpc.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream)));
+                sessions.push(tokio::spawn(make(stream, None)));
             }
             for session in sessions {
                 let _ = session.await;
@@ -613,7 +636,7 @@ where
         Accepted::HttpH2(mut http) => {
             let mut sessions = Vec::new();
             while let Some(stream) = http.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream)));
+                sessions.push(tokio::spawn(make(stream, None)));
             }
             for session in sessions {
                 let _ = session.await;
@@ -622,8 +645,8 @@ where
         }
         Accepted::XhttpH2(mut xhttp) => {
             let mut sessions = Vec::new();
-            while let Some(stream) = xhttp.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream)));
+            while let Some((stream, forwarded)) = xhttp.next().await.map_err(io::Error::other)? {
+                sessions.push(tokio::spawn(make(stream, forwarded)));
             }
             for session in sessions {
                 let _ = session.await;
@@ -634,22 +657,15 @@ where
 }
 
 pub(crate) struct XhttpH2Accept {
-    conn: Option<h2::server::Connection<AnyStream, Bytes>>,
-    path: String,
-    session_place: Place,
-    session_key: String,
-    seq_place: Place,
-    seq_key: String,
-    sessions: SessionTable,
+    conn: h2::server::Connection<AnyStream, Bytes>,
+    config: Arc<Xhttp>,
     first: bool,
 }
 
 impl XhttpH2Accept {
-    async fn next(&mut self) -> anyhow::Result<Option<AnyStream>> {
+    async fn next(&mut self) -> anyhow::Result<Option<(AnyStream, Option<SocketAddr>)>> {
         loop {
-            let Some(conn) = self.conn.as_mut() else {
-                return Ok(None);
-            };
+            let conn = &mut self.conn;
             let (request, mut responder) = match conn.accept().await {
                 Some(Ok(pair)) => pair,
                 Some(Err(err)) if self.first => anyhow::bail!("xhttp h2: accept: {err}"),
@@ -659,169 +675,106 @@ impl XhttpH2Accept {
                 }
                 None => return Ok(None),
             };
-            let first = std::mem::replace(&mut self.first, false);
-            let target = request
-                .uri()
-                .path_and_query()
-                .map(|pq| pq.as_str())
-                .unwrap_or_else(|| request.uri().path());
-            let method = request.method().as_str().to_string();
-
-            let (path, query) = match target.split_once('?') {
-                Some((path, query)) => (path, Some(query)),
-                None => (target, None),
+            self.first = false;
+            let config = &self.config;
+            let Ok((route, forwarded)) = config.request_route(&request) else {
+                let _ =
+                    responder.send_response(http::Response::builder().status(404).body(())?, true);
+                continue;
             };
-            let rest = match path.strip_prefix(self.path.as_str()) {
-                Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-                _ => {
-                    let response = http::Response::builder().status(404).body(()).unwrap();
-                    let _ = responder.send_response(response, true);
-                    if first {
-                        let conn = self
-                            .conn
-                            .take()
-                            .expect("xhttp: connection exists before first stream");
-                        let _ = xhttp_h2_drive(conn).await;
-                        anyhow::bail!(
-                            "xhttp h2: rejected {method} {target:?} (expected path {})",
-                            self.path
-                        );
-                    }
-                    continue;
+            let (session, stream) = match route {
+                Route::One => {
+                    let send = responder.send_response(config.response(true), false)?;
+                    let h2 = crate::outbound::transport::h2io::H2Stream::server(
+                        request.into_body(),
+                        send,
+                    );
+                    return Ok(Some((
+                        Box::new(crate::outbound::transport::h2io::H2Io { h2 }),
+                        forwarded,
+                    )));
                 }
+                Route::Down(ref sid) => config.attach(sid, true),
+                Route::Up(ref sid, _) => config.attach(sid, false),
             };
-
-            let trimmed = rest.trim_matches('/');
-            let segments: Vec<&str> = if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                trimmed.split('/').collect()
-            };
-
-            let header_pairs: Vec<(String, String)> = request
-                .headers()
-                .iter()
-                .filter_map(|(k, v)| {
-                    v.to_str()
-                        .ok()
-                        .map(|val| (k.as_str().to_string(), val.to_string()))
-                })
-                .collect();
-
-            let sid = match self.session_place {
-                Place::Path => segments.first().map(|id| id.to_string()),
-                Place::Query => query.and_then(|q| lookup_param(q, &self.session_key)),
-                Place::Header => lookup_header(&header_pairs, &self.session_key),
-                Place::Cookie => lookup_cookie(&header_pairs, &self.session_key),
-            };
-            let seq = match self.seq_place {
-                Place::Path => {
-                    segments.len()
-                        > if self.session_place == Place::Path {
-                            1
-                        } else {
-                            0
-                        }
-                }
-                Place::Query => query.is_some_and(|q| lookup_param(q, &self.seq_key).is_some()),
-                Place::Header => lookup_header(&header_pairs, &self.seq_key).is_some(),
-                Place::Cookie => lookup_cookie(&header_pairs, &self.seq_key).is_some(),
-            };
-
-            match (&method[..], sid) {
-                ("GET", Some(sid)) if !seq => {
-                    let mut table = self.sessions.lock().expect("xhttp table poisoned");
-                    if let Some(existing) = table.get(&sid) {
-                        let session = Arc::clone(existing);
-                        drop(table);
-                        let response = http::Response::builder()
-                            .status(200)
-                            .header("content-type", "application/octet-stream")
-                            .body(())
-                            .unwrap();
-                        let send = responder
-                            .send_response(response, false)
-                            .map_err(|e| anyhow::anyhow!("xhttp h2: response: {e}"))?;
-                        spawn_h2_download_pump(send, session);
-                        continue;
-                    }
-                    let (session, up_rx, down_tx) = XhttpSession::new();
-                    let bridge = xhttp_bridge(up_rx, down_tx);
-                    table.insert(sid.clone(), Arc::clone(&session));
-                    drop(table);
-                    let response = http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/octet-stream")
-                        .body(())
-                        .unwrap();
-                    let send = match responder.send_response(response, false) {
-                        Ok(send) => send,
-                        Err(e) => {
-                            self.sessions
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&sid);
-                            return Err(anyhow::anyhow!("xhttp h2: response: {e}"));
-                        }
-                    };
-                    spawn_h2_download_pump(send, session);
-                    return Ok(Some(Box::new(XhttpStream {
-                        inner: bridge,
-                        listed: Some((Arc::clone(&self.sessions), sid)),
-                    })));
-                }
-                ("POST", None) if segments.is_empty() => {
-                    let response = http::Response::builder()
-                        .status(200)
-                        .header("content-type", "application/grpc")
-                        .body(())
-                        .unwrap();
-                    let send = responder
-                        .send_response(response, false)
-                        .map_err(|e| anyhow::anyhow!("xhttp h2: response: {e}"))?;
-                    let recv = request.into_body();
-                    let h2_stream = crate::outbound::transport::h2io::H2Stream::server(recv, send);
-                    return Ok(Some(Box::new(crate::outbound::transport::h2io::H2Io {
-                        h2: h2_stream,
-                    })));
-                }
-                ("POST", Some(sid)) => {
-                    let mut table = self.sessions.lock().expect("xhttp table poisoned");
-                    let (session, is_new, up_rx, down_tx) = if let Some(existing) = table.get(&sid)
+            match route {
+                Route::Down(_) => {
+                    if stream.is_some()
+                        && let Some(rx) = session.take_down()
                     {
-                        (Arc::clone(existing), false, None, None)
+                        let send = responder.send_response(config.response(true), false)?;
+                        spawn_h2_download_pump(send, session, rx);
                     } else {
-                        let (session, up_rx, down_tx) = XhttpSession::new();
-                        table.insert(sid.clone(), Arc::clone(&session));
-                        (session, true, Some(up_rx), Some(down_tx))
-                    };
-                    drop(table);
-
-                    spawn_h2_upload_sink(request.into_body(), responder, session);
-
-                    if is_new {
-                        let bridge = xhttp_bridge(up_rx.unwrap(), down_tx.unwrap());
-                        return Ok(Some(Box::new(XhttpStream {
-                            inner: bridge,
-                            listed: Some((Arc::clone(&self.sessions), sid)),
-                        })));
+                        let _ = responder
+                            .send_response(http::Response::builder().status(409).body(())?, true);
                     }
-                    continue;
                 }
-                _ => {
-                    let response = http::Response::builder().status(404).body(()).unwrap();
-                    let _ = responder.send_response(response, true);
-                    continue;
+                Route::Up(_, packet) => {
+                    let config = Arc::clone(config);
+                    tokio::spawn(async move {
+                        let mut recv = request.into_body();
+                        if let Some(mut packet) = packet {
+                            let result = async {
+                                while let Some(chunk) = recv.data().await {
+                                    let data = chunk?;
+                                    packet.extend(&data)?;
+                                    recv.flow_control().release_capacity(data.len())?;
+                                }
+                                session.enqueue(packet, config.buffered).await?;
+                                anyhow::Ok(())
+                            }
+                            .await;
+                            let mut response = config.response(false);
+                            if result.is_err() {
+                                *response.status_mut() = http::StatusCode::BAD_REQUEST;
+                            }
+                            let _ = responder.send_response(response, true);
+                        } else {
+                            let Ok(mut send) =
+                                responder.send_response(config.response(false), false)
+                            else {
+                                return;
+                            };
+                            let mut timer = config.timer();
+                            loop {
+                                tokio::select! {
+                                    data = recv.data() => {
+                                        let Some(Ok(bytes)) = data else {break};
+                                        let len = bytes.len();
+                                        if session.push(bytes.to_vec()).await.is_err() {break;}
+                                        let _ = recv.flow_control().release_capacity(len);
+                                    }
+                                    _ = timer.tick() => {
+                                        if send.send_data(config.keepalive(), false).is_err() {break;}
+                                    }
+                                }
+                            }
+                            let _ = send.send_data(Bytes::new(), true);
+                            session.close_up();
+                        }
+                    });
                 }
+                Route::One => unreachable!(),
+            }
+            if let Some(stream) = stream {
+                return Ok(Some((stream, forwarded)));
             }
         }
     }
 }
 
-fn spawn_h2_download_pump(mut send: h2::SendStream<Bytes>, session: Arc<XhttpSession>) {
+fn spawn_h2_download_pump(
+    mut send: h2::SendStream<Bytes>,
+    session: Arc<XhttpSession>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) {
     tokio::spawn(async move {
-        if let Some(mut rx) = session.take_down() {
-            while let Some(chunk) = rx.recv().await {
+        let pump = async {
+            loop {
+                let chunk = tokio::select! {
+                    _ = std::future::poll_fn(|cx| send.poll_reset(cx)) => return,
+                    chunk = rx.recv() => match chunk { Some(chunk) => chunk, None => break },
+                };
                 let mut data = Bytes::from(chunk);
                 while !data.is_empty() {
                     let to_send = data.len();
@@ -838,48 +791,10 @@ fn spawn_h2_download_pump(mut send: h2::SendStream<Bytes>, session: Arc<XhttpSes
                 }
             }
             let _ = send.send_data(Bytes::new(), true);
-        }
+        };
+        pump.await;
+        session.close_up();
     });
-}
-
-fn spawn_h2_upload_sink(
-    mut recv: h2::RecvStream,
-    mut responder: h2::server::SendResponse<Bytes>,
-    session: Arc<XhttpSession>,
-) {
-    tokio::spawn(async move {
-        while let Some(chunk) = recv.data().await {
-            match chunk {
-                Ok(bytes) => {
-                    let len = bytes.len();
-                    let _ = recv.flow_control().release_capacity(len);
-                    if session.push(bytes.to_vec()).await.is_err() {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
-        }
-        let _ = recv.trailers().await;
-        let response = http::Response::builder().status(200).body(()).unwrap();
-        let _ = responder.send_response(response, true);
-    });
-}
-
-fn xhttp_h2_drive(
-    mut conn: h2::server::Connection<AnyStream, Bytes>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        while let Some(next) = conn.accept().await {
-            match next {
-                Ok((_, mut responder)) => {
-                    let response = http::Response::builder().status(404).body(()).unwrap();
-                    let _ = responder.send_response(response, true);
-                }
-                Err(_) => return,
-            }
-        }
-    })
 }
 
 /// Keep a rejected connection running until the far end gives up on it.
@@ -997,26 +912,342 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
-/// Where a value lives when the reference's placement engine puts it somewhere
-/// other than in the path. The names and the defaults are its (`metaConfig`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Place {
-    Path,
-    Query,
-    Header,
-    Cookie,
+#[derive(Debug)]
+struct Xhttp {
+    trusted_xff: Vec<String>,
+    path: String,
+    host: String,
+    mode: Mode,
+    meta: Meta,
+    auto_data: bool,
+    max_head: usize,
+    buffered: usize,
+    padding: Range,
+    check_padding: bool,
+    stream_secs: Range,
+    sse: bool,
+    sessions: SessionTable,
 }
 
-impl Place {
-    fn parse(at: &str, what: &str, raw: &str) -> anyhow::Result<Self> {
-        Ok(match raw {
-            "" | "path" => Place::Path,
-            "query" => Place::Query,
-            "header" => Place::Header,
-            "cookie" => Place::Cookie,
-            other => anyhow::bail!("{at}: unsupported {what}: {other}"),
+#[derive(Default, Debug)]
+struct PacketQueue {
+    next: u64,
+    waiting: BTreeMap<u64, Vec<u8>>,
+}
+
+enum Route {
+    One,
+    Down(String),
+    Up(String, Option<Packet>),
+}
+
+struct Packet {
+    seq: u64,
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl Packet {
+    fn extend(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.data.len() + data.len() > self.limit {
+            return Err(io::Error::other("XHTTP packet too large"));
+        }
+        self.data.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+impl Xhttp {
+    fn new(t: &serde_json::Map<String, Value>, path: &str) -> anyhow::Result<Self> {
+        let mode = Mode::parse(t)?;
+        let meta = Meta::resolve(t, mode)?;
+        let number = |name: &str, default| {
+            t.get(name)
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .map(|n| n as usize)
+                .unwrap_or(default)
+        };
+        let max_head = number("server_max_header_bytes", MAX_HEAD);
+        let padding = Range::field(t, "x_padding_bytes", Range(100, 1000))?;
+        anyhow::ensure!(
+            padding.1 <= max_head as u64,
+            "x_padding_bytes exceeds server_max_header_bytes"
+        );
+        if meta.x_obfs {
+            http::HeaderName::try_from(meta.x_header.as_str())?;
+            http::HeaderValue::try_from(meta.x_key.as_str())?;
+        }
+        Ok(Self {
+            trusted_xff: Vec::new(),
+            path: path.trim_end_matches('/').to_owned(),
+            host: t
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            mode,
+            check_padding: meta.x_obfs || t.contains_key("x_padding_bytes"),
+            meta,
+            auto_data: matches!(
+                t.get("uplink_data_placement").and_then(Value::as_str),
+                None | Some("" | "auto")
+            ),
+            max_head,
+            buffered: number("sc_max_buffered_posts", 30),
+            padding,
+            stream_secs: Range::field(t, "sc_stream_up_server_secs", Range(20, 80))?,
+            sse: t.get("no_sse_header").and_then(Value::as_bool) != Some(true),
+            sessions: Default::default(),
         })
     }
+
+    fn session_id(
+        &self,
+        segments: &[&str],
+        query: Option<&str>,
+        headers: &[(String, String)],
+    ) -> Option<String> {
+        match self.meta.session_placement {
+            Placement::Path => segments.first().map(|id| id.to_string()),
+            Placement::Query => query.and_then(|q| lookup_param(q, &self.meta.session_key)),
+            Placement::Header => lookup_header(headers, &self.meta.session_key),
+            Placement::Cookie => lookup_cookie(headers, &self.meta.session_key),
+        }
+    }
+
+    fn sequence(
+        &self,
+        segments: &[&str],
+        query: Option<&str>,
+        headers: &[(String, String)],
+    ) -> Option<String> {
+        match self.meta.seq_placement {
+            Placement::Path => segments
+                .get(usize::from(self.meta.session_placement == Placement::Path))
+                .map(|id| id.to_string()),
+            Placement::Query => query.and_then(|q| lookup_param(q, &self.meta.seq_key)),
+            Placement::Header => lookup_header(headers, &self.meta.seq_key),
+            Placement::Cookie => lookup_cookie(headers, &self.meta.seq_key),
+        }
+    }
+
+    fn request_route<B>(
+        &self,
+        request: &http::Request<B>,
+    ) -> anyhow::Result<(Route, Option<SocketAddr>)> {
+        let target = request.uri().path_and_query().map_or("/", |pq| pq.as_str());
+        let mut headers: Vec<_> = request
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        if let Some(host) = request.uri().authority() {
+            headers.insert(0, ("host".to_owned(), host.to_string()));
+        }
+        let route = self.route(request.method().as_str(), target, &headers)?;
+        Ok((route, forwarded_peer(&headers, &self.trusted_xff)))
+    }
+
+    fn route(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(String, String)],
+    ) -> anyhow::Result<Route> {
+        use anyhow::ensure;
+        if !self.host.is_empty() {
+            let host = lookup_header(headers, "host").unwrap_or_default();
+            ensure!(
+                host.eq_ignore_ascii_case(&self.host)
+                    || host
+                        .parse::<http::uri::Authority>()
+                        .is_ok_and(|a| a.host().eq_ignore_ascii_case(&self.host)),
+                "wrong host"
+            );
+        }
+        let (path, query) = target
+            .split_once('?')
+            .map_or((target, None), |(p, q)| (p, Some(q)));
+        let rest = path
+            .strip_prefix(&self.path)
+            .filter(|s| s.is_empty() || s.starts_with('/'))
+            .ok_or_else(|| anyhow::anyhow!("wrong path"))?;
+        let segments: Vec<_> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if self.check_padding {
+            let m = &self.meta;
+            let in_header = |header: &str, key: &str| {
+                lookup_header(headers, header).and_then(|v| lookup_param(v.split_once('?')?.1, key))
+            };
+            let pad = if m.x_obfs {
+                match m.x_placement {
+                    XPlacement::Header => lookup_header(headers, &m.x_header),
+                    XPlacement::Cookie => lookup_cookie(headers, &m.x_key),
+                    XPlacement::Query => query.and_then(|q| lookup_param(q, &m.x_key)),
+                    XPlacement::QueryInHeader => in_header(&m.x_header, &m.x_key),
+                }
+            } else {
+                in_header("referer", "x_padding")
+                    .or_else(|| query.and_then(|q| lookup_param(q, "x_padding")))
+            }
+            .unwrap_or_default();
+            let (n, tolerance) = if m.x_obfs && m.x_method == PadMethod::Tokenish {
+                (huffman_len(&pad) as u64, 2)
+            } else {
+                (pad.len() as u64, 0)
+            };
+            ensure!(
+                n + tolerance >= self.padding.0 && n <= self.padding.1 + tolerance,
+                "wrong XHTTP padding"
+            );
+        }
+        let seq = self.sequence(&segments, query, headers);
+        let Some(sid) = self.session_id(&segments, query, headers) else {
+            ensure!(
+                segments.is_empty()
+                    && seq.is_none()
+                    && method == self.meta.uplink_method
+                    && matches!(self.mode, Mode::Auto | Mode::StreamOne),
+                "stream-one not allowed"
+            );
+            return Ok(Route::One);
+        };
+        ensure!(self.mode != Mode::StreamOne, "session not allowed");
+        if method == "GET" && seq.is_none() {
+            return Ok(Route::Down(sid));
+        }
+        ensure!(method == self.meta.uplink_method, "unexpected XHTTP method");
+        let Some(seq) = seq else {
+            ensure!(self.mode != Mode::PacketUp, "stream-up not allowed");
+            return Ok(Route::Up(sid, None));
+        };
+        ensure!(self.mode != Mode::StreamUp, "packet-up not allowed");
+        let mut packet = Packet {
+            seq: seq.parse()?,
+            data: Vec::new(),
+            limit: self.meta.sc_max_each_post.1 as usize,
+        };
+        if self.auto_data || self.meta.uplink_data == UplinkPlacement::Header {
+            decode_chunks(&mut packet, headers, &self.meta.uplink_key, false)?;
+        }
+        if self.auto_data || self.meta.uplink_data == UplinkPlacement::Cookie {
+            decode_chunks(&mut packet, headers, &self.meta.uplink_key, true)?;
+        }
+        if self.meta.uplink_data != UplinkPlacement::Body {
+            ensure!(!packet.data.is_empty(), "missing XHTTP payload");
+            packet.limit = packet.data.len();
+        }
+        Ok(Route::Up(sid, Some(packet)))
+    }
+
+    fn response(&self, download: bool) -> http::Response<()> {
+        let mut response = http::Response::builder()
+            .header("cache-control", "no-store")
+            .header("x-accel-buffering", "no");
+        if download && self.sse {
+            response = response.header("content-type", "text/event-stream");
+        }
+        let m = &self.meta;
+        let size = self.padding.rand() as usize;
+        let pad = if m.x_obfs && m.x_method == PadMethod::Tokenish {
+            crate::outbound::transport::xhttp::tokenish(size)
+        } else {
+            "X".repeat(size)
+        };
+        response = if !m.x_obfs {
+            response.header("x-padding", pad)
+        } else {
+            match m.x_placement {
+                XPlacement::Header => response.header(&m.x_header, pad),
+                XPlacement::QueryInHeader => {
+                    response.header(&m.x_header, format!("?{}={pad}", m.x_key))
+                }
+                XPlacement::Cookie => response.header("set-cookie", format!("{}={pad}", m.x_key)),
+                XPlacement::Query => response,
+            }
+        };
+        response.body(()).expect("validated XHTTP headers")
+    }
+
+    fn h1_response(&self, download: bool, packet: bool) -> Vec<u8> {
+        let response = self.response(download);
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for (key, value) in response.headers() {
+            head.extend_from_slice(key.as_str().as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value.as_bytes());
+            head.extend_from_slice(b"\r\n");
+        }
+        if packet {
+            head.extend_from_slice(b"Content-Length: 0\r\n");
+        } else {
+            head.extend_from_slice(b"Connection: close\r\n");
+        }
+        head.extend_from_slice(b"\r\n");
+        head
+    }
+
+    fn timer(&self) -> tokio::time::Interval {
+        let secs = if self.stream_secs.1 == 0 {
+            Range(20, 80)
+        } else {
+            self.stream_secs
+        };
+        let period = std::time::Duration::from_secs(secs.rand().max(1));
+        tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+    }
+
+    fn keepalive(&self) -> Bytes {
+        Bytes::from(vec![b'X'; self.padding.rand() as usize])
+    }
+}
+
+/// Collect chunks in one pass. HTTP/2 proxies may split Cookie over several fields.
+fn decode_chunks(
+    packet: &mut Packet,
+    headers: &[(String, String)],
+    key: &str,
+    cookie: bool,
+) -> anyhow::Result<()> {
+    use base64::Engine;
+    let mut parts = BTreeMap::new();
+    let mut add = |name: &str, value: _| -> anyhow::Result<()> {
+        if let Some((prefix, index)) = name.rsplit_once(if cookie { '_' } else { '-' })
+            && (if cookie {
+                prefix == key
+            } else {
+                prefix.eq_ignore_ascii_case(key)
+            })
+            && let Ok(i) = index.parse::<usize>()
+        {
+            anyhow::ensure!(
+                parts.insert(i, value).is_none(),
+                "duplicate XHTTP data chunk"
+            );
+        }
+        Ok(())
+    };
+    for (name, value) in headers {
+        if !cookie {
+            add(name, value.as_str())?;
+        } else if name.eq_ignore_ascii_case("cookie") {
+            for pair in value.split(';') {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    add(k, v)?;
+                }
+            }
+        }
+    }
+    if !parts.is_empty() {
+        let mut encoded = String::new();
+        for (i, (index, value)) in parts.into_iter().enumerate() {
+            anyhow::ensure!(index == i, "missing XHTTP data chunk");
+            encoded.push_str(value);
+        }
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode_vec(encoded, &mut packet.data)?;
+        anyhow::ensure!(packet.data.len() <= packet.limit, "XHTTP packet too large");
+    }
+    Ok(())
 }
 
 /// How many messages each direction of a session may hold. Backpressure, not
@@ -1030,6 +1261,7 @@ const XHTTP_QUEUE: usize = 64;
 /// byte stream.
 #[derive(Debug)]
 struct XhttpSession {
+    packets: tokio::sync::Mutex<PacketQueue>,
     /// `None` once the session is over: that is what ends the protocol's read
     /// side, and what an upload has to find before it attaches.
     up: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
@@ -1046,6 +1278,7 @@ impl XhttpSession {
         let (down_tx, down_rx) = mpsc::channel(XHTTP_QUEUE);
         (
             Arc::new(Self {
+                packets: Default::default(),
                 up: Mutex::new(Some(up_tx)),
                 down: Mutex::new(Some(down_rx)),
             }),
@@ -1064,6 +1297,32 @@ impl XhttpSession {
                 .await
                 .map_err(|_| io::Error::other("xhttp: the session is over")),
             None => Err(io::Error::other("xhttp: the session is over")),
+        }
+    }
+
+    // Independent connections and H2 streams can finish in any order.
+    // Serialize only this session's completed packets, never network reads.
+    async fn enqueue(&self, packet: Packet, limit: usize) -> io::Result<()> {
+        let mut queue = self.packets.lock().await;
+        let mut data = packet.data;
+        if packet.seq < queue.next || queue.waiting.contains_key(&packet.seq) {
+            return Err(io::Error::other("duplicate XHTTP packet"));
+        }
+        if packet.seq != queue.next {
+            if queue.waiting.len() >= limit {
+                return Err(io::Error::other("XHTTP packet queue full"));
+            }
+            queue.waiting.insert(packet.seq, data);
+            return Ok(());
+        }
+        loop {
+            self.push(data).await?;
+            queue.next += 1;
+            let next = queue.next;
+            let Some(bytes) = queue.waiting.remove(&next) else {
+                return Ok(());
+            };
+            data = bytes;
         }
     }
 
@@ -1124,159 +1383,165 @@ impl Drop for XhttpStream {
     }
 }
 
-impl Transport {
-    /// Serve one XHTTP connection. Three shapes arrive here: the download
-    /// `GET` that takes the session, an upload `POST` that attaches to one
-    /// (or births it, if the upload wins the race), and the single
-    /// bidirectional `POST` of stream-one, whose session nothing attaches to.
+impl Xhttp {
+    // The download GET determines the peer, even if an upload reached us first.
+    fn attach(&self, sid: &str, download: bool) -> (Arc<XhttpSession>, Option<AnyStream>) {
+        let mut table = self.sessions.lock().expect("xhttp table poisoned");
+        let entry = if let Some(entry) = table.get_mut(sid) {
+            entry
+        } else {
+            let (session, up, down) = XhttpSession::new();
+            if !download {
+                let table = Arc::downgrade(&self.sessions);
+                let first = Arc::downgrade(&session);
+                let key = sid.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    if let (Some(table), Some(first)) = (table.upgrade(), first.upgrade()) {
+                        let mut table = table.lock().expect("xhttp table poisoned");
+                        if table
+                            .get(&key)
+                            .is_some_and(|s| s.pending.is_some() && Arc::ptr_eq(&s.session, &first))
+                        {
+                            table.remove(&key);
+                        }
+                    }
+                });
+            }
+            table.entry(sid.to_owned()).or_insert(SplitSession {
+                session,
+                pending: Some((up, down)),
+            })
+        };
+        let session = Arc::clone(&entry.session);
+        let Some((up_rx, down_tx)) = download.then(|| entry.pending.take()).flatten() else {
+            return (session, None);
+        };
+        drop(table);
+        let stream = XhttpStream {
+            inner: xhttp_bridge(up_rx, down_tx),
+            listed: Some((Arc::clone(&self.sessions), sid.to_owned())),
+        };
+        (session, Some(Box::new(stream)))
+    }
+
     async fn xhttp_accept(
-        &self,
-        stream: AnyStream,
+        self: &Arc<Self>,
+        conn: AnyStream,
         raw: Vec<u8>,
         pending: Vec<u8>,
-    ) -> anyhow::Result<AnyStream> {
+    ) -> anyhow::Result<Accepted> {
         let (method, target, headers) = parse_head(&raw)?;
-
-        let (path, query) = match target.split_once('?') {
-            Some((path, query)) => (path, Some(query)),
-            None => (target.as_str(), None),
+        let forwarded = forwarded_peer(&headers, &self.trusted_xff);
+        let route = match self.route(&method, &target, &headers) {
+            Ok(route) => route,
+            Err(error) => return xhttp_reject(conn, error.to_string()).await,
         };
-        let rest = match path.strip_prefix(self.path.as_str()) {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-            _ => {
-                return xhttp_reject(
-                    stream,
-                    format!(
-                        "path {path:?} does not match the configured {:?}",
-                        self.path
-                    ),
-                )
-                .await;
-            }
-        };
-        let trimmed = rest.trim_matches('/');
-        let segments: Vec<&str> = if trimmed.is_empty() {
-            Vec::new()
-        } else {
-            trimmed.split('/').collect()
-        };
-        let sid = self.session_id(&segments, query, &headers);
-        let seq = self.seq_present(&segments, query, &headers);
-
-        match (&method[..], sid) {
-            // the download stream: a GET with a session and no packet number.
-            // A GET that carries a sequence is an upload sent with
-            // `uplink_http_method: GET`, which falls through below.
-            ("GET", Some(sid)) if !seq => self.xhttp_download(stream, sid).await,
-            // a GET with no session is a request nothing serves
-            ("GET", None) if segments.is_empty() => {
-                xhttp_reject(stream, "a GET needs a session id".to_string()).await
-            }
-            // stream-one: the whole session on one POST to the bare path
-            (_, None) if segments.is_empty() => {
+        let (session, stream) = match &route {
+            Route::One => {
                 let (session, up_rx, down_tx) = XhttpSession::new();
-                let protocol_end = xhttp_bridge(up_rx, down_tx);
-                tokio::spawn(xhttp_stream_one_task(stream, pending, headers, session));
-                // never listed: a stream-one session lives on this one
-                // connection and nothing can attach to it
-                Ok(Box::new(XhttpStream {
-                    inner: protocol_end,
-                    listed: None,
-                }))
+                tokio::spawn(xhttp_stream_one_task(
+                    conn,
+                    self.h1_response(true, false),
+                    pending,
+                    headers,
+                    session,
+                ));
+                return Ok(Accepted::Once(
+                    Box::new(XhttpStream {
+                        inner: xhttp_bridge(up_rx, down_tx),
+                        listed: None,
+                    }),
+                    forwarded,
+                ));
             }
-            // an upload: attach to the session, or birth it when the client
-            // sent its POST before its GET
-            (_, Some(sid)) => self.xhttp_upload(stream, pending, headers, sid).await,
-            _ => xhttp_reject(stream, format!("no XHTTP session at {path:?}")).await,
+            Route::Down(sid) => self.attach(sid, true),
+            Route::Up(sid, _) => self.attach(sid, false),
+        };
+        match route {
+            Route::Down(_) => {
+                tokio::spawn(xhttp_download_task(
+                    conn,
+                    stream.is_some(),
+                    session,
+                    self.h1_response(true, false),
+                ));
+            }
+            Route::Up(_, packet) => {
+                let config = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(err) = config.upload(conn, pending, headers, session, packet).await {
+                        crate::logging::debug(format_args!("xhttp upload: {err}"));
+                    }
+                });
+            }
+            Route::One => unreachable!(),
         }
+        stream
+            .map(|s| Accepted::Once(s, forwarded))
+            .ok_or_else(|| anyhow::anyhow!("xhttp: request attached to an existing session"))
     }
 
-    /// The session id, wherever this listener's placement says it lives.
-    fn session_id(
+    async fn upload(
         &self,
-        segments: &[&str],
-        query: Option<&str>,
-        headers: &[(String, String)],
-    ) -> Option<String> {
-        match self.session {
-            Place::Path => segments.first().map(|id| id.to_string()),
-            Place::Query => query.and_then(|q| lookup_param(q, &self.session_key)),
-            Place::Header => lookup_header(headers, &self.session_key),
-            Place::Cookie => lookup_cookie(headers, &self.session_key),
+        mut conn: AnyStream,
+        mut pending: Vec<u8>,
+        mut headers: Vec<(String, String)>,
+        mut session: Arc<XhttpSession>,
+        mut packet: Option<Packet>,
+    ) -> anyhow::Result<()> {
+        loop {
+            let framing = request_framing(&headers)?;
+            if let Some(mut item) = packet.take() {
+                let result = async {
+                    pump_request_body(&mut conn, &mut pending, framing, &session, Some(&mut item))
+                        .await?;
+                    session.enqueue(item, self.buffered).await
+                }
+                .await;
+                if let Err(err) = result {
+                    conn.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                        .await?;
+                    conn.flush().await?;
+                    return Err(err.into());
+                }
+                conn.write_all(&self.h1_response(false, true)).await?;
+                conn.flush().await?;
+            } else {
+                conn.write_all(&self.h1_response(false, false)).await?;
+                conn.flush().await?;
+                let (mut rd, mut wr) = tokio::io::split(conn);
+                let mut timer = self.timer();
+                tokio::select! {
+                    _ = pump_request_body(&mut rd,&mut pending,framing,&session,None) => {}
+                    _ = async {
+                        loop {
+                            timer.tick().await;
+                            if wr.write_all(&self.keepalive()).await.is_err() || wr.flush().await.is_err() {break;}
+                        }
+                    } => {}
+                }
+                session.close_up();
+                return Ok(());
+            }
+            let Some(head) = next_request(&mut conn, &mut pending, self.max_head).await? else {
+                return Ok(());
+            };
+            // Reused connections can carry packets for a different session.
+            let (method, target, parsed) = parse_head(&head)?;
+            let Route::Up(sid, next) = self.route(&method, &target, &parsed)? else {
+                anyhow::bail!("expected XHTTP upload")
+            };
+            session = self
+                .sessions
+                .lock()
+                .expect("xhttp table poisoned")
+                .get(&sid)
+                .map(|entry| Arc::clone(&entry.session))
+                .ok_or_else(|| anyhow::anyhow!("unknown XHTTP session"))?;
+            headers = parsed;
+            packet = next;
         }
-    }
-
-    /// Is a packet sequence number on this request? The server never reads
-    /// the number -- order is the connection's -- but a `GET` with a session
-    /// and no sequence is the download, and with one it is an upload.
-    fn seq_present(
-        &self,
-        segments: &[&str],
-        query: Option<&str>,
-        headers: &[(String, String)],
-    ) -> bool {
-        match self.seq {
-            // session in the path: the sequence is the segment after it
-            Place::Path => segments.len() > if self.session == Place::Path { 1 } else { 0 },
-            Place::Query => query.is_some_and(|q| lookup_param(q, &self.seq_key).is_some()),
-            Place::Header => lookup_header(headers, &self.seq_key).is_some(),
-            Place::Cookie => lookup_cookie(headers, &self.seq_key).is_some(),
-        }
-    }
-
-    /// The download `GET`: birth the session and hand its response side to
-    /// this connection. A second GET for a session that already has one is
-    /// refused by the task -- the first one owns the response body.
-    async fn xhttp_download(&self, conn: AnyStream, sid: String) -> anyhow::Result<AnyStream> {
-        let mut table = self.sessions.lock().expect("xhttp table poisoned");
-        if let Some(existing) = table.get(&sid) {
-            // the upload arrived first; the tunnel is already running on that
-            // connection's stream and this one only feeds it down
-            let session = Arc::clone(existing);
-            drop(table);
-            tokio::spawn(xhttp_download_task(conn, session));
-            anyhow::bail!("xhttp: a download attached to session {sid:?}");
-        }
-        let (session, up_rx, down_tx) = XhttpSession::new();
-        let bridge = xhttp_bridge(up_rx, down_tx);
-        table.insert(sid.clone(), Arc::clone(&session));
-        drop(table);
-        tokio::spawn(xhttp_download_task(conn, session));
-        Ok(Box::new(XhttpStream {
-            inner: bridge,
-            listed: Some((Arc::clone(&self.sessions), sid)),
-        }))
-    }
-
-    /// An upload connection: the 200, the body into the session, the next
-    /// request if the pooled connection carries one, and the end when it does
-    /// not. An attach returns no stream -- the caller's task ends here and
-    /// the bytes go to the session that returned a stream earlier.
-    async fn xhttp_upload(
-        &self,
-        conn: AnyStream,
-        pending: Vec<u8>,
-        headers: Vec<(String, String)>,
-        sid: String,
-    ) -> anyhow::Result<AnyStream> {
-        let mut table = self.sessions.lock().expect("xhttp table poisoned");
-        if let Some(existing) = table.get(&sid) {
-            let session = Arc::clone(existing);
-            drop(table);
-            tokio::spawn(xhttp_upload_task(conn, pending, headers, session));
-            // the tunnel lives on the connection that returned the stream;
-            // this one only carries bytes into it
-            anyhow::bail!("xhttp: an upload attached to session {sid:?}");
-        }
-        let (session, up_rx, down_tx) = XhttpSession::new();
-        let bridge = xhttp_bridge(up_rx, down_tx);
-        table.insert(sid.clone(), Arc::clone(&session));
-        drop(table);
-        tokio::spawn(xhttp_upload_task(conn, pending, headers, session));
-        Ok(Box::new(XhttpStream {
-            inner: bridge,
-            listed: Some((Arc::clone(&self.sessions), sid)),
-        }))
     }
 }
 
@@ -1329,7 +1594,7 @@ fn xhttp_bridge(
 
 /// The 404 a request nothing serves gets, so a scanner sees the status before
 /// the connection ends.
-async fn xhttp_reject(mut conn: AnyStream, reason: String) -> anyhow::Result<AnyStream> {
+async fn xhttp_reject(mut conn: AnyStream, reason: String) -> anyhow::Result<Accepted> {
     let _ = conn
         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
         .await;
@@ -1341,8 +1606,13 @@ async fn xhttp_reject(mut conn: AnyStream, reason: String) -> anyhow::Result<Any
 /// order, until the session or the connection ends. The connection is also
 /// read: a client that vanished sends nothing but a FIN, and writing is how a
 /// server learns about that only when it happens to have data.
-async fn xhttp_download_task(conn: AnyStream, session: Arc<XhttpSession>) {
-    let Some(mut down) = session.take_down() else {
+async fn xhttp_download_task(
+    conn: AnyStream,
+    first: bool,
+    session: Arc<XhttpSession>,
+    response: Vec<u8>,
+) {
+    let Some(mut down) = first.then(|| session.take_down()).flatten() else {
         // the session already has a download; the first one owns the response
         let mut conn = conn;
         let _ = conn
@@ -1352,7 +1622,7 @@ async fn xhttp_download_task(conn: AnyStream, session: Arc<XhttpSession>) {
         return;
     };
     let (mut rd, mut wr) = tokio::io::split(conn);
-    if wr.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+    if wr.write_all(&response).await.is_err() {
         session.close_up();
         return;
     }
@@ -1382,72 +1652,13 @@ async fn xhttp_download_task(conn: AnyStream, session: Arc<XhttpSession>) {
     let _ = wr.shutdown().await;
 }
 
-/// One upload connection's life: answer, deliver the body, answer the next
-/// request, until the connection closes. A pooled packet-up connection ends
-/// like this every time the reference closes it, which is not an error.
-async fn xhttp_upload_task(
-    mut conn: AnyStream,
-    mut pending: Vec<u8>,
-    mut headers: Vec<(String, String)>,
-    session: Arc<XhttpSession>,
-) {
-    loop {
-        let framing = match request_framing(&headers) {
-            Ok(framing) => framing,
-            Err(err) => {
-                crate::logging::debug(format_args!("xhttp upload: {err}"));
-                return;
-            }
-        };
-        // The 200 first, before a byte of the body is read: a streamed upload
-        // reads its response head while the body is still going up, and an
-        // answer that waited for the body to end would deadlock stream-up
-        // against itself.
-        if conn
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .is_err()
-        {
-            return;
-        }
-        if conn.flush().await.is_err() {
-            return;
-        }
-        if let Err(err) = pump_request_body(&mut conn, &mut pending, framing, &session).await {
-            crate::logging::debug(format_args!("xhttp upload: {err}"));
-            return;
-        }
-        match next_request(&mut conn, &mut pending).await {
-            Ok(Some(head)) => {
-                let end = match head_end(&head) {
-                    Some(end) => end,
-                    None => return,
-                };
-                match parse_head(&head[..end]) {
-                    Ok((_method, _target, parsed)) => headers = parsed,
-                    Err(err) => {
-                        crate::logging::debug(format_args!("xhttp upload: {err}"));
-                        return;
-                    }
-                }
-            }
-            // the pooled connection was closed: the normal end of an upload
-            // connection, not a failure
-            Ok(None) => return,
-            Err(err) => {
-                crate::logging::debug(format_args!("xhttp upload: {err}"));
-                return;
-            }
-        }
-    }
-}
-
 /// The stream-one connection: the 200 goes out before the body is read (the
 /// response IS the download, so waiting for the upload to end first would
 /// deadlock both halves against each other), then the body feeds the
 /// protocol's read side while its writes go back down the response.
 async fn xhttp_stream_one_task(
     conn: AnyStream,
+    response: Vec<u8>,
     mut pending: Vec<u8>,
     headers: Vec<(String, String)>,
     session: Arc<XhttpSession>,
@@ -1464,7 +1675,7 @@ async fn xhttp_stream_one_task(
         None => return,
     };
     let (mut rd, mut wr) = tokio::io::split(conn);
-    if wr.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+    if wr.write_all(&response).await.is_err() {
         session.close_up();
         return;
     }
@@ -1474,7 +1685,7 @@ async fn xhttp_stream_one_task(
     }
     tokio::select! {
         _ = async {
-            if let Err(err) = pump_request_body(&mut rd, &mut pending, framing, &session).await {
+            if let Err(err) = pump_request_body(&mut rd, &mut pending, framing, &session, None).await {
                 crate::logging::debug(format_args!("xhttp stream-one: {err}"));
             }
             // the client is done sending: that is its half-close, and the
@@ -1506,21 +1717,31 @@ async fn pump_request_body<R: AsyncRead + Unpin>(
     pending: &mut Vec<u8>,
     mut state: ReqBody,
     session: &XhttpSession,
+    mut packet: Option<&mut Packet>,
 ) -> io::Result<()> {
     loop {
         match state {
             ReqBody::Done => return Ok(()),
             ReqBody::Length(0) => state = ReqBody::Done,
-            ReqBody::Length(remaining) => {
+            ReqBody::Length(remaining) | ReqBody::ChunkData(remaining) => {
+                let chunked = matches!(state, ReqBody::ChunkData(_));
+                if let Some(item) = &packet
+                    && remaining > (item.limit - item.data.len()) as u64
+                {
+                    return Err(io::Error::other("XHTTP packet too large"));
+                }
                 pull(conn, pending, 1).await?;
-                let take = (remaining as usize).min(pending.len());
-                let chunk: Vec<u8> = pending.drain(..take).collect();
-                let remaining = remaining - take as u64;
-                session.push(chunk).await?;
-                state = if remaining == 0 {
-                    ReqBody::Done
+                let take = remaining.min(pending.len() as u64) as usize;
+                if let Some(item) = &mut packet {
+                    item.extend(&pending[..take])?;
+                    pending.drain(..take);
                 } else {
-                    ReqBody::Length(remaining)
+                    session.push(pending.drain(..take).collect()).await?;
+                }
+                state = match (chunked, remaining - take as u64) {
+                    (true, 0) => ReqBody::ChunkCrlf,
+                    (true, n) => ReqBody::ChunkData(n),
+                    (false, n) => ReqBody::Length(n),
                 };
             }
             ReqBody::ChunkSize => {
@@ -1533,18 +1754,6 @@ async fn pump_request_body<R: AsyncRead + Unpin>(
                     ReqBody::ChunkTrailer
                 } else {
                     ReqBody::ChunkData(size)
-                };
-            }
-            ReqBody::ChunkData(remaining) => {
-                pull(conn, pending, 1).await?;
-                let take = (remaining as usize).min(pending.len());
-                let chunk: Vec<u8> = pending.drain(..take).collect();
-                let remaining = remaining - take as u64;
-                session.push(chunk).await?;
-                state = if remaining == 0 {
-                    ReqBody::ChunkCrlf
-                } else {
-                    ReqBody::ChunkData(remaining)
                 };
             }
             ReqBody::ChunkCrlf => {
@@ -1655,10 +1864,18 @@ async fn read_line<R: AsyncRead + Unpin>(
 
 /// The next request head: from what the previous body left behind first, then
 /// from the socket. `Ok(None)` is the clean close of a pooled connection.
-async fn next_request(conn: &mut AnyStream, pending: &mut Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+async fn next_request(
+    conn: &mut AnyStream,
+    pending: &mut Vec<u8>,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut buf = [0u8; 1024];
     loop {
-        if let Some(end) = head_end(pending) {
+        let end = head_end(pending);
+        if end.unwrap_or(pending.len()) > limit {
+            return Err(io::Error::other("XHTTP head too large"));
+        }
+        if let Some(end) = end {
             let rest = pending.split_off(end);
             let head = std::mem::take(pending);
             *pending = rest;
@@ -1692,6 +1909,29 @@ fn lookup_param(query: &str, key: &str) -> Option<String> {
     })
 }
 
+// Xray treats configured headers as presence markers, even when their value is empty.
+fn forwarded_peer(headers: &[(String, String)], trusted: &[String]) -> Option<SocketAddr> {
+    if trusted.is_empty()
+        || !headers
+            .iter()
+            .any(|(name, _)| trusted.iter().any(|t| t.eq_ignore_ascii_case(name)))
+    {
+        return None;
+    }
+    let (_, value) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))?;
+    let first = value.split(',').next()?.trim();
+    let ip = first
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(first);
+    Some(SocketAddr::new(
+        ip.parse::<IpAddr>().ok()?.to_canonical(),
+        0,
+    ))
+}
+
 fn lookup_header(headers: &[(String, String)], key: &str) -> Option<String> {
     headers
         .iter()
@@ -1701,10 +1941,13 @@ fn lookup_header(headers: &[(String, String)], key: &str) -> Option<String> {
 
 /// One `name=value` inside a `cookie` header.
 fn lookup_cookie(headers: &[(String, String)], key: &str) -> Option<String> {
-    let cookie = lookup_header(headers, "cookie")?;
-    cookie.split(';').find_map(|pair| {
-        let pair = pair.trim();
-        let (name, value) = pair.split_once('=')?;
-        (name.trim() == key && !value.is_empty()).then(|| value.trim().to_string())
-    })
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .flat_map(|(_, v)| v.split(';'))
+        .find_map(|pair| {
+            let pair = pair.trim();
+            let (name, value) = pair.split_once('=')?;
+            (name.trim() == key && !value.is_empty()).then(|| value.trim().to_string())
+        })
 }
