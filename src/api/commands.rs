@@ -4,8 +4,9 @@ use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
-use super::{Reply, reply};
-use crate::{config::Control, network, users};
+use super::{Delivery, Reply, encoded, reply};
+use crate::{config::Control, network, stats, storage::reports, users};
+use core_runtime::clash_state::{self, Group};
 
 // Panel capabilities are negotiated with the Remnanode version, not the package version.
 const NODE_VERSION: &str = "3.4.6";
@@ -90,7 +91,13 @@ fn valid_internals(value: &Value) -> bool {
         })
 }
 
-pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Control) -> Reply {
+pub(super) async fn dispatch(
+    path: &str,
+    get: bool,
+    data: Value,
+    control: &Control,
+    delivery: Delivery,
+) -> Reply {
     if !get
         && !data.is_object()
         && !path.starts_with("/node/handler/")
@@ -133,7 +140,7 @@ pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Contr
                 json!({
                     "xrayInfo": ready.then(network::xray_info),
                     "system": network::system(false),
-                    "plugins": {"torrentBlocker":{"reportsCount":0}}
+                    "plugins": {"torrentBlocker":{"reportsCount":reports::count()}}
                 })
             })
             .await
@@ -152,40 +159,42 @@ pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Contr
             };
             json!({"accepted":accepted})
         }
-        "/node/stats/get-users-ip-list" if !ready => json!({"users":[]}),
-        "/node/stats/get-user-online-status" if !ready => {
-            if !data["username"].is_string() {
-                return invalid(&["username"]);
-            }
-            json!({"isOnline":false})
+        "/node/plugin/torrent-blocker/collect" => {
+            let Ok(Ok((result, confirm))) = spawn_blocking(reports::collect).await else {
+                return failure(path, "A001");
+            };
+            delivery.after_flush(move || {
+                spawn_blocking(confirm);
+            });
+            result
         }
-        "/node/stats/get-user-ip-list" if !ready => {
-            if !data["userId"].is_string() {
-                return invalid(&["userId"]);
-            }
-            json!({"ips":[]})
+        "/node/stats/get-users-ip-list"
+        | "/node/stats/get-user-online-status"
+        | "/node/stats/get-user-ip-list" => {
+            let route = path.to_owned();
+            return spawn_blocking(move || {
+                let Some(result) = stats::online::dispatch(&route, &data) else {
+                    return invalid(&[if route.ends_with("status") {
+                        "username"
+                    } else {
+                        "userId"
+                    }]);
+                };
+                reply(
+                    if get {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    },
+                    json!({"response":result}),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| failure(path, "A001"));
         }
         "/node/stats/get-geocheck" => return failure(path, "A018"),
-        "/node/stats/get-inbound-stats" => return failure(path, "A012"),
-        "/node/stats/get-outbound-stats" => return failure(path, "A013"),
-        "/node/stats/get-users-stats"
-        | "/node/stats/get-all-inbounds-stats"
-        | "/node/stats/get-all-outbounds-stats"
-        | "/node/stats/get-combined-stats" => {
-            if !data["reset"].is_boolean() {
-                return invalid(&["reset"]);
-            }
-            // Never report an empty batch while traffic could be flowing.
-            let (code, empty) = match path {
-                "/node/stats/get-users-stats" => ("A011", json!({"users":[]})),
-                "/node/stats/get-all-inbounds-stats" => ("A015", json!({"inbounds":[]})),
-                "/node/stats/get-all-outbounds-stats" => ("A016", json!({"outbounds":[]})),
-                _ => ("A017", json!({"inbounds":[],"outbounds":[]})),
-            };
-            if ready {
-                return failure(path, code);
-            }
-            empty
+        _ if path.starts_with("/node/stats/") => {
+            return traffic(path, data, control, delivery).await;
         }
         _ if changes_access(path) => {
             let route = path.to_owned();
@@ -220,4 +229,47 @@ pub(super) async fn dispatch(path: &str, get: bool, data: Value, control: &Contr
         },
         json!({"response":result}),
     )
+}
+
+async fn traffic(path: &str, data: Value, control: &Control, delivery: Delivery) -> Reply {
+    let Some(reset) = data["reset"].as_bool() else {
+        return invalid(&["reset"]);
+    };
+    let tag = data["tag"].as_str();
+    let (group, code) = match path {
+        "/node/stats/get-users-stats" => (Group::Users, "A011"),
+        "/node/stats/get-inbound-stats" | "/node/stats/get-outbound-stats" => {
+            let Some(tag) = tag else {
+                return invalid(&["tag"]);
+            };
+            if path == "/node/stats/get-inbound-stats" {
+                (Group::Inbounds(Some(tag.to_owned())), "A012")
+            } else {
+                (Group::Outbounds(Some(tag.to_owned())), "A013")
+            }
+        }
+        "/node/stats/get-all-inbounds-stats" => (Group::Inbounds(None), "A015"),
+        "/node/stats/get-all-outbounds-stats" => (Group::Outbounds(None), "A016"),
+        "/node/stats/get-combined-stats" => (Group::Combined, "A017"),
+        _ => return failure(path, "A001"),
+    };
+    drop(data);
+    // Only polls share this lock. Relays, profile updates and revocations do not.
+    static POLLS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = POLLS.lock().await;
+    let known = control.tags();
+    let Ok(Some((body, bank, guard))) = spawn_blocking(move || {
+        stats::traffic(group, reset, known).map(|(body, bank)| (body, bank, guard))
+    })
+    .await
+    else {
+        return failure(path, code);
+    };
+    if let Some(bank) = bank {
+        delivery.after_flush(move || {
+            clash_state::commit(bank);
+            drop(guard);
+        });
+    }
+    encoded(StatusCode::CREATED, body)
 }

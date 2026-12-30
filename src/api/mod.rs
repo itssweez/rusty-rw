@@ -1,4 +1,6 @@
 mod commands;
+mod delivery;
+use delivery::Delivery;
 
 use std::io::{self, BufReader, Read};
 use std::sync::Arc;
@@ -60,20 +62,25 @@ async fn connection(socket: TcpStream, auth: Arc<Auth>, control: Control) -> Res
         start.into_stream(auth.acceptor.config().clone()).await
     })
     .await??;
+    let delivery = Delivery::default();
     http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(61))
         .max_buf_size(65536)
         .serve_connection(
-            TokioIo::new(tls),
-            service_fn(|req| handle(req, &auth, &control)),
+            TokioIo::new(delivery::Stream(tls, delivery.clone())),
+            service_fn(|req| handle(req, &auth, &control, delivery.clone())),
         )
         .await?;
     Ok(())
 }
 
 fn reply(status: StatusCode, value: Value) -> Reply {
-    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
+    encoded(status, value.to_string().into_bytes())
+}
+
+fn encoded(status: StatusCode, value: Vec<u8>) -> Reply {
+    let mut response = Response::new(Full::new(Bytes::from(value)));
     *response.status_mut() = status;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -92,7 +99,12 @@ fn bad_request(status: StatusCode) -> Reply {
     )
 }
 
-async fn handle(req: Request<Incoming>, auth: &Auth, control: &Control) -> io::Result<Reply> {
+async fn handle(
+    req: Request<Incoming>,
+    auth: &Auth,
+    control: &Control,
+    delivery: Delivery,
+) -> io::Result<Reply> {
     let (parts, body) = req.into_parts();
     let path = parts.uri.path();
     let mut headers = parts.headers.get_all(header::AUTHORIZATION).iter();
@@ -118,7 +130,7 @@ async fn handle(req: Request<Incoming>, auth: &Auth, control: &Control) -> io::R
     let control = control.snapshot();
     let get = parts.method == hyper::Method::GET;
     if get {
-        return Ok(commands::dispatch(path, true, Value::Null, &control).await);
+        return Ok(commands::dispatch(path, true, Value::Null, &control, delivery).await);
     }
     let access = commands::changes_access(path);
     // Take the FIFO lock before spawning so a slow add cannot overtake a revoke.
@@ -133,7 +145,7 @@ async fn handle(req: Request<Incoming>, auth: &Auth, control: &Control) -> io::R
         let _guard = guard;
         let path = parts.uri.path();
         match read_body(parts.headers, body).await {
-            Ok(data) => commands::dispatch(path, false, data, &control).await,
+            Ok(data) => commands::dispatch(path, false, data, &control, delivery).await,
             Err(status) => {
                 if access {
                     let _ = control.stop().await;

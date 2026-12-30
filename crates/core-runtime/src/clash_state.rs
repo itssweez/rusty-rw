@@ -16,6 +16,7 @@ use crate::route::ConnContext;
 
 pub(crate) mod journal;
 pub(crate) mod policy;
+pub use journal::{Group, commit, import_traffic, open_traffic, snapshot};
 use policy::{Disabled, Policy};
 
 /// Routing metadata for one relayed connection.
@@ -99,9 +100,9 @@ fn trigger(entry: &Shared) {
 }
 
 #[derive(Default, Serialize)]
-struct Counter {
-    up: u64,
-    down: u64,
+pub struct Counter {
+    pub up: u64,
+    pub down: u64,
 }
 
 impl Counter {
@@ -117,9 +118,9 @@ pub struct Stats {
     batch: Option<String>,
     replayed: bool,
     total: Counter,
-    inbounds: HashMap<String, Counter>,
-    outbounds: HashMap<String, Counter>,
-    users: HashMap<String, Counter>,
+    pub inbounds: HashMap<String, Counter>,
+    pub outbounds: HashMap<String, Counter>,
+    pub users: HashMap<String, Counter>,
 }
 
 struct Live {
@@ -171,7 +172,7 @@ pub fn stats(reset: bool, ack: Option<&str>) -> Stats {
     journal::poll(reset, ack)
 }
 
-type LastSeen = BTreeMap<IpAddr, u64>;
+pub type LastSeen = BTreeMap<IpAddr, u64>;
 
 fn see(ips: &mut LastSeen, session: &Shared) {
     let source = session.meta.context.as_ref().unwrap().source;
@@ -181,14 +182,14 @@ fn see(ips: &mut LastSeen, session: &Shared) {
         .or_insert(timestamp);
 }
 
-pub fn user_stats(user: &str, ips: bool) -> Value {
+pub fn user_activity(user: &str, ips: bool) -> (usize, Option<LastSeen>) {
     let sessions: Vec<_> = {
         let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ids) = guard.by_user.get(user) else {
-            return json!({"active": 0});
+            return (0, None);
         };
         if !ips {
-            return json!({"active": guard.policy.active(ids, &guard.live)});
+            return (guard.policy.active(ids, &guard.live), None);
         }
         ids.iter()
             .map(|id| &guard.live[id])
@@ -200,7 +201,16 @@ pub fn user_stats(user: &str, ips: bool) -> Value {
     for session in &sessions {
         see(&mut last_seen, session);
     }
-    json!({"active": sessions.len(), "last_seen_ms": last_seen})
+    (sessions.len(), Some(last_seen))
+}
+
+// Standalone core API.
+pub fn user_stats(user: &str, ips: bool) -> Value {
+    let (active, seen) = user_activity(user, ips);
+    match seen {
+        Some(ips) => json!({"active": active, "last_seen_ms": ips}),
+        None => json!({"active": active}),
+    }
 }
 
 // Only a panel request for all IPs needs to scan the live registry.

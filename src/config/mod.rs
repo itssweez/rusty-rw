@@ -1,3 +1,4 @@
+use crate::stats::Tags;
 use crate::users::{Command, IGNORED_IPS};
 use anyhow::{Context, Result};
 use core_runtime::{ApplyMode, BoxInstance, clash_state};
@@ -7,12 +8,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[derive(Clone)]
 pub struct Control {
     requests: mpsc::Sender<Request>,
-    ready: watch::Receiver<bool>,
+    ready: watch::Receiver<Option<Tags>>,
     profile: watch::Receiver<()>,
 }
 
 enum Action {
-    Start(Value, watch::Receiver<bool>),
+    Start(Value, watch::Receiver<Option<Tags>>),
     Stop,
     Users(Command, watch::Receiver<()>),
 }
@@ -24,7 +25,11 @@ struct Request {
 
 impl Control {
     pub fn ready(&self) -> bool {
-        !self.requests.is_closed() && *self.ready.borrow()
+        !self.requests.is_closed() && self.ready.borrow().is_some()
+    }
+
+    pub fn tags(&self) -> Tags {
+        self.ready.borrow().clone().unwrap_or_default()
     }
 
     // A slow upload started before a revocation must not restore the old access list.
@@ -78,7 +83,7 @@ async fn stop(active: &mut Option<BoxInstance>) {
 pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> + Send + 'static) {
     // At most one waiting profile while another is being applied.
     let (requests, mut queue) = mpsc::channel::<Request>(1);
-    let (status, ready) = watch::channel(false);
+    let (status, ready) = watch::channel(None::<Tags>);
     // Parallel patches share a profile, but cannot cross a full resynchronization.
     let (synced, profile) = watch::channel(());
     let owner = async move {
@@ -99,6 +104,7 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                     let profile = data["xrayConfig"].take();
                     let mut internals = data["internals"].take();
                     drop(data);
+                    let mut tags = Tags::profile(&profile);
                     let mode = if disable_hash_check || internals["forceRestart"] == true {
                         ApplyMode::Force
                     } else if accepted["hashes"] == internals["hashes"] {
@@ -120,15 +126,19 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                             .retain(|key, _| matches!(key.as_str(), "hashes" | "metadata"));
                         accepted = internals;
                         synced.send_replace(());
-                        status.send_replace(true);
-                    } else if active.is_none() && *status.borrow() {
+                        if status.borrow().is_none() {
+                            crate::network::started();
+                        }
+                        tags.listeners(active.as_ref().unwrap());
+                        status.send_replace(Some(tags));
+                    } else if active.is_none() && status.borrow().is_some() {
                         accepted = Value::Null;
-                        status.send_replace(false);
+                        status.send_replace(None);
                     }
                     result.map(|_| true)
                 }
                 Action::Stop => {
-                    status.send_replace(false);
+                    status.send_replace(None);
                     accepted = Value::Null;
                     stop(&mut active).await;
                     Ok(true)
@@ -141,11 +151,14 @@ pub fn channel(disable_hash_check: bool) -> (Control, impl Future<Output = ()> +
                         _ => Err(anyhow::anyhow!("node: full sync required")),
                     };
                     // Even an idempotent revoke invalidates older in-flight profiles.
-                    status.send_replace(result.is_ok());
                     if result.is_err() {
+                        status.send_replace(None);
                         accepted = Value::Null;
                         stop(&mut active).await;
                     } else {
+                        status.send_modify(|tags| {
+                            tags.as_mut().unwrap().listeners(active.as_ref().unwrap())
+                        });
                         // Only a full start supplies hashes for the complete profile.
                         accepted["hashes"] = Value::Null;
                     }

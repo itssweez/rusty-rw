@@ -18,9 +18,89 @@ const PENDING: u64 = 1 << 63;
 type Key = (Option<String>, Option<String>, Option<String>);
 static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
 
+// Offline import on the migration script's staging copy only. The LMDB
+// transaction identifies which side of a supervisor reset was already saved.
+pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Bytes {
+        uplink: u64,
+        downlink: u64,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Pending {
+        batch: String,
+        users: Vec<(String, Bytes)>,
+        inbounds: Vec<(String, Bytes)>,
+        outbounds: Vec<(String, Bytes)>,
+    }
+    ensure!(
+        root.file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| s.contains(".import-"))
+            && root.join("traffic/data.mdb").is_file(),
+        "expected staging copy of traffic LMDB"
+    );
+    let pending: Option<Pending> = serde_json::from_reader(input)?;
+    let mut log = Log::open(&root.join("traffic/core.counters"))?;
+    let state = log.header().load(Acquire);
+    let id = state & !PENDING;
+    let mut bank = id;
+    if state != id && !pending.as_ref().is_some_and(|p| p.batch == id.to_string()) {
+        bank ^= 1;
+    }
+    if let Some(data) = pending {
+        ensure!(data.batch.parse::<u64>()? < PENDING, "invalid batch");
+        for (index, entries) in [data.users, data.inbounds, data.outbounds]
+            .into_iter()
+            .enumerate()
+        {
+            let mut names = std::collections::HashSet::new();
+            for (tag, bytes) in entries {
+                ensure!(
+                    !tag.is_empty() && names.insert(tag.clone()),
+                    "invalid pending tag"
+                );
+                if bytes.uplink == 0 && bytes.downlink == 0 {
+                    continue;
+                }
+                let key = match index {
+                    0 => (Some(tag), None, None),
+                    1 => packet_key(&tag, true),
+                    _ => packet_key(&tag, false),
+                };
+                if !log.rows.contains_key(&key) {
+                    let row = log.storage.as_mut().unwrap().allocate(&key)?;
+                    log.rows.insert(key.clone(), Arc::new(row));
+                }
+                let record = log.rows[&key].data();
+                for (dir, count) in [bytes.uplink, bytes.downlink].into_iter().enumerate() {
+                    record.raw[dir][0].fetch_add(count, Relaxed);
+                }
+            }
+        }
+    }
+    log.header().store(bank, Release);
+    log.storage.unwrap().file.sync_all()?;
+    Ok(())
+}
+
 pub(crate) fn start() -> Result<()> {
     let dir = std::env::var_os("TACHYON_DATA_DIR").unwrap_or_else(|| "/var/lib/rw-node".into());
-    let log = Log::open(&Path::new(&dir).join("traffic/core.counters"))?;
+    install(Log::open(&Path::new(&dir).join("traffic/core.counters"))?)
+}
+
+pub fn open_traffic(path: &Path) -> Result<()> {
+    let log = Log::open(path)?;
+    ensure!(
+        log.header().load(Acquire) & PENDING == 0,
+        "unresolved legacy traffic batch, migrate with its LMDB"
+    );
+    install(log)
+}
+
+fn install(log: Log) -> Result<()> {
     ensure!(
         LOG.set(Mutex::new(log)).is_ok(),
         "traffic journal already open"
@@ -69,6 +149,47 @@ pub(super) fn poll(reset: bool, ack: Option<&str>) -> Stats {
         stats.replayed = replayed;
     }
     stats
+}
+
+pub enum Group {
+    Users,
+    Inbounds(Option<String>),
+    Outbounds(Option<String>),
+    Combined,
+}
+
+impl Group {
+    fn select(&self, inbound: Option<&str>, outbound: Option<&str>) -> [bool; 4] {
+        match self {
+            Self::Users => [false, true, false, false],
+            Self::Inbounds(tag) => [
+                false,
+                false,
+                tag.is_none() || tag.as_deref() == inbound,
+                false,
+            ],
+            Self::Outbounds(tag) => [
+                false,
+                false,
+                false,
+                tag.is_none() || tag.as_deref() == outbound,
+            ],
+            Self::Combined => [false, false, true, true],
+        }
+    }
+}
+
+// One caller owns the inactive bank until HTTP flush or cancellation. The
+// active bank remains authoritative even if the process dies during a write.
+pub fn snapshot(group: &Group, reset: bool) -> (Stats, Option<u64>) {
+    let mut stats = Stats::default();
+    let next = log().collect(&mut stats, reset, None, Some(group));
+    (stats, next.map(|(bank, _)| bank))
+}
+
+pub fn commit(bank: u64) {
+    let log = log();
+    log.header().store(bank, Release);
 }
 
 pub(crate) struct Writer {
@@ -371,7 +492,23 @@ impl Log {
         }
     }
 
+    fn header(&self) -> &AtomicU64 {
+        self.storage
+            .as_ref()
+            .map_or(&self.header, |s| s.first.header())
+    }
+
     fn poll(&mut self, stats: &mut Stats, reset: bool, ack: Option<&str>) -> Option<(u64, bool)> {
+        self.collect(stats, reset, ack, None)
+    }
+
+    fn collect(
+        &mut self,
+        stats: &mut Stats,
+        reset: bool,
+        ack: Option<&str>,
+        group: Option<&Group>,
+    ) -> Option<(u64, bool)> {
         let (header, mut free) = match &mut self.storage {
             Some(storage) => (storage.first.header(), Some(&mut storage.free)),
             None => (&self.header, None),
@@ -391,6 +528,16 @@ impl Log {
             // Check before sampling. The final writer may finish during this poll.
             let idle = Arc::get_mut(row).is_some();
             let data = row.data();
+            let exit = outbound.as_deref().map(|tag| {
+                if group.is_some() {
+                    tag.strip_prefix(crate::route::panel::WATCH).unwrap_or(tag)
+                } else {
+                    tag
+                }
+            });
+            let selected = group.map_or([true; 4], |g| g.select(inbound.as_deref(), exit));
+            let keys = [user.as_deref(), inbound.as_deref(), exit];
+            let mut unread = false;
             let mut delta = [[0; 4]; 2];
             for (dir, amounts) in delta.iter_mut().enumerate() {
                 let totals = if replay {
@@ -399,14 +546,30 @@ impl Log {
                     data.totals(dir)
                 };
                 for (i, total) in totals.into_iter().enumerate() {
-                    amounts[i] = total.wrapping_sub(data.bank[baseline][dir][i].load(Relaxed));
+                    let previous = data.bank[baseline][dir][i].load(Relaxed);
+                    if selected[i] {
+                        amounts[i] = total.wrapping_sub(previous);
+                    }
                     if reset && !pending {
-                        data.bank[current ^ 1][dir][i].store(total, Relaxed);
+                        let next = if selected[i] || i == 0 {
+                            total
+                        } else {
+                            previous
+                        };
+                        data.bank[current ^ 1][dir][i].store(next, Relaxed);
+                    }
+                    // A partial reset must not reclaim a row owed to another group.
+                    if group.is_some()
+                        && i != 0
+                        && total != previous
+                        && keys[i - 1].is_some_and(|tag| !tag.is_empty())
+                    {
+                        unread = true;
                     }
                 }
             }
             let [up, down] = delta;
-            if up[0] == 0 && down[0] == 0 {
+            if !unread && up[0] == 0 && down[0] == 0 {
                 if !pending && idle {
                     if let (Row::Mapped(space), Some(free)) = (&**row, &mut free) {
                         data.layout.store((space.size as u64) << 32, Release);
@@ -420,21 +583,24 @@ impl Log {
                 stats.total.add(up[0], down[0]);
             }
             for (i, key, map) in [
-                (1, user, &mut stats.users),
-                (2, inbound, &mut stats.inbounds),
-                (3, outbound, &mut stats.outbounds),
+                (1, keys[0], &mut stats.users),
+                (2, keys[1], &mut stats.inbounds),
+                (3, keys[2], &mut stats.outbounds),
             ] {
                 if let Some(tag) = key
                     && !tag.is_empty()
                     && (up[i] != 0 || down[i] != 0)
                 {
-                    map.entry(tag.clone()).or_default().add(up[i], down[i]);
+                    map.entry(tag.to_owned()).or_default().add(up[i], down[i]);
                 }
             }
             true
         });
         if !reset {
             return None;
+        }
+        if group.is_some() {
+            return Some((id ^ 1, false));
         }
         if replay {
             return Some((id, true));

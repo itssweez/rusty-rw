@@ -1,7 +1,7 @@
 Rusty Remnawave Node
 ====================
 
-Rusty is licensed under the GNU Affero General
+Rusty and its data tools are licensed under the GNU Affero General
 Public License, version 3 only (AGPL-3.0-only). The Tachyon Core components
 in crates/core-* remain under the GNU General Public License, version 3
 only (GPL-3.0-only).
@@ -23,8 +23,8 @@ This software comes without any warranty, to the extent permitted by law.
 Third-party materials retain their own terms. See also the license files
 in vendor/ and crates/core-crypto/.
 
-Rusty (AGPL-3.0-only)
-=====================
+Rusty and data tools (AGPL-3.0-only)
+====================================
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007

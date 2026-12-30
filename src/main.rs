@@ -2,6 +2,8 @@ mod api;
 mod auth;
 mod config;
 mod network;
+mod stats;
+mod storage;
 mod users;
 
 use std::path::Path;
@@ -35,6 +37,12 @@ fn run() -> Result<()> {
                 .and_then(|root| panel::check(&root))
                 .map_err(|error| anyhow::anyhow!(panel::message(&error)));
         }
+        [cmd] if cmd == "import-traffic" => {
+            let root = std::env::var_os("TACHYON_DATA_DIR").context("missing staging directory")?;
+            core_runtime::clash_state::import_traffic(Path::new(&root), std::io::stdin().lock())?;
+            println!("traffic imported");
+            return Ok(());
+        }
         [] => {}
         [cmd] if cmd == "run" => {}
         _ => anyhow::bail!("usage: rusty version | check -c profile.json | run"),
@@ -51,6 +59,7 @@ fn run() -> Result<()> {
         Ok("false" | "") | Err(std::env::VarError::NotPresent) => false,
         _ => anyhow::bail!("DISABLE_HASHED_SET_CHECK must be true or false"),
     };
+    storage::open().map_err(|e| anyhow::anyhow!("storage: {e:#}"))?;
     let hw = HardwareProfile::detect();
     let runtime = Builder::new_multi_thread()
         .worker_threads(hw.workers)
@@ -60,16 +69,19 @@ fn run() -> Result<()> {
     let result = runtime.block_on(async {
         let (control, owner) = config::channel(disable_hash_check);
         // Keep profile work on the calling thread, outside the I/O workers.
+        let network = tokio::spawn(network::poll());
         let mut server = tokio::spawn(api::serve(port, auth, control));
         tokio::pin!(owner);
-        tokio::select! {
+        let result = tokio::select! {
             result = &mut server => {
                 tokio::time::timeout(Duration::from_secs(10), owner).await
                     .context("core shutdown timed out")?;
                 result?
             }
             () = &mut owner => server.await?,
-        }
+        };
+        network.abort();
+        result
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
     result
