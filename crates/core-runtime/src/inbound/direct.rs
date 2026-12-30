@@ -6,9 +6,7 @@ use serde_json::Value;
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, StopHub, UdpHub};
-use crate::inbound::{
-    Target, drive_transparent, network_includes_tcp, network_includes_udp, parse_listen,
-};
+use crate::inbound::{Target, drive_transparent, parse_listen};
 use crate::logging;
 use crate::outbound::urltest::parse_duration;
 use crate::route::Router;
@@ -40,92 +38,47 @@ impl Clone for Override {
 /// UDP (when `network` includes it) uses the same override rules with
 /// destination = listen address (reference `NewPacketConnectionEx`).
 pub struct Direct {
-    listener: Option<TcpListener>,
+    connections: super::Connections,
+    drain: tokio::sync::oneshot::Receiver<super::udp::Drain>,
+    listener: Option<Arc<TcpListener>>,
+    proxy_protocol: bool,
     udp: Option<Arc<UdpSocket>>,
     tag: String,
     router: Arc<Router>,
     r#override: Override,
-    udp_timeout: std::time::Duration,
+    hub: Option<Arc<StopHub>>,
 }
 
 impl Direct {
     pub async fn bind(obj: &Value, router: Arc<Router>) -> anyhow::Result<Self> {
+        Self::bind_with(obj, router, &mut Default::default())
+    }
+
+    pub(crate) fn bind_with(
+        obj: &Value,
+        router: Arc<Router>,
+        sockets: &mut super::Sockets,
+    ) -> anyhow::Result<Self> {
         let obj = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("inbound: must be an object"))?;
         let tag = obj.get("tag").and_then(Value::as_str).unwrap_or("direct");
         let at = format!("inbound[{tag}]");
-        let want_tcp = network_includes_tcp(obj);
-        let want_udp = network_includes_udp(obj);
-        if !want_tcp && !want_udp {
-            anyhow::bail!("{at}: network excludes both tcp and udp");
-        }
         let (ip, port) = parse_listen(obj, &at)?;
 
-        // When listen_port is 0 both protocols have to share one port. Bind
-        // UDP first: Windows allocates ephemeral ports from a range that can be
-        // excluded for UDP, and a TCP-first pick then fails the UDP bind with
-        // WSAEACCES. Retrying covers ports that are free for UDP but taken for
-        // TCP.
-        let (listener, udp) = match (want_tcp, want_udp, port) {
-            (true, true, 0) => {
-                let mut last_error: Option<io::Error> = None;
-                let mut bound = None;
-                for _ in 0..32 {
-                    let udp_sock = match UdpSocket::bind(SocketAddr::new(ip, 0)).await {
-                        Ok(sock) => sock,
-                        Err(e) => {
-                            last_error = Some(e);
-                            continue;
-                        }
-                    };
-                    let chosen = udp_sock.local_addr()?.port();
-                    match super::bind_tcp(SocketAddr::new(ip, chosen)) {
-                        Ok(tcp) => {
-                            bound = Some((Some(tcp), Some(Arc::new(udp_sock))));
-                            break;
-                        }
-                        Err(e) => last_error = Some(e),
-                    }
-                }
-                match bound {
-                    Some(pair) => pair,
-                    None => {
-                        return Err(last_error
-                            .unwrap_or_else(|| {
-                                io::Error::other("direct inbound: no shared tcp/udp port")
-                            })
-                            .into());
-                    }
-                }
-            }
-            _ => {
-                let listener = if want_tcp {
-                    Some(super::bind_tcp(SocketAddr::new(ip, port))?)
-                } else {
-                    None
-                };
-                let bound_port = match &listener {
-                    Some(l) => l.local_addr()?.port(),
-                    None => port,
-                };
-                let udp = if want_udp {
-                    Some(Arc::new(super::bind_udp(SocketAddr::new(ip, bound_port))?))
-                } else {
-                    None
-                };
-                (listener, udp)
-            }
-        };
+        let (listener, udp) = sockets.pair(SocketAddr::new(ip, port), obj)?;
         let bound_port = match (&listener, &udp) {
             (Some(l), _) => l.local_addr()?.port(),
             (None, Some(s)) => s.local_addr()?.port(),
             (None, None) => port,
         };
 
-        let addr_override = obj.get("override_address").and_then(Value::as_str);
-        let port_override = obj
-            .get("override_port")
+        let mapped = obj
+            .get("port_map")
+            .and_then(|targets| targets.get(bound_port.to_string()));
+        let option = |key: &str| mapped.and_then(|m| m.get(key)).or_else(|| obj.get(key));
+        let addr_override = option("override_address").and_then(Value::as_str);
+        let port_override = option("override_port")
             .and_then(Value::as_u64)
             .and_then(|v| u16::try_from(v).ok());
         let r#override = match (addr_override, port_override) {
@@ -146,12 +99,29 @@ impl Direct {
             udp.is_some()
         ));
         Ok(Self {
+            connections: sockets.sessions.connections(),
+            drain: sockets.drain_request(),
             listener,
+            proxy_protocol: obj
+                .get("proxy_protocol")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            hub: udp.as_ref().map(|_| {
+                sockets.udp_state(|| {
+                    StopHub(UdpHub::with_metadata(
+                        router.clone(),
+                        udp_timeout,
+                        DatagramFrame::Raw,
+                        None,
+                        Some(SocketAddr::new(ip, bound_port)),
+                        None,
+                    ))
+                })
+            }),
             udp,
             tag: tag.to_string(),
             router,
             r#override,
-            udp_timeout,
         })
     }
 
@@ -165,18 +135,17 @@ impl Direct {
             .unwrap_or_else(|| Err(io::Error::other("direct inbound: no listener")))
     }
 
-    pub(crate) fn shutdown_socket(&self) -> Option<std::sync::Weak<UdpSocket>> {
-        self.udp.as_ref().map(Arc::downgrade)
-    }
-
     pub async fn serve(self) {
         let Self {
+            connections,
+            drain,
             listener,
+            proxy_protocol,
             udp,
             tag,
             router,
             r#override,
-            udp_timeout,
+            hub,
         } = self;
         let (tcp_tag, tcp_router, tcp_override) =
             (tag.clone(), Arc::clone(&router), r#override.clone());
@@ -185,15 +154,23 @@ impl Direct {
                 std::future::pending::<()>().await;
                 return;
             };
+            let mut connections = connections.lock().await;
             loop {
                 match listener.accept().await {
-                    Ok((stream, peer)) => {
+                    Ok((mut stream, peer)) => {
                         let router = Arc::clone(&tcp_router);
                         let tag = tcp_tag.clone();
                         let r#override = tcp_override.clone();
                         let local = stream.local_addr().ok();
                         let destination = destination_for(&r#override, local);
-                        tokio::spawn(async move {
+                        while connections.try_join_next().is_some() {}
+                        connections.spawn(async move {
+                            let Some(peer) =
+                                super::proxy_protocol::source(&mut stream, peer, proxy_protocol)
+                                    .await
+                            else {
+                                return;
+                            };
                             if let Err(err) =
                                 drive_transparent(stream, peer, destination, &tag, &router).await
                             {
@@ -207,13 +184,14 @@ impl Direct {
                 }
             }
         };
+        let retire = &tokio::sync::Notify::new();
         let udp_loop = async move {
             let Some(sock) = udp else {
                 std::future::pending::<()>().await;
                 return;
             };
-            let hub = UdpHub::new(Arc::clone(&router), udp_timeout, DatagramFrame::Raw);
-            let _stop_hub = StopHub(Arc::clone(&hub));
+            let owner = hub.unwrap();
+            let hub = &owner.0;
             let mut packets = tokio::task::JoinSet::new();
             let listen_addr = match sock.local_addr() {
                 Ok(a) => a,
@@ -222,27 +200,46 @@ impl Direct {
                     return;
                 }
             };
+            let target = destination_for(&r#override, Some(listen_addr));
+            // A direct UDP listener has exactly one destination, even when it is a name.
+            let dest = match &target {
+                Target::Ip(addr) => *addr,
+                Target::Domain(..) => listen_addr,
+            };
             let mut buf = vec![0u8; 64 * 1024];
+            let mut draining = false;
+            let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 let received = tokio::select! {
-                    packet = sock.recv_from(&mut buf) => packet,
+                    biased;
+                    _ = retire.notified(), if !draining => {
+                        draining = true;
+                        cleanup.reset_immediately();
+                        continue;
+                    }
+                    _ = cleanup.tick(), if draining => {
+                        if packets.is_empty() && hub.is_idle() { return; }
+                        continue;
+                    }
                     _ = packets.join_next(), if !packets.is_empty() => continue,
+                    packet = sock.recv_from(&mut buf) => packet,
                 };
                 match received {
                     Ok((n, source)) => {
-                        let dest = destination_for(&r#override, Some(listen_addr));
-                        let Target::Ip(dest) = dest else {
-                            continue;
-                        };
-                        if hub.try_existing(source, dest, &buf[..n]) {
+                        if (draining && !hub.has_active_flow(source, dest))
+                            || hub.try_existing(source, dest, &buf[..n])
+                        {
                             continue;
                         }
-                        let hub = Arc::clone(&hub);
+                        let hub = Arc::clone(hub);
                         let reply = Reply::Socket(Arc::downgrade(&sock));
                         let tag = tag.clone();
+                        let target = target.clone();
                         let payload = buf[..n].to_vec();
                         packets.spawn(async move {
-                            if let Err(err) = hub.handle(reply, source, dest, &payload, &tag).await
+                            if let Err(err) = hub
+                                .handle_routed(reply, source, dest, &payload, &tag, &target)
+                                .await
                             {
                                 logging::debug(format_args!("direct[{tag}] udp {source}: {err}"));
                             }
@@ -254,10 +251,7 @@ impl Direct {
                 }
             }
         };
-        tokio::select! {
-            _ = tcp => {}
-            _ = udp_loop => {}
-        }
+        super::udp::serve_pair(tcp, udp_loop, drain, retire).await;
     }
 }
 
@@ -291,7 +285,7 @@ fn destination_for(r#override: &Override, local: Option<SocketAddr>) -> Target {
     }
 }
 
-fn parse_override_addr(addr: &str, port: u16, at: &str) -> anyhow::Result<Target> {
+pub(super) fn parse_override_addr(addr: &str, port: u16, at: &str) -> anyhow::Result<Target> {
     if let Ok(ip) = addr.parse::<IpAddr>() {
         Ok(Target::Ip(SocketAddr::new(ip, port)))
     } else if addr.is_empty() {

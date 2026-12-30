@@ -5,23 +5,20 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::time::Instant;
 
 use crate::clash_state;
-use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, UdpHub};
+use crate::inbound::udp::{DEFAULT_UDP_TIMEOUT, DatagramFrame, Reply, StopHub, UdpHub};
 use crate::inbound::{
-    ClientConn, Target, clash_meta, network_includes_udp, pump_conn_tracked, require_u16,
-    socks_failure_reply, socks_success_reply,
+    ClientConn, Target, dial_tracked, drive_authenticated, network_includes_udp, pump_conn_tracked,
+    require_u16, socks_failure_reply, socks_success_reply,
 };
 use crate::logging;
-use crate::route::{ConnContext, Decision, Router, hijack_dns};
+use crate::route::{ConnContext, Decision, Router};
 
-/// Which protocols a listener of this shape speaks. `mixed` answers both, the
-/// plain `socks` and `http` inbounds answer one and refuse the other, exactly as
-/// the reference's separate inbounds do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Flavor {
     Mixed,
-    Socks,
     Http,
 }
 
@@ -29,22 +26,37 @@ impl Flavor {
     fn name(self) -> &'static str {
         match self {
             Flavor::Mixed => "mixed",
-            Flavor::Socks => "socks",
             Flavor::Http => "http",
         }
     }
 }
 
-/// mixed inbound: SOCKS4/4a/5 + HTTP CONNECT on one port (and, with a flavor,
-/// the same listener as the plain `socks` or `http` inbound).
+/// HTTP listener, also serving SOCKS4/4a/5 in mixed mode.
 pub struct Mixed {
-    listener: TcpListener,
+    connections: super::Connections,
+    listener: Arc<TcpListener>,
+    proxy_protocol: bool,
     tag: String,
-    users: Vec<(String, String)>,
+    users: Arc<Vec<(String, String)>>,
+    tls: Option<Arc<super::tls::ServerTls>>,
     router: Arc<Router>,
-    /// Shared UDP ASSOCIATE relay hub (`network` allows UDP).
-    udp: Option<Arc<UdpHub>>,
+    udp: bool,
     flavor: Flavor,
+}
+
+pub(super) fn accounts(obj: &serde_json::Map<String, Value>) -> Vec<(String, String)> {
+    obj.get("users")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|u| {
+                    let username = u.get("username")?.as_str()?.to_string();
+                    let password = u.get("password")?.as_str()?.to_string();
+                    Some((username, password))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Mixed {
@@ -53,6 +65,20 @@ impl Mixed {
     }
 
     pub async fn bind_as(obj: &Value, router: Arc<Router>, flavor: Flavor) -> anyhow::Result<Self> {
+        Self::bind_with(obj, router, flavor, &mut Default::default())
+    }
+
+    pub(crate) fn bind_with(
+        obj: &Value,
+        router: Arc<Router>,
+        flavor: Flavor,
+        sockets: &mut super::Sockets,
+    ) -> anyhow::Result<Self> {
+        let tls = if flavor == Flavor::Http {
+            super::tls::ServerTls::from_inbound(obj, "inbound[http]")?
+        } else {
+            None
+        };
         let obj = obj
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("inbound: must be an object"))?;
@@ -69,38 +95,24 @@ impl Mixed {
         let ip: IpAddr = host
             .parse()
             .map_err(|_| anyhow::anyhow!("{at}: invalid listen address {host:?}"))?;
-        let listener = super::bind_tcp(SocketAddr::new(ip, port))?;
-        let users = obj
-            .get("users")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|u| {
-                        let username = u.get("username")?.as_str()?.to_string();
-                        let password = u.get("password")?.as_str()?.to_string();
-                        Some((username, password))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let listener = sockets.tcp(SocketAddr::new(ip, port), obj)?;
+        let users = accounts(obj);
         logging::info(format_args!(
             "inbound {}[{tag}] listening at {ip}:{port}",
             flavor.name()
         ));
-        // an HTTP-only listener has no UDP ASSOCIATE to serve
-        let udp = (flavor != Flavor::Http && network_includes_udp(obj)).then(|| {
-            UdpHub::new(
-                Arc::clone(&router),
-                DEFAULT_UDP_TIMEOUT,
-                DatagramFrame::Socks,
-            )
-        });
         Ok(Self {
+            connections: sockets.sessions.connections(),
             listener,
+            proxy_protocol: obj
+                .get("proxy_protocol")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             tag: tag.to_string(),
-            users,
+            users: Arc::new(users),
+            tls,
             router,
-            udp,
+            udp: network_includes_udp(obj),
             flavor,
         })
     }
@@ -110,20 +122,37 @@ impl Mixed {
     }
 
     pub async fn serve(self) {
+        let mut connections = self.connections.lock().await;
         loop {
             match self.listener.accept().await {
-                Ok((stream, peer)) => {
+                Ok((mut stream, peer)) => {
                     let _ = stream.set_nodelay(true);
                     let router = Arc::clone(&self.router);
-                    let users = self.users.clone();
+                    let users = Arc::clone(&self.users);
+                    let tls = self.tls.clone();
                     let tag = self.tag.clone();
-                    let udp = self.udp.clone();
+                    let udp = self.udp;
                     let flavor = self.flavor;
-                    tokio::spawn(async move {
-                        if let Err(err) =
-                            handle_conn(stream, peer, &tag, &users, &router, udp.as_ref(), flavor)
-                                .await
-                        {
+                    let proxy_protocol = self.proxy_protocol;
+                    while connections.try_join_next().is_some() {}
+                    connections.spawn(async move {
+                        let Some(peer) =
+                            super::proxy_protocol::source(&mut stream, peer, proxy_protocol).await
+                        else {
+                            return;
+                        };
+                        let result = if let Some(tls) = tls {
+                            let local = stream.local_addr().unwrap_or(peer);
+                            async {
+                                let stream = tls.accept_from(stream, Some((peer, local))).await?;
+                                let client = ClientConn::framed(Box::new(stream), local);
+                                http(client, None, peer, &tag, &users, &router).await
+                            }
+                            .await
+                        } else {
+                            handle_conn(stream, peer, &tag, &users, &router, udp, flavor).await
+                        };
+                        if let Err(err) = result {
                             logging::debug(format_args!("mixed[{tag}] {peer}: {err}"));
                         }
                     });
@@ -136,23 +165,38 @@ impl Mixed {
     }
 }
 
+fn http_socks_deadline(tag: &str) -> Instant {
+    let limits = clash_state::policy::limits_for(Some(tag), None);
+    Instant::now() + std::time::Duration::from_secs(limits.handshake.into())
+}
+
 async fn handle_conn(
     mut stream: TcpStream,
     peer: SocketAddr,
     tag: &str,
     users: &[(String, String)],
     router: &Arc<Router>,
-    udp: Option<&Arc<UdpHub>>,
+    udp: bool,
     flavor: Flavor,
 ) -> io::Result<()> {
-    let mut first = [0u8; 1];
-    stream.read_exact(&mut first).await?;
-    match first[0] {
-        0x05 if flavor != Flavor::Http => socks5(stream, peer, tag, users, router, udp).await,
-        0x04 if flavor != Flavor::Http => socks4(stream, peer, tag, users, router).await,
+    let deadline = http_socks_deadline(tag);
+    match super::before(deadline, stream.read_u8()).await? {
+        0x05 if flavor == Flavor::Mixed => {
+            socks5(stream, peer, tag, users, router, udp, deadline).await
+        }
+        0x04 if flavor == Flavor::Mixed => socks4(stream, peer, tag, users, router, deadline).await,
         0x04 | 0x05 => Err(io::Error::other("socks request on an http inbound")),
-        byte if flavor != Flavor::Socks => http(stream, byte, peer, tag, users, router).await,
-        _ => Err(io::Error::other("not a socks request on a socks inbound")),
+        byte => {
+            http(
+                ClientConn::http(stream),
+                Some((byte, deadline)),
+                peer,
+                tag,
+                users,
+                router,
+            )
+            .await
+        }
     }
 }
 
@@ -167,11 +211,12 @@ async fn socks4(
     tag: &str,
     users: &[(String, String)],
     router: &Arc<Router>,
+    deadline: Instant,
 ) -> io::Result<()> {
     const GRANTED: u8 = 90;
     const REJECTED: u8 = 91;
     let mut head = [0u8; 7];
-    stream.read_exact(&mut head).await?;
+    super::before(deadline, stream.read_exact(&mut head)).await?;
     // best effort: the client may be gone already
     async fn reject(stream: &mut TcpStream) {
         let _ = stream.write_all(&[0u8, REJECTED, 0, 0, 0, 0, 0, 0]).await;
@@ -182,9 +227,9 @@ async fn socks4(
     }
     let port = u16::from_be_bytes([head[1], head[2]]);
     let ip = [head[3], head[4], head[5], head[6]];
-    let userid = read_cstring(&mut stream).await?;
+    let userid = super::before(deadline, read_cstring(&mut stream)).await?;
     let domain = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
-        Some(read_cstring(&mut stream).await?)
+        Some(super::before(deadline, read_cstring(&mut stream)).await?)
     } else {
         None
     };
@@ -209,8 +254,10 @@ async fn socks4(
     // no lazy SOCKS5 reply on this connection: the reply is ours to write
     let mut client = ClientConn::http(stream);
     let mut ctx = ConnContext::new(tag, peer, target, "tcp");
+    ctx.local = client.local;
     ctx.auth_user = auth_user;
-    let decision = match router.route(&mut client, &mut ctx).await {
+    let inner = router.inner();
+    let decision = match inner.route_walk(Some(&mut client), &mut ctx).await {
         Ok(decision) => decision,
         Err(err) => {
             let _ = client
@@ -222,25 +269,24 @@ async fn socks4(
     match decision {
         Decision::HijackDns => {
             client.write_all(&granted).await?;
-            hijack_dns(&mut client, &ctx).await
+            super::serve_dns(client, &ctx, router, inner).await
         }
-        Decision::Outbound(idx) => {
-            let dest = ctx.destination.clone();
-            match router.connect_index(idx, &dest).await {
-                Ok(conn) => {
-                    client.write_all(&granted).await?;
-                    logging::info(format_args!("socks[{tag}] {peer} CONNECT {dest}"));
-                    let tracker = clash_state::ConnHandle::open(clash_meta(&ctx, router, idx));
-                    pump_conn_tracked(client, conn, &ctx.sniff_prefix, Some(&tracker)).await
-                }
-                Err(err) => {
-                    let _ = client
-                        .write_all(&[0u8, REJECTED, head[1], head[2], ip[0], ip[1], ip[2], ip[3]])
-                        .await;
-                    Err(err)
-                }
+        Decision::Outbound(idx) => match dial_tracked(router, inner, &ctx, idx).await {
+            Ok((conn, tracker)) => {
+                client.write_all(&granted).await?;
+                logging::info(format_args!(
+                    "socks[{tag}] {peer} CONNECT {}",
+                    ctx.destination
+                ));
+                pump_conn_tracked(client, conn, &ctx.sniff_prefix, Some(&tracker)).await
             }
-        }
+            Err(err) => {
+                let _ = client
+                    .write_all(&[0u8, REJECTED, head[1], head[2], ip[0], ip[1], ip[2], ip[3]])
+                    .await;
+                Err(err)
+            }
+        },
     }
 }
 
@@ -268,14 +314,28 @@ async fn socks5(
     tag: &str,
     users: &[(String, String)],
     router: &Arc<Router>,
-    udp: Option<&Arc<UdpHub>>,
+    udp: bool,
+    deadline: Instant,
 ) -> io::Result<()> {
-    let mut greeting = vec![0x05];
+    let (target, auth_user) =
+        super::before(deadline, socks5_request(&mut stream, users, udp)).await?;
+    let Some(target) = target else {
+        return socks_udp_associate(stream, peer, tag, router, auth_user).await;
+    };
+    let local = stream.local_addr()?;
+    let client = ClientConn::socks(stream, socks_success_reply(local));
+    drive_authenticated(client, peer, target, tag, router, auth_user).await
+}
+
+async fn socks5_request(
+    stream: &mut TcpStream,
+    users: &[(String, String)],
+    udp: bool,
+) -> io::Result<(Option<Target>, Option<String>)> {
     let mut nmethods = [0u8; 1];
     stream.read_exact(&mut nmethods).await?;
     let mut methods = vec![0u8; usize::from(nmethods[0])];
     stream.read_exact(&mut methods).await?;
-    greeting.extend_from_slice(&methods);
 
     let auth_ok = if users.is_empty() {
         methods.contains(&0x00)
@@ -323,15 +383,12 @@ async fn socks5(
         // UDP ASSOCIATE — the requested address is only a client hint; the
         // relay replies from its own socket and reads the real source from
         // each datagram (reference socks inbound `ListenPacket`).
-        consume_socks_addr(&mut stream, head[3]).await?;
-        let hub = match udp {
-            Some(hub) => Arc::clone(hub),
-            None => {
-                stream.write_all(&socks_failure_reply(0x07)).await?;
-                return Err(io::Error::other("udp not enabled in network field"));
-            }
-        };
-        return socks_udp_associate(stream, peer, tag, hub).await;
+        consume_socks_addr(stream, head[3]).await?;
+        if !udp {
+            stream.write_all(&socks_failure_reply(0x07)).await?;
+            return Err(io::Error::other("udp not enabled in network field"));
+        }
+        return Ok((None, auth_user));
     }
     if head[1] != 0x01 {
         stream.write_all(&socks_failure_reply(0x07)).await?;
@@ -372,49 +429,7 @@ async fn socks5(
         }
     };
 
-    let local = stream.local_addr()?;
-    let mut client = ClientConn::socks(stream, socks_success_reply(local));
-    let mut ctx = ConnContext::new(tag, peer, target, "tcp");
-    ctx.auth_user = auth_user;
-
-    let decision = match router.route(&mut client, &mut ctx).await {
-        Ok(decision) => decision,
-        Err(err) => {
-            let _ = client.fail(&err).await;
-            return Err(err);
-        }
-    };
-
-    match decision {
-        Decision::HijackDns => {
-            logging::info(format_args!(
-                "mixed[{tag}] {peer} HIJACK-DNS {}",
-                ctx.destination
-            ));
-            hijack_dns(&mut client, &ctx).await
-        }
-        Decision::Outbound(idx) => {
-            let dest = ctx.destination.clone();
-            match router.connect_index(idx, &dest).await {
-                Ok(conn) => {
-                    // The reference reports handshake success to the client
-                    // connection the moment the upstream is up (route/conn.go,
-                    // `N.ReportConnHandshakeSuccess`), not on the first payload.
-                    // A client that waits for this reply before sending anything --
-                    // curl through SOCKS, every browser -- would otherwise wait for
-                    // a reply that only its own first packet can trigger.
-                    client.established().await?;
-                    logging::info(format_args!("mixed[{tag}] {peer} CONNECT {dest}"));
-                    let tracker = clash_state::ConnHandle::open(clash_meta(&ctx, router, idx));
-                    pump_conn_tracked(client, conn, &ctx.sniff_prefix, Some(&tracker)).await
-                }
-                Err(err) => {
-                    let _ = client.fail(&err).await;
-                    Err(err)
-                }
-            }
-        }
-    }
+    Ok((Some(target), auth_user))
 }
 
 /// Consume a SOCKS5 address (ATYP + addr + port) from the control stream;
@@ -443,14 +458,14 @@ async fn consume_socks_addr(stream: &mut TcpStream, atyp: u8) -> io::Result<()> 
     Ok(())
 }
 
-/// SOCKS5 UDP ASSOCIATE: answer with a relay socket, pump datagrams through
-/// the shared hub, and tear the association down when the control
+/// Each SOCKS5 UDP association owns its flows until the TCP control
 /// connection closes (RFC 1928 §7).
 async fn socks_udp_associate(
     mut stream: TcpStream,
     peer: SocketAddr,
     tag: &str,
-    hub: Arc<UdpHub>,
+    router: &Arc<Router>,
+    auth_user: Option<String>,
 ) -> io::Result<()> {
     let local = stream.local_addr()?;
     let relay = Arc::new(UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?);
@@ -464,99 +479,74 @@ async fn socks_udp_associate(
     stream.write_all(&socks_success_reply(bnd)).await?;
     logging::info(format_args!("mixed[{tag}] UDP ASSOCIATE relay {bnd}"));
 
-    let relay_task = {
-        let relay = Arc::clone(&relay);
-        let hub = Arc::clone(&hub);
-        let tag = tag.to_string();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match relay.recv_from(&mut buf).await {
-                    Ok((n, source)) => match parse_socks_udp_datagram(&buf[..n]).await {
-                        Some((dest, offset)) => {
-                            if hub.try_existing(source, dest, &buf[offset..n]) {
-                                continue;
-                            }
-                            if let Err(err) = hub
-                                .handle(
-                                    Reply::Socket(Arc::downgrade(&relay)),
-                                    source,
-                                    dest,
-                                    &buf[offset..n],
-                                    &tag,
-                                )
-                                .await
-                            {
-                                logging::debug(format_args!(
-                                    "mixed[{tag}] udp relay {source}: {err}"
-                                ));
-                            }
+    let owner = StopHub(UdpHub::with_metadata(
+        Arc::clone(router),
+        DEFAULT_UDP_TIMEOUT,
+        DatagramFrame::Socks,
+        auth_user,
+        Some(local),
+        None,
+    ));
+    let hub = &owner.0;
+    let client_ip = peer.ip().to_canonical();
+    let packets = async {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match relay.recv_from(&mut buf).await {
+                Ok((_, source)) if source.ip().to_canonical() != client_ip => continue,
+                Ok((n, source)) => match parse_socks_udp_datagram(&buf[..n]) {
+                    Some((target, offset)) => {
+                        if let Err(err) = hub
+                            .handle_target(
+                                Reply::Socket(Arc::downgrade(&relay)),
+                                source,
+                                &target,
+                                &buf[offset..n],
+                                tag,
+                            )
+                            .await
+                        {
+                            logging::debug(format_args!("mixed[{tag}] udp relay {source}: {err}"));
                         }
-                        None => logging::debug(format_args!(
-                            "mixed[{tag}] udp relay: invalid datagram ({n}B)"
-                        )),
-                    },
-                    Err(err) => {
-                        logging::debug(format_args!("mixed[{tag}] udp relay recv: {err}"));
-                        return;
                     }
+                    None => logging::debug(format_args!(
+                        "mixed[{tag}] udp relay: invalid datagram ({n}B)"
+                    )),
+                },
+                Err(err) => {
+                    logging::debug(format_args!("mixed[{tag}] udp relay recv: {err}"));
+                    return;
                 }
             }
-        })
-    };
-
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
         }
+    };
+    let control = async {
+        let mut byte = [0u8; 1];
+        while matches!(stream.read(&mut byte).await, Ok(1)) {}
+    };
+    tokio::select! {
+        _ = packets => {}
+        _ = control => {}
     }
-    relay_task.abort();
     Ok(())
 }
 
 /// `[RSV][RSV][FRAG][ATYP][ADDR][PORT][payload]` → (destination, payload
-/// offset). Domain targets resolve through the DNS service.
-async fn parse_socks_udp_datagram(data: &[u8]) -> Option<(SocketAddr, usize)> {
-    if data.len() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
-        return None;
-    }
-    let (ip, offset) = match data[3] {
-        0x01 => {
-            if data.len() < 10 {
+/// offset). Routing selects the resolver.
+fn parse_socks_udp_datagram(data: &[u8]) -> Option<(Target, usize)> {
+    let (target, used) = super::shadowsocks::decode_target(data.strip_prefix(&[0, 0, 0])?).ok()?;
+    let target = match target {
+        Target::Domain(host, port) => {
+            if host.is_empty() || host.contains(char::REPLACEMENT_CHARACTER) {
                 return None;
             }
-            let octets: [u8; 4] = data[4..8].try_into().ok()?;
-            (IpAddr::V4(octets.into()), 8)
+            host.parse()
+                .map(|ip| Target::Ip(SocketAddr::new(ip, port)))
+                .unwrap_or(Target::Domain(host, port))
         }
-        0x04 => {
-            if data.len() < 22 {
-                return None;
-            }
-            let octets: [u8; 16] = data[4..20].try_into().ok()?;
-            (IpAddr::V6(octets.into()), 20)
-        }
-        0x03 => {
-            let len = *data.get(4)? as usize;
-            let end = 5 + len + 2;
-            if data.len() < end {
-                return None;
-            }
-            let host = std::str::from_utf8(&data[5..5 + len]).ok()?;
-            let ip = match host.parse::<IpAddr>() {
-                Ok(ip) => ip,
-                Err(_) => {
-                    let service = crate::dns::current()?;
-                    *service.resolve(host).await.ok()?.first()?
-                }
-            };
-            (ip, end)
-        }
-        _ => return None,
+        ip => ip,
     };
-    let port = u16::from_be_bytes([data[offset], data[offset + 1]]);
-    Some((SocketAddr::new(ip, port), offset + 2))
+    Some((target, used + 3))
 }
 
 /// Hop-by-hop headers removed before forwarding (RFC 9110 §7.6.1 +
@@ -573,50 +563,121 @@ const HOP_BY_HOP: [&str; 9] = [
     "upgrade",
 ];
 
-async fn http(
-    mut stream: TcpStream,
-    first_byte: u8,
+pub(super) async fn http(
+    mut stream: ClientConn,
+    first: Option<(u8, Instant)>,
     peer: SocketAddr,
     tag: &str,
     users: &[(String, String)],
     router: &Arc<Router>,
 ) -> io::Result<()> {
-    let head = read_http_head(&mut stream, first_byte).await?;
-    let head_text = String::from_utf8_lossy(&head).into_owned();
-    let mut lines = head_text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let uri = parts.next().unwrap_or_default().to_string();
-    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
+    let (first_byte, deadline) = match first {
+        Some(first) => first,
+        None => {
+            let deadline = http_socks_deadline(tag);
+            (super::before(deadline, stream.read_u8()).await?, deadline)
+        }
+    };
+    let head = super::before(deadline, read_http_head(&mut stream, first_byte)).await?;
+    let mut head = String::from_utf8_lossy(&head).into_owned();
+    loop {
+        let auth_user = proxy_auth_user(&head, users);
+        if !users.is_empty() && auth_user.is_none() {
+            stream
+                .write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"tachyon\"\r\n\
+                      Content-Length: 0\r\n\r\n",
+                )
+                .await?;
+            return Err(io::Error::other("proxy auth failed"));
+        }
 
-    if !users.is_empty() && !proxy_auth_ok(&head_text, users) {
-        stream
-            .write_all(
-                b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                  Proxy-Authenticate: Basic realm=\"tachyon\"\r\n\
-                  Content-Length: 0\r\n\r\n",
-            )
-            .await?;
-        return Err(io::Error::other("proxy auth failed"));
+        let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+        if parts
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("CONNECT"))
+        {
+            let authority = parts.next().unwrap_or_default();
+            return http_connect(stream, peer, tag, router, authority, auth_user).await;
+        }
+
+        let Some(mut request) = parse_request_line(&head) else {
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Ok(());
+        };
+        let target = to_target(&request.host, request.port);
+        let mut ctx = ConnContext::new(tag, peer, target, "tcp");
+        ctx.protocol = Some("http".to_string());
+        ctx.domain = Some(request.host.clone());
+        ctx.local = stream.local;
+        ctx.auth_user = auth_user;
+        let inner = router.inner();
+        ctx.http_attrs = inner.http_attrs(head.as_bytes());
+        let decision = inner.route_walk::<ClientConn>(None, &mut ctx).await?;
+        let Decision::Outbound(idx) = decision else {
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Err(io::Error::other(
+                "hijack-dns not supported for http forward",
+            ));
+        };
+        // A kick must also stop the Shadowsocks relay behind the HTTP stream.
+        let mut tasks = crate::TaskGuard::default();
+        let (mut conn, tracker) = match dial_tracked(router, inner, &ctx, idx).await {
+            Ok((conn, tracker)) => (conn.into_plain_with(Some(&mut tasks))?, tracker),
+            Err(err) => {
+                logging::debug(format_args!(
+                    "mixed[{tag}] {peer} dial {}: {err}",
+                    ctx.destination
+                ));
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                return Err(err);
+            }
+        };
+        logging::info(format_args!(
+            "mixed[{tag}] {peer} HTTP {} {}{}",
+            request.method, ctx.destination, request.path
+        ));
+        let close = tracker.close_signal();
+        loop {
+            let next = tokio::select! {
+                _ = close.wait() => return Ok(()),
+                _ = tracker.inactive(tracker.limits.idle) => return Ok(()),
+                result = http_forward(&mut stream, &mut conn, &tracker, &request, &head) => result?,
+            };
+            let Some(next) = next else {
+                return Ok(());
+            };
+            head = String::from_utf8_lossy(&next).into_owned();
+            // Re-route when the next request belongs to a different host or account.
+            let Some(parsed) = parse_request_line(&head) else {
+                break;
+            };
+            if ctx.http_attrs.is_some()
+                || parsed.host != request.host
+                || parsed.port != request.port
+                || proxy_auth_user(&head, users) != ctx.auth_user
+            {
+                break;
+            }
+            request = parsed;
+        }
     }
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        return http_connect(stream, peer, tag, router, &uri).await;
-    }
-
-    http_forward(
-        stream, peer, tag, router, &method, &uri, &version, &head_text,
-    )
-    .await
 }
 
 async fn http_connect(
-    mut stream: TcpStream,
+    mut stream: ClientConn,
     peer: SocketAddr,
     tag: &str,
     router: &Arc<Router>,
     authority: &str,
+    auth_user: Option<String>,
 ) -> io::Result<()> {
     let Some((host, port)) = authority.rsplit_once(':') else {
         stream
@@ -636,139 +697,57 @@ async fn http_connect(
         .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
         .await?;
 
-    let mut client = ClientConn::http(stream);
-    let mut ctx = ConnContext::new(tag, peer, target, "tcp");
-
-    let decision = router.route(&mut client, &mut ctx).await?;
-    match decision {
-        Decision::HijackDns => {
-            logging::info(format_args!(
-                "mixed[{tag}] {peer} HIJACK-DNS {}",
-                ctx.destination
-            ));
-            hijack_dns(&mut client, &ctx).await
-        }
-        Decision::Outbound(idx) => {
-            let dest = ctx.destination.clone();
-            let conn = router.connect_index(idx, &dest).await?;
-            logging::info(format_args!("mixed[{tag}] {peer} CONNECT {dest}"));
-            let tracker = clash_state::ConnHandle::open(clash_meta(&ctx, router, idx));
-            pump_conn_tracked(client, conn, &ctx.sniff_prefix, Some(&tracker)).await
-        }
-    }
+    drive_authenticated(stream, peer, target, tag, router, auth_user).await
 }
 
-/// Absolute-URI forward: `forwardDestination` (default port 80), route, rewrite
-/// to origin-form, strip hop-by-hop; keep-alive loop with re-dial on host change.
-#[allow(clippy::too_many_arguments)]
+/// Forward one absolute-form request and read the next header if the connection stays open.
 async fn http_forward(
-    mut stream: TcpStream,
-    peer: SocketAddr,
-    tag: &str,
-    router: &Arc<Router>,
-    method: &str,
-    uri: &str,
-    version: &str,
-    head_text: &str,
-) -> io::Result<()> {
-    let Some((host, port, path)) = parse_forward_uri(uri) else {
-        stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        return Err(io::Error::other(format!("invalid request URI {uri:?}")));
+    stream: &mut ClientConn,
+    conn: &mut crate::inbound::AnyStream,
+    tracker: &clash_state::ConnHandle,
+    request: &ParsedRequest,
+    head: &str,
+) -> io::Result<Option<Vec<u8>>> {
+    // The header was read before we knew which outbound to charge.
+    tracker.add_upload(head.len() as u64);
+    let mut client = super::Counted {
+        inner: stream,
+        tracker,
     };
-    let target = to_target(&host, port);
+    let body = read_exact_body(&mut client, content_length(head)).await?;
+    let keep = request_wants_keep_alive(&request.version, head);
+    let rewritten = rewrite_request(
+        &request.method,
+        &request.path,
+        &request.version,
+        head,
+        &body,
+        keep,
+    );
+    conn.write_all(&rewritten).await?;
 
-    let mut ctx = ConnContext::new(tag, peer, target, "tcp");
-    ctx.protocol = Some("http".to_string());
-    ctx.domain = Some(host);
-
-    let decision = router.route_raw(&mut ctx).await?;
-    let (idx, mut dest) = match decision {
-        Decision::HijackDns => {
-            stream
+    let (resp_head, resp_body_len, resp_chunked) = match read_response_head(conn).await {
+        Ok(v) => v,
+        Err(_) => {
+            client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 .await?;
-            return Err(io::Error::other(
-                "hijack-dns not supported for http forward",
-            ));
+            return Ok(None);
         }
-        Decision::Outbound(idx) => (idx, ctx.destination.clone()),
     };
-
-    let mut conn = dial_plain(router, idx, &dest, &mut stream, tag, peer).await?;
-    logging::info(format_args!(
-        "mixed[{tag}] {peer} HTTP {method} {dest}{path}"
-    ));
-
-    // Owned request state so the keep-alive loop can rebind freely.
-    let mut method = method.to_string();
-    let mut path = path;
-    let mut version = version.to_string();
-    let mut head = head_text.to_string();
-    loop {
-        let body_len = content_length(&head);
-        let body = read_exact_body(&mut stream, body_len).await?;
-        let keep = request_wants_keep_alive(&version, &head);
-        let rewritten = rewrite_request(&method, &path, &version, &head, &body, keep);
-        if conn.write_all(&rewritten).await.is_err() {
-            return Ok(());
-        }
-
-        let (resp_head, resp_body_len, resp_chunked) = match read_response_head(&mut conn).await {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
-                return Ok(());
-            }
-        };
-        stream.write_all(&resp_head).await?;
-
-        if resp_chunked {
-            forward_chunked(&mut conn, &mut stream).await?;
-        } else if let Some(len) = resp_body_len {
-            copy_exact(&mut conn, &mut stream, len).await?;
-        } else {
-            tokio::io::copy(&mut conn, &mut stream).await?;
-            return Ok(());
-        }
-
-        if !keep || !response_keep_alive(&String::from_utf8_lossy(&resp_head)) {
-            return Ok(());
-        }
-
-        // Next request on the same client connection.
-        let next = match read_http_head_any(&mut stream).await {
-            Ok(b) => b,
-            Err(_) => return Ok(()),
-        };
-        let next_text = String::from_utf8_lossy(&next).into_owned();
-        let Some(parsed) = parse_request_line(&next_text) else {
-            stream
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            return Ok(());
-        };
-        let next_target = to_target(&parsed.host, parsed.port);
-        if next_target != dest {
-            drop(conn);
-            let mut nctx = ConnContext::new(tag, peer, next_target, "tcp");
-            nctx.protocol = Some("http".to_string());
-            nctx.domain = Some(parsed.host);
-            let ndec = router.route_raw(&mut nctx).await?;
-            let Decision::Outbound(nidx) = ndec else {
-                return Ok(());
-            };
-            dest = nctx.destination.clone();
-            conn = dial_plain(router, nidx, &dest, &mut stream, tag, peer).await?;
-        }
-        method = parsed.method;
-        path = parsed.path;
-        version = parsed.version;
-        head = next_text;
+    client.write_all(&resp_head).await?;
+    if resp_chunked {
+        forward_chunked(conn, &mut client).await?;
+    } else if let Some(len) = resp_body_len {
+        copy_exact(conn, &mut client, len).await?;
+    } else {
+        tokio::io::copy(conn, &mut client).await?;
+        return Ok(None);
     }
+    if !keep || !response_keep_alive(&String::from_utf8_lossy(&resp_head)) {
+        return Ok(None);
+    }
+    Ok(read_http_head_any(stream).await.ok())
 }
 
 struct ParsedRequest {
@@ -800,35 +779,6 @@ fn to_target(host: &str, port: u16) -> Target {
         Target::Ip(SocketAddr::new(ip, port))
     } else {
         Target::Domain(host.to_string(), port)
-    }
-}
-
-async fn dial_plain(
-    router: &Arc<Router>,
-    idx: usize,
-    dest: &Target,
-    stream: &mut TcpStream,
-    tag: &str,
-    peer: SocketAddr,
-) -> io::Result<crate::inbound::AnyStream> {
-    match router.connect_index(idx, dest).await {
-        Ok(crate::inbound::Conn::Plain(s)) => Ok(s),
-        Ok(crate::inbound::Conn::Desync(s, _)) => Ok(s),
-        Ok(crate::inbound::Conn::Shadowsocks(..)) => {
-            stream
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await?;
-            Err(io::Error::other(
-                "http forward over shadowsocks outbound not supported",
-            ))
-        }
-        Err(err) => {
-            logging::debug(format_args!("mixed[{tag}] {peer} dial {dest}: {err}"));
-            let _ = stream
-                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                .await;
-            Err(err)
-        }
     }
 }
 
@@ -951,7 +901,7 @@ fn rewrite_request(
     out
 }
 
-async fn read_http_head(stream: &mut TcpStream, first_byte: u8) -> io::Result<Vec<u8>> {
+async fn read_http_head(stream: &mut ClientConn, first_byte: u8) -> io::Result<Vec<u8>> {
     let mut head = Vec::with_capacity(256);
     let mut byte = [first_byte];
     loop {
@@ -1089,31 +1039,24 @@ where
     }
 }
 
-fn proxy_auth_ok(head_text: &str, users: &[(String, String)]) -> bool {
-    for line in head_text.lines() {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
-            continue;
-        }
-        let value = value.trim();
-        let Some(b64) = value
-            .strip_prefix("Basic ")
-            .or_else(|| value.strip_prefix("basic "))
-        else {
-            return false;
-        };
-        let Ok(raw) = crate::outbound::shadowsocks::crypto::decode_base64_std(b64.trim()) else {
-            return false;
-        };
-        let Ok(decoded) = String::from_utf8(raw) else {
-            return false;
-        };
-        let Some((u, p)) = decoded.split_once(':') else {
-            return false;
-        };
-        return users.iter().any(|(eu, ep)| eu == u && ep == p);
+fn proxy_auth_user(head_text: &str, users: &[(String, String)]) -> Option<String> {
+    if users.is_empty() {
+        return None;
     }
-    false
+    let value = head_text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("proxy-authorization")
+            .then(|| value.trim())
+    })?;
+    let (scheme, b64) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let raw = crate::outbound::shadowsocks::crypto::decode_base64_std(b64.trim()).ok()?;
+    let (user, password) = std::str::from_utf8(&raw).ok()?.split_once(':')?;
+    users
+        .iter()
+        .find(|(u, p)| u == user && p == password)
+        .map(|(u, _)| u.clone())
 }
