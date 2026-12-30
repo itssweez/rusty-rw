@@ -14,8 +14,9 @@ use anyhow::Context;
 use core_config::validate::Fallbacks;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::handshake_deadline;
 use super::tls::ServerTls;
@@ -527,6 +528,20 @@ impl Listener {
     }
 }
 
+// JoinSet retains completed task allocations until joined. Reap them even
+// when a burst of connections ends and no new client arrives.
+async fn accept_tcp(
+    listener: &TcpListener,
+    connections: &mut JoinSet<()>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    loop {
+        tokio::select! {
+            stream = listener.accept() => return stream,
+            _ = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
 /// A vless server inbound: the request head is
 /// `[version][uuid][addonsLen][addons][command][addr][port]`.
 pub struct Vless {
@@ -620,7 +635,7 @@ impl Vless {
         };
         let mut connections = self.connections.lock().await;
         loop {
-            match listener.accept().await {
+            match accept_tcp(&listener, &mut connections).await {
                 Ok((mut stream, peer)) => {
                     let _ = stream.set_nodelay(true);
                     let users = self.users.subscribe();
@@ -633,7 +648,6 @@ impl Vless {
                         proxy_protocol,
                         decryption,
                     } = self.settings.borrow().clone();
-                    while connections.try_join_next().is_some() {}
                     connections.spawn(async move {
                         let Some(peer) =
                             super::proxy_protocol::source(&mut stream, peer, proxy_protocol).await
@@ -1072,7 +1086,7 @@ impl Trojan {
         };
         let mut connections = self.connections.lock().await;
         loop {
-            match listener.accept().await {
+            match accept_tcp(&listener, &mut connections).await {
                 Ok((mut stream, peer)) => {
                     let _ = stream.set_nodelay(true);
                     let keys = self.keys.subscribe();
@@ -1085,7 +1099,6 @@ impl Trojan {
                         proxy_protocol,
                         ..
                     } = self.settings.borrow().clone();
-                    while connections.try_join_next().is_some() {}
                     connections.spawn(async move {
                         let Some(peer) =
                             super::proxy_protocol::source(&mut stream, peer, proxy_protocol).await
