@@ -1,7 +1,6 @@
-//! UDP over a vless/vmess stream.
+//! UDP over VLESS, VMess and Trojan streams.
 //!
-//! The reference offers three packet encodings and they differ only in how a
-//! datagram is framed on the stream:
+//! VLESS and VMess offer three packet encodings:
 //!
 //! - *length-prefixed* (`packet_encoding: ""`): `[len:u16][data]`. The request
 //!   head carries the destination and the `UDP` command.
@@ -15,16 +14,18 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 
+use super::secure::Vless;
 use crate::inbound::{AnyStream, Target};
 
 pub(crate) const CMD_TCP: u8 = 1;
 pub(crate) const CMD_UDP: u8 = 2;
 pub(crate) const CMD_MUX: u8 = 3;
+pub(crate) const CMD_RVS: u8 = 4;
+pub(crate) const TROJAN_UDP: u8 = 3;
 
 /// `packetaddr.SeqPacketMagicAddress`
 pub(crate) const SEQ_PACKET_MAGIC: &str = "sp.packet-addr.v2fly.arpa";
@@ -37,6 +38,8 @@ pub(crate) const MAX_ADDR_PORT: usize = 19;
 pub(crate) enum PacketEncoding {
     /// `[len:u16][data]`
     LengthPrefixed,
+    /// Trojan UDP ASSOCIATE always includes a SOCKS address and CRLF.
+    Trojan,
     Xudp,
     /// `[address][port][data]`
     PacketAddr,
@@ -58,6 +61,7 @@ impl PacketEncoding {
     pub(crate) fn command(self) -> u8 {
         match self {
             PacketEncoding::LengthPrefixed => CMD_UDP,
+            PacketEncoding::Trojan => TROJAN_UDP,
             _ => CMD_MUX,
         }
     }
@@ -72,6 +76,22 @@ impl PacketEncoding {
             _ => target.clone(),
         }
     }
+}
+
+pub(crate) fn put_trojan_packet(
+    out: &mut Vec<u8>,
+    target: &Target,
+    payload: &[u8],
+) -> io::Result<()> {
+    // Xray's Trojan PacketReader closes the association above 8192 payload bytes.
+    if payload.len() > 8192 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    super::proxy::put_target(out, target)?;
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// `AddressSerializer.WriteAddrPort`: address first, then the port.
@@ -142,16 +162,41 @@ pub(crate) fn take_addr_port(buf: &[u8]) -> io::Result<(Target, &[u8])> {
     Ok((target, &buf[need..]))
 }
 
+/// One ID per logical UDP socket. The all-zero ID disables migration in Xray.
+pub(super) fn xudp_global_id() -> io::Result<[u8; 8]> {
+    let mut id = [0; 8];
+    while id == [0; 8] {
+        super::shadowsocks::crypto::random_bytes(&mut id)?;
+    }
+    Ok(id)
+}
+
 /// Frames outgoing datagrams; the xudp writer remembers that the destination
 /// was already named.
 pub(crate) struct PacketWriter {
     mode: PacketEncoding,
     named: bool,
+    id: u16,
+    global_id: Option<[u8; 8]>,
 }
 
 impl PacketWriter {
     pub(crate) fn new(mode: PacketEncoding) -> Self {
-        Self { mode, named: false }
+        Self {
+            mode,
+            named: false,
+            id: 0,
+            global_id: None,
+        }
+    }
+
+    pub(super) fn xudp(id: u16, global_id: [u8; 8]) -> Self {
+        Self {
+            mode: PacketEncoding::Xudp,
+            named: false,
+            id,
+            global_id: Some(global_id),
+        }
     }
 
     pub(crate) fn frame_into(
@@ -165,6 +210,7 @@ impl PacketWriter {
         }
         out.clear();
         match self.mode {
+            PacketEncoding::Trojan => put_trojan_packet(out, target, payload)?,
             PacketEncoding::LengthPrefixed => {
                 out.reserve(payload.len() + 2);
                 out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
@@ -187,7 +233,7 @@ impl PacketWriter {
                 let meta_len_offset = out.len();
                 out.extend_from_slice(&[0, 0]);
                 let meta_start = out.len();
-                out.extend_from_slice(&[0, 0]); // mux session id
+                out.extend_from_slice(&self.id.to_be_bytes());
                 if self.named {
                     out.extend_from_slice(&[2, 1]); // Keep, opt
                 } else {
@@ -195,6 +241,9 @@ impl PacketWriter {
                     let address_start = out.len();
                     put_addr_port(out, target)?;
                     out[address_start..].rotate_right(2);
+                    if let Some(global_id) = self.global_id {
+                        out.extend_from_slice(&global_id);
+                    }
                     self.named = true;
                 }
                 let meta_len = out.len() - meta_start;
@@ -229,15 +278,20 @@ impl PacketReader {
     pub(crate) async fn read(
         &mut self,
         stream: &mut (impl AsyncRead + Unpin),
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<Option<Vec<u8>>> {
         loop {
             match self.mode {
+                PacketEncoding::Trojan => {
+                    let mut payload = Vec::new();
+                    crate::inbound::proxy::read_trojan_packet(stream, &mut payload).await?;
+                    return Ok(Some(payload));
+                }
                 PacketEncoding::LengthPrefixed => {
                     let mut len = [0u8; 2];
                     stream.read_exact(&mut len).await?;
                     let mut payload = vec![0u8; u16::from_be_bytes(len) as usize];
                     stream.read_exact(&mut payload).await?;
-                    return Ok(payload);
+                    return Ok(Some(payload));
                 }
                 PacketEncoding::PacketAddr => {
                     let mut len = [0u8; 2];
@@ -250,25 +304,37 @@ impl PacketReader {
                     // datagram for a memmove's worth of work
                     let at = body.len() - rest.len();
                     body.drain(..at);
-                    return Ok(body);
+                    return Ok(Some(body));
                 }
                 PacketEncoding::Xudp => {
                     let mut len = [0u8; 2];
                     stream.read_exact(&mut len).await?;
                     let meta_len = u16::from_be_bytes(len) as usize;
-                    if meta_len < 4 {
-                        return Err(io::Error::other("xudp: meta too short"));
+                    if !(4..=512).contains(&meta_len) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "xudp: invalid metadata length",
+                        ));
                     }
-                    let mut meta = vec![0u8; meta_len];
-                    stream.read_exact(&mut meta).await?;
-                    let keep = meta[2] == 2;
+                    let mut meta = [0; 512];
+                    stream.read_exact(&mut meta[..meta_len]).await?;
+                    match meta[2] {
+                        3 => return Ok(None), // Explicit End closes this flow.
+                        2 | 4 => {}
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "xudp: invalid status",
+                            ));
+                        }
+                    }
                     let mut payload = Vec::new();
                     if meta[3] & 1 != 0 {
                         read_xudp_data(stream, &mut payload).await?;
                     }
-                    // a fin (4) or an option-only frame carries no datagram
-                    if keep && !payload.is_empty() {
-                        return Ok(payload);
+                    // A KeepAlive (4) or option-only frame carries no datagram.
+                    if meta[2] == 2 && !payload.is_empty() {
+                        return Ok(Some(payload));
                     }
                 }
             }
@@ -307,57 +373,111 @@ pub(crate) fn spawn_packet_bridge(
     mode: PacketEncoding,
     target: Target,
 ) {
-    spawn_packet_bridge_with_timeout(stream, peer, mode, target, udp_bridge_timeout());
+    spawn_packet_bridge_with_timeout(
+        stream,
+        peer,
+        PacketWriter::new(mode),
+        target,
+        udp_bridge_timeout(),
+        None,
+    );
+}
+
+pub(super) fn spawn_vless_xudp(
+    stream: AnyStream,
+    peer: UdpSocket,
+    target: Target,
+    client: &Vless,
+) -> io::Result<()> {
+    let writer = PacketWriter::xudp(0, xudp_global_id()?);
+    spawn_packet_bridge_with_timeout(
+        stream,
+        peer,
+        writer,
+        target,
+        udp_bridge_timeout(),
+        Some(Box::new(client.clone())),
+    );
+    Ok(())
 }
 
 fn spawn_packet_bridge_with_timeout(
     stream: AnyStream,
     peer: UdpSocket,
-    mode: PacketEncoding,
+    writer: PacketWriter,
     target: Target,
     timeout: std::time::Duration,
+    reconnect: Option<Box<Vless>>,
 ) {
     let (activity, idle) = tokio::sync::watch::channel(tokio::time::Instant::now());
-    let sent = activity.clone();
-    let (mut reader, mut writer) = tokio::io::split(stream);
-    let out_socket = Arc::new(peer);
-    let in_socket = Arc::clone(&out_socket);
-    let mut out = PacketWriter::new(mode);
-    let upstream = async move {
-        let mut buf = vec![0u8; MAX_DATAGRAM];
-        let mut framed = Vec::with_capacity(MAX_DATAGRAM + MAX_ADDR_PORT + 16);
-        loop {
-            let Ok(n) = in_socket.recv(&mut buf).await else {
-                break;
-            };
-            sent.send_replace(tokio::time::Instant::now());
-            if out.frame_into(&target, &buf[..n], &mut framed).is_err() {
-                break;
-            }
-            if writer.write_all(&framed).await.is_err() {
-                break;
-            }
-        }
-    };
-    let mut input = PacketReader::new(mode);
-    let downstream = async move {
-        loop {
-            let Ok(packet) = input.read(&mut reader).await else {
-                break;
-            };
-            activity.send_replace(tokio::time::Instant::now());
-            if out_socket.send(&packet).await.is_err() {
-                break;
-            }
-        }
-    };
     tokio::spawn(async move {
         tokio::select! {
-            _ = downstream => {},
-            _ = upstream => {},
+            _ = relay_packets(stream, peer, writer, target, reconnect, activity) => {}
             _ = wait_bridge_idle(idle, timeout) => {}
         }
     });
+}
+
+async fn relay_packets(
+    mut stream: AnyStream,
+    peer: UdpSocket,
+    mut out: PacketWriter,
+    target: Target,
+    reconnect: Option<Box<Vless>>,
+    activity: tokio::sync::watch::Sender<tokio::time::Instant>,
+) -> io::Result<()> {
+    let mut input = PacketReader::new(out.mode);
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut framed = Vec::with_capacity(MAX_DATAGRAM + MAX_ADDR_PORT + 16);
+    loop {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let upstream = async {
+            loop {
+                let n = peer.recv(&mut buf).await?;
+                activity.send_replace(tokio::time::Instant::now());
+                if let Err(err) = out.frame_into(&target, &buf[..n], &mut framed) {
+                    if out.mode == PacketEncoding::Trojan
+                        && err.kind() == io::ErrorKind::InvalidInput
+                    {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if writer.write_all(&framed).await.is_err() {
+                    return Ok::<_, io::Error>(());
+                }
+            }
+        };
+        let downstream = async {
+            loop {
+                let packet = match input.read(&mut reader).await {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => return Ok(false),
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => return Err(err),
+                    Err(_) => return Ok(true),
+                };
+                activity.send_replace(tokio::time::Instant::now());
+                peer.send(&packet).await?;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = downstream => if !result? { return Ok(()) },
+            result = upstream => result?,
+        }
+        let Some(client) = &reconnect else {
+            return Ok(());
+        };
+        drop((reader, writer));
+        // Redial once, only on the next local datagram. A failed write may
+        // already have reached the remote, so never replay the old packet.
+        let n = peer.recv(&mut buf).await?;
+        activity.send_replace(tokio::time::Instant::now());
+        stream = client.dial(CMD_MUX, &target).await?;
+        out.named = false;
+        out.frame_into(&target, &buf[..n], &mut framed)?;
+        stream.write_all(&framed).await?;
+    }
 }
 
 /// Either direction keeps a UDP tunnel alive; an abandoned local socket cannot
