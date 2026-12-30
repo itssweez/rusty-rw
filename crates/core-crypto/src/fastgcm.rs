@@ -292,8 +292,8 @@ mod v8 {
             const _: () = assert!(mem::align_of::<uint8x16_t>() >= mem::align_of::<u32>());
             let mut rk = [vdupq_n_u8(0); 15];
             let columns = core::slice::from_raw_parts_mut(rk.as_mut_ptr() as *mut u32, 60);
-            for (i, chunk) in key.chunks_exact(4).enumerate() {
-                columns[i] = u32::from_ne_bytes(chunk.try_into().unwrap());
+            for (i, &chunk) in key.as_chunks::<4>().0.iter().enumerate() {
+                columns[i] = u32::from_ne_bytes(chunk);
             }
             for i in nk..nwords {
                 let mut word = columns[i - 1];
@@ -326,9 +326,9 @@ mod v8 {
             // AESE folds its round key in first, so there is no separate
             // initial add-round-key; every middle round is AESE+AESMC and the
             // last round is AESE plus a final XOR.
-            for r in 0..NR - 1 {
+            for &key in &rk[..NR - 1] {
                 for blk in b.iter_mut() {
-                    *blk = vaesmcq_u8(vaeseq_u8(*blk, rk[r]));
+                    *blk = vaesmcq_u8(vaeseq_u8(*blk, key));
                 }
             }
             for blk in b.iter_mut() {

@@ -74,14 +74,6 @@ pub fn read(data: &[u8]) -> Result<Vec<Value>, String> {
     Ok(rules)
 }
 
-/// Read an SRS container and report the version it was written with.
-pub fn read_with_version(data: &[u8]) -> Result<(u8, Vec<Value>), String> {
-    if data.len() < 4 || data[..3] != MAGIC {
-        return Err("invalid sing-box rule-set file".to_string());
-    }
-    Ok((data[3], read(data)?))
-}
-
 fn read_rule(reader: &mut Reader<'_>, version: u8, depth: usize) -> Result<Value, String> {
     if depth > MAX_LOGICAL_DEPTH {
         return Err("logical rule nested too deep".to_string());
@@ -274,38 +266,6 @@ fn network_type_name(value: u8) -> &'static str {
 }
 
 // ------------------------------------------------------------------ writing
-
-/// `downgradeRuleSetVersion`: the reference compiler lowers the container
-/// version to the oldest one that still carries every rule item.
-pub fn downgrade_version(value: &Value, version: u8) -> u8 {
-    let rules: Vec<Value> = value
-        .get("rules")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let has = |field: &str| {
-        rules.iter().any(|rule| {
-            rule.get(field)
-                .is_some_and(|value| !listable(Some(value)).unwrap_or_default().is_empty())
-                || rule.get(field) == Some(&Value::Bool(true))
-        })
-    };
-    let mut version = version;
-    if version == 5 && !has("package_name_regex") {
-        version = 4;
-    }
-    if version == 4 && !has("network_interface_address") && !has("default_interface_address") {
-        version = 3;
-    }
-    if version == 3
-        && !has("network_type")
-        && !has("network_is_expensive")
-        && !has("network_is_constrained")
-    {
-        version = 2;
-    }
-    version
-}
 
 /// Compile a source rule-set (`{version, rules}` or `{rules}`) into an SRS
 /// container.

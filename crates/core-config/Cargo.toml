@@ -1,21 +1,14 @@
 [package]
 name = "core-config"
-description = "sing-box schema-compatible configuration model"
+description = "Shared profile parsers and validation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-[features]
-default = ["full"]
-full = ["brotli", "regex"]
-
 [dependencies]
 base64.workspace = true
-brotli = { workspace = true, optional = true }
 flate2.workspace = true
-# the reference compiles every `*_regex` matcher while it parses a rule
-regex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
