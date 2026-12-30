@@ -142,9 +142,13 @@ pub(super) async fn dispatch(
         }
         "/node/xray/stop" => json!({"isStopped":control.stop().await.is_ok()}),
         "/node/stats/get-system-stats" => {
-            let Ok(stats) = spawn_blocking(move || {
+            // The panel retries start on A010, but only marks the node offline on null xrayInfo.
+            if !ready {
+                return failure_message(path, "A010", "Failed to get system stats");
+            }
+            let Ok(stats) = spawn_blocking(|| {
                 json!({
-                    "xrayInfo": ready.then(network::xray_info),
+                    "xrayInfo": network::xray_info(),
                     "system": network::system(false),
                     "plugins": {"torrentBlocker":{"reportsCount":reports::count()}}
                 })
