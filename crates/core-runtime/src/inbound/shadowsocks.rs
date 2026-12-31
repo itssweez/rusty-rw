@@ -11,7 +11,7 @@
 pub(crate) mod udp2022;
 
 use super::proxy::UserTable;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -411,6 +411,13 @@ async fn serve_udp(
     tag: String,
     retire: &tokio::sync::Notify,
 ) {
+    struct Pending {
+        id: [u8; 16],
+        flow: (SocketAddr, SocketAddr),
+        route: std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
+    }
+
+    let mut pending = VecDeque::<Pending>::new();
     let mut draining = false;
     let mut cleanup = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut buf = vec![0u8; 65535];
@@ -430,25 +437,36 @@ async fn serve_udp(
                 let table = users.borrow_and_update();
                 peers.clear();
                 hubs.retain(|id, (user, _)| table.users.get(id) == Some(user));
+                pending.retain(|p| hubs.contains_key(&p.id));
                 continue;
             }
             _ = retire.notified(), if !draining => {
                 draining = true;
+                pending.retain(|p| {
+                    let (_, hub) = &hubs[&p.id];
+                    hub.0.has_active_flow(p.flow.0, p.flow.1)
+                });
                 cleanup.reset_immediately();
                 continue;
             }
             _ = cleanup.tick(), if draining || !hubs.is_empty() => {
+                hubs.retain(|id, (_, hub)| {
+                    let idle = if draining { hub.0.is_idle() } else { hub.0.mux_finished() };
+                    !idle || pending.iter().any(|p| p.id == *id)
+                });
                 if draining {
-                    hubs.retain(|_, (_, hub)| !hub.0.is_idle());
                     if hubs.is_empty() { return; }
                 } else {
-                    // Release each idle user's sweep task, keeping pending sniffs.
-                    hubs.retain(|_, (_, hub)| !hub.0.mux_finished());
                     cleanup.reset_after(super::udp::SWEEP_INTERVAL);
                 }
                 continue;
             }
-            received = sock.recv_from(&mut buf) => received,
+            _ = async { pending.front_mut().unwrap().route.as_mut().await }, if !pending.is_empty() => {
+                pending.pop_front();
+                continue;
+            }
+            // At most one backlog per listener (under 4 MiB of payloads).
+            received = sock.recv_from(&mut buf), if pending.len() < super::udp::UDP_BACKLOG_MAX => received,
         };
         let (n, peer) = match datagram {
             Ok(res) => res,
@@ -481,12 +499,7 @@ async fn serve_udp(
             continue;
         }
         peers.put(peer, id);
-        let reply = Reply::Shadowsocks {
-            socket: Arc::downgrade(&sock),
-            method,
-            master_key: Arc::clone(&user.key),
-        };
-        let (_, hub) = hubs.entry(id).or_insert_with(|| {
+        let (account, hub) = hubs.entry(id).or_insert_with(|| {
             let hub = UdpHub::with_metadata(
                 router.clone(),
                 timeout,
@@ -503,10 +516,33 @@ async fn serve_udp(
         if draining && !hub.0.has_active_flow(peer, key.addr) {
             continue;
         }
-        let _ = hub
-            .0
-            .handle_routed(reply, peer, key.addr, payload, &tag, &destination)
-            .await;
+        // A pending dial can already have published its socket. Only other
+        // flows may bypass it while the first datagrams are still being sent.
+        let flow = (peer, key.addr);
+        if !pending.iter().any(|p| p.id == id && p.flow == flow)
+            && hub.0.try_existing(peer, key.addr, payload)
+        {
+            continue;
+        }
+        let reply = Reply::Shadowsocks {
+            socket: Arc::downgrade(&sock),
+            method,
+            master_key: Arc::clone(&account.key),
+        };
+        let hub = hub.0.clone();
+        let tag = tag.clone();
+        let payload = payload.to_vec();
+        pending.push_back(Pending {
+            id,
+            flow,
+            route: Box::pin(async move {
+                let result = hub
+                    .handle_routed(reply, peer, key.addr, &payload, &tag, &destination)
+                    .await;
+                drop(key);
+                result
+            }),
+        });
     }
 }
 

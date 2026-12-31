@@ -83,7 +83,7 @@ type FlowKey = (SocketAddr, SocketAddr);
 /// Now one writer task drains a bounded backlog and the newest packet is
 /// dropped at the cap -- a UDP proxy loses datagrams under pressure anyway,
 /// the difference is only whether it also loses its budget.
-const UDP_BACKLOG_MAX: usize = 64;
+pub(super) const UDP_BACKLOG_MAX: usize = 64;
 
 /// A stream of denied destinations must not grow the session table unboundedly.
 /// Above this threshold discard the datagram without caching its decision.
