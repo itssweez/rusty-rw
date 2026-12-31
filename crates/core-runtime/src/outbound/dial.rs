@@ -24,8 +24,8 @@
 //!   else, which is what Go's `SetMultipathTCP` does there.
 //! * `domain_strategy` picks the resolve strategy for this outbound's server
 //!   address and, with it, the family that gets the first attempt;
-//!   `fallback_delay` is how long that first attempt gets before the other
-//!   family starts (RFC 6555 fast fallback, sing's `DialParallel`).
+//!   `fallback_delay` starts the other family, or the second address when
+//!   only one family is available, if the first attempt is still pending.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -148,8 +148,8 @@ pub struct DialOptions {
     /// strategy for resolving this outbound's server address, which also says
     /// which address family is tried first.
     pub domain_strategy: Option<crate::dns::Strategy>,
-    /// `fallback_delay`: how long the first address gets before the other
-    /// family starts (RFC 6555).
+    /// Delay before racing the other family or a second same-family address.
+    /// A fast refusal can advance to the next address immediately.
     pub fallback_delay: Option<Duration>,
     /// Detour outbound tag to route or dial through.
     pub detour: Option<String>,
@@ -801,23 +801,25 @@ pub(super) async fn connect_tcp_resolved(
     addrs: Vec<SocketAddr>,
     options: &DialOptions,
 ) -> io::Result<TcpStream> {
-    let prefer_ipv6 = options.domain_strategy == Some(crate::dns::Strategy::PreferIPv6);
-    let parallel = options.parallel;
-    let fallback_delay = options.fallback_delay();
-    let dial_options = options.clone();
-    let one = move |addr| {
-        let options = dial_options.clone();
-        async move { connect_one(addr, &options).await }
-    };
+    if let [addr] = addrs.as_slice() {
+        return connect_one(*addr, options).await;
+    }
     if addrs.len() > 1
         && options.domain_strategy.is_some()
         && options.detour.is_none()
         && let Some(happy) = options.happy_eyeballs
     {
-        return happy.race(&addrs, one).await;
+        return happy
+            .race(&addrs, |addr| {
+                let options = options.clone();
+                async move { connect_one(addr, &options).await }
+            })
+            .await;
     }
-    if parallel {
-        return dial_fast_fallback(&addrs, prefer_ipv6, fallback_delay, one).await;
+    let one = |addr| connect_one(addr, options);
+    if options.parallel {
+        let prefer_ipv6 = options.domain_strategy == Some(crate::dns::Strategy::PreferIPv6);
+        return dial_fast_fallback(&addrs, prefer_ipv6, options.fallback_delay(), one).await;
     }
     dial_serial(addrs, one).await
 }
@@ -916,13 +918,13 @@ pub async fn resolve_with(
 }
 
 /// One address at a time, in order, until one connects (sing's `DialSerial`).
-/// The list is owned because a racer holds it inside a spawned task, and a
-/// borrow of the caller's slice would not be `Send`.
-async fn dial_serial<F, Fut, T>(addrs: Vec<SocketAddr>, mut dial: F) -> io::Result<T>
+async fn dial_serial<F, Fut, T>(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    dial: F,
+) -> io::Result<T>
 where
-    F: FnMut(SocketAddr) -> Fut + Send + 'static,
-    Fut: Future<Output = io::Result<T>> + Send,
-    T: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<T>>,
 {
     let mut last = None;
     for addr in addrs {
@@ -934,110 +936,51 @@ where
     Err(last.unwrap_or_else(|| io::Error::other("no address to dial")))
 }
 
-/// RFC 6555 fast fallback over the two address families, which is sing's
-/// `DialParallel`: the preferred family gets a head start of `fallback_delay`,
-/// the other one starts after it, a first failure brings it forward at once,
-/// and the first connection to come up is the one that wins. When both families
-/// fail, the error the caller hears is the preferred family's, as it is there.
-///
-/// The dialer is a parameter so the race can be tested without a network that
-/// answers half the time.
-pub(crate) async fn dial_fast_fallback<F, Fut, T>(
+/// Race at most two connections. Dropping this future closes both pending
+/// sockets, including when a revoke or a handshake timeout cancels the caller.
+async fn dial_fast_fallback<F, Fut, T>(
     addrs: &[SocketAddr],
     prefer_ipv6: bool,
     fallback_delay: Duration,
     dial: F,
 ) -> io::Result<T>
 where
-    // one dialer per racer: Go hands the same Dialer to both, and it is safe to
-    // call from several goroutines, which a clone is the Rust spelling of
-    F: Fn(SocketAddr) -> Fut + Clone + Send + Sync + 'static,
-    Fut: Future<Output = io::Result<T>> + Send,
-    T: Send + 'static,
+    F: Fn(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<T>>,
 {
-    let (primaries, fallbacks): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs
-        .iter()
-        .cloned()
-        .partition(|addr| addr.is_ipv6() == prefer_ipv6);
-    // one family only: nothing to race, and that is the reference's own check
-    if primaries.is_empty() || fallbacks.is_empty() {
-        return dial_serial(addrs.to_vec(), dial).await;
-    }
-    let mut fallbacks = Some(fallbacks);
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(bool, io::Result<T>)>(2);
-    // `tx` is borrowed for the whole race, which also keeps the channel open:
-    // every racer reports before the loop can run out of results
-    let start = |addrs: Option<Vec<SocketAddr>>,
-                 primary: bool,
-                 racers: &mut Vec<tokio::task::JoinHandle<()>>| {
-        let Some(addrs) = addrs else {
-            return;
-        };
-        let tx = tx.clone();
-        let dial = dial.clone();
-        racers.push(tokio::spawn(async move {
-            let result = dial_serial(addrs, dial).await;
-            let _ = tx.send((primary, result)).await;
-        }));
-    };
-
-    let mut racers = Vec::new();
-    start(Some(primaries), true, &mut racers);
-    let mut primary: Option<io::Result<T>> = None;
-    let mut fallback: Option<io::Result<T>> = None;
-    let wait = tokio::time::sleep(fallback_delay);
-    tokio::pin!(wait);
-    let mut fallback_started = false;
-    loop {
-        tokio::select! {
-            _ = &mut wait, if !fallback_started => {
-                fallback_started = true;
-                start(fallbacks.take(), false, &mut racers);
-            }
-            result = rx.recv() => {
-                let Some((is_primary, result)) = result else {
-                    break;
-                };
-                if result.is_ok() {
-                    for racer in racers {
-                        racer.abort();
-                    }
-                    return result;
-                }
-                if is_primary {
-                    primary = Some(result);
-                    // the head start is over: bring the other family forward
-                    if !fallback_started {
-                        fallback_started = true;
-                        start(fallbacks.take(), false, &mut racers);
-                    }
+    let dual = addrs.iter().any(SocketAddr::is_ipv4) && addrs.iter().any(SocketAddr::is_ipv6);
+    // Without a second family, give the next address a chance before connect timeout.
+    let group = |first| {
+        addrs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(move |(i, addr)| {
+                let primary = if dual {
+                    addr.is_ipv6() == prefer_ipv6
                 } else {
-                    fallback = Some(result);
-                }
-                // both are failures and both have reported: the preferred
-                // family's error is what the caller hears
-                if primary.is_some() && fallback.is_some() {
-                    for racer in racers {
-                        racer.abort();
-                    }
-                    // `take` only here: taking inside the `if let` pattern would
-                    // drop the result whenever the other side has not reported,
-                    // and the race would then wait for a result that was thrown
-                    // away
-                    return match primary.take() {
-                        Some(result) => result,
-                        None => Err(io::Error::other("dial race: no primary result")),
-                    };
-                }
-            }
-        }
-    }
-    match primary.or(fallback) {
-        // unreachable: a success has already returned above
-        Some(Ok(_)) => Err(io::Error::other("dial race reported no error")),
-        Some(Err(err)) => Err(err),
-        None => Err(io::Error::other("no address to dial")),
+                    i == 0
+                };
+                (primary == first).then_some(addr)
+            })
+    };
+    let first = dial_serial(group(true), &dial);
+    let next = dial_serial(group(false), &dial);
+    tokio::pin!(first, next);
+    // Keep the preferred family's error, or the last address's for one family.
+    let result = match tokio::time::timeout(fallback_delay, &mut first).await {
+        Ok(result) => result,
+        Err(_) => tokio::select! {
+            result = &mut first => result,
+            result = &mut next => return match result {
+                Ok(stream) => Ok(stream),
+                Err(err) => first.await.map_err(|other| if dual { other } else { err }),
+            },
+        },
+    };
+    match result {
+        Ok(stream) => Ok(stream),
+        Err(err) => next.await.map_err(|other| if dual { err } else { other }),
     }
 }
 
