@@ -544,8 +544,30 @@ impl ServerTls {
 
     pub(super) async fn accept_from<S>(
         &self,
+        stream: S,
+        addresses: Option<(SocketAddr, SocketAddr)>,
+    ) -> io::Result<TlsStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        self.accept_inner(stream, addresses, false).await
+    }
+
+    pub(super) async fn accept_tcp(
+        &self,
+        stream: tokio::net::TcpStream,
+        addresses: (SocketAddr, SocketAddr),
+    ) -> io::Result<TlsStream<tokio::net::TcpStream>> {
+        // TCP_NODELAY would otherwise send the six-byte CCS on its own.
+        self.accept_inner(stream, Some(addresses), self.reality.is_some())
+            .await
+    }
+
+    async fn accept_inner<S>(
+        &self,
         mut stream: S,
         addresses: Option<(SocketAddr, SocketAddr)>,
+        batch: bool,
     ) -> io::Result<TlsStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -576,7 +598,8 @@ impl ServerTls {
                 .as_ref()
                 .map(|c| c.clone() as Arc<dyn CertificateResolver>),
         )?;
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake.run(&mut stream)).await {
+        let run = handshake.run_with_batching(&mut stream, batch);
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, run).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 if let (Some(target), Some(hello)) =

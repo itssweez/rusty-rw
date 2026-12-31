@@ -179,8 +179,24 @@ impl Handshake {
     /// The whole handshake: read the hello, answer it, take the client's
     /// Finished, and leave the application keys ready.
     pub async fn run(&mut self, stream: &mut (dyn Stream + '_)) -> std::io::Result<()> {
-        self.read_hello(stream).await?;
-        self.write_flight(stream).await?;
+        self.run_with_batching(stream, false).await
+    }
+
+    /// Only batch on transports that do not use write boundaries for framing.
+    pub async fn run_with_batching(
+        &mut self,
+        stream: &mut (dyn Stream + '_),
+        batch: bool,
+    ) -> std::io::Result<()> {
+        let prefix = if batch {
+            let [mut hello, ccs] = self.hello_records(stream).await?;
+            hello.extend_from_slice(&ccs);
+            hello
+        } else {
+            self.read_hello(stream).await?;
+            Vec::new()
+        };
+        self.write_flight(stream, prefix).await?;
         self.read_client_finished(stream).await
     }
 
@@ -202,6 +218,16 @@ impl Handshake {
 
     /// The ClientHello: its suites, its key share, its session id, its ALPN.
     pub async fn read_hello(&mut self, stream: &mut (dyn Stream + '_)) -> std::io::Result<()> {
+        for record in self.hello_records(stream).await? {
+            stream.write_all(&record).await?;
+        }
+        stream.flush().await
+    }
+
+    async fn hello_records(
+        &mut self,
+        stream: &mut (dyn Stream + '_),
+    ) -> std::io::Result<[Vec<u8>; 2]> {
         let mut raw = read_record(stream, true).await?;
         let joined = join_client_hello(stream, &mut raw).await?;
         let hello = match self.prepare_hello(joined.as_deref().unwrap_or(&raw)) {
@@ -213,21 +239,10 @@ impl Handshake {
                 return Err(error);
             }
         };
-        stream
-            .write_all(&record::plaintext_record(
-                ContentType::Handshake,
-                &hello,
-                record::VERSION_1_3,
-            )?)
-            .await?;
-        stream
-            .write_all(&record::plaintext_record(
-                ContentType::ChangeCipherSpec,
-                &[0x01],
-                record::VERSION_1_3,
-            )?)
-            .await?;
-        stream.flush().await
+        Ok([
+            record::plaintext_record(ContentType::Handshake, &hello, record::VERSION_1_3)?,
+            record::plaintext_record(ContentType::ChangeCipherSpec, &[0x01], record::VERSION_1_3)?,
+        ])
     }
 
     fn prepare_hello(&mut self, raw: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -440,7 +455,11 @@ impl Handshake {
 
     /// EncryptedExtensions, Certificate, CertificateVerify, Finished, sealed
     /// under the server's handshake keys.
-    async fn write_flight(&mut self, stream: &mut (dyn Stream + '_)) -> std::io::Result<()> {
+    async fn write_flight(
+        &mut self,
+        stream: &mut (dyn Stream + '_),
+        mut wire: Vec<u8>,
+    ) -> std::io::Result<()> {
         // EncryptedExtensions: the ALPN we picked, if we picked one
         let mut extensions = Vec::new();
         if let Some(alpn) = self.alpn.clone() {
@@ -548,13 +567,12 @@ impl Handshake {
         push_message(&mut flight, messages::HANDSHAKE_FINISHED, &finished);
 
         let sealer = self.sealer.as_mut().expect("handshake keys are set");
-        let mut offset = 0;
-        while offset < flight.len() {
-            let end = (offset + record::MAX_FRAGMENT).min(flight.len());
-            let sealed = sealer.seal(ContentType::Handshake, &flight[offset..end])?;
-            stream.write_all(&sealed).await?;
-            offset = end;
+        for chunk in flight.chunks(record::MAX_FRAGMENT) {
+            sealer.seal_into(ContentType::Handshake, chunk, &mut wire)?;
+            stream.write_all(&wire).await?;
+            wire.clear();
         }
+        drop(wire);
         stream.flush().await?;
 
         // both directions are ready; the read side keeps the handshake keys until the
