@@ -15,7 +15,9 @@ use crate::route::ConnContext;
 
 pub(crate) mod journal;
 pub(crate) mod policy;
-pub use journal::{Group, commit, import_traffic, open_traffic, snapshot};
+pub use journal::{
+    Group, commit, import_traffic, open_traffic, persist_traffic, recover_traffic, snapshot,
+};
 use policy::{Disabled, Policy};
 
 /// Routing metadata for one relayed connection.

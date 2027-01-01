@@ -12,8 +12,10 @@ use std::num::Wrapping;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 const PAGE: usize = 1024 * 1024;
 const PENDING: u64 = 1 << 63;
@@ -75,8 +77,13 @@ pub fn import_traffic(root: &Path, input: impl io::Read) -> Result<()> {
                 };
                 let mut rows = log.rows(&key);
                 if !rows.contains_key(&key) {
-                    let row = log.storage.as_ref().unwrap().allocator().allocate(&key)?;
-                    rows.insert(key.clone(), Arc::new(row));
+                    let row = log
+                        .storage
+                        .as_ref()
+                        .unwrap()
+                        .allocator()
+                        .allocate(&key, None)?;
+                    rows.insert(key.clone(), row);
                 }
                 let record = rows[&key].data();
                 for (dir, count) in [bytes.uplink, bytes.downlink].into_iter().enumerate() {
@@ -97,6 +104,30 @@ pub fn open_traffic(path: &Path) -> Result<()> {
         "unresolved legacy traffic batch, migrate with its LMDB"
     );
     install(log)
+}
+
+// Sleep until the first allocation failure. Retry at most once per second,
+// even if the core is stopped and no panel is polling.
+pub async fn recover_traffic() {
+    let Some(storage) = &log().storage else {
+        return;
+    };
+    loop {
+        storage.retry.notified().await;
+        while storage.pending.load(Acquire) != 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // The initial allocation failure was already logged.
+            if let Err(e) = tokio::task::spawn_blocking(|| log().persist()).await {
+                eprintln!("traffic journal recovery task failed: {e}");
+            }
+        }
+    }
+}
+
+pub fn persist_traffic() {
+    if let Err(e) = log().persist() {
+        eprintln!("traffic journal still unavailable at shutdown, unread counters at risk: {e}");
+    }
 }
 
 fn install(log: Log) -> Result<()> {
@@ -193,12 +224,20 @@ impl Writer {
     pub(crate) fn add(&self, down: bool, bytes: u64) {
         let dir = usize::from(down);
         let mask = (self.mask.load(Relaxed) >> (dir * 4)) & 7;
-        self.row.data().raw[dir][usize::from(mask)].fetch_add(bytes, Relaxed);
+        let add = |record: &Record| {
+            record.raw[dir][usize::from(mask)].fetch_add(bytes, Relaxed);
+        };
+        if let Row::Volatile(temp) = &*self.row {
+            let next = temp.next.lock().unwrap();
+            add(next.as_deref().map_or(&temp.record, Row::data));
+        } else {
+            add(self.row.data());
+        }
     }
 }
 
 // One increment records the exact policy at the time of transfer, even if a
-// new policy is applied before the next poll. No locks or syscalls per packet.
+// new policy is applied before the next poll. Mapped writers never take a lock.
 #[repr(C)]
 #[derive(Default)]
 struct Record {
@@ -211,6 +250,13 @@ struct Record {
 }
 
 impl Record {
+    fn counters(&self) -> impl Iterator<Item = &AtomicU64> {
+        self.raw
+            .iter()
+            .flatten()
+            .chain(self.bank.iter().flatten().flatten())
+    }
+
     fn totals(&self, dir: usize) -> [u64; 4] {
         // Sample each mask once. Bits 1, 2 and 4 exclude user, inbound and
         // outbound respectively. Keep the sums branchless even under -Oz.
@@ -292,15 +338,18 @@ struct Space {
 }
 
 impl Space {
-    fn init(&self, key: &[u8]) {
+    fn init(&self, key: &[u8], source: Option<&Record>) {
         let record = self.page.record(self.offset);
-        for n in record
-            .raw
-            .iter()
-            .flatten()
-            .chain(record.bank.iter().flatten().flatten())
-        {
-            n.store(0, Relaxed);
+        if let Some(source) = source {
+            // A reset may still be awaiting HTTP flush. Publish both banks
+            // and raw bytes together, before making the key visible on restart.
+            for (dst, src) in record.counters().zip(source.counters()) {
+                dst.store(src.load(Relaxed), Relaxed);
+            }
+        } else {
+            for n in record.counters() {
+                n.store(0, Relaxed);
+            }
         }
         assert!(size_of::<Record>() + key.len() <= self.size);
         // SAFETY: Log has exclusive access to this free range, no writer
@@ -318,18 +367,28 @@ impl Space {
     }
 }
 
+#[derive(Default)]
+struct Temporary {
+    record: Record,
+    // Existing writers keep the mapped row alive until their last update.
+    next: Mutex<Option<Arc<Row>>>,
+}
+
 enum Row {
     Mapped(Space),
+    // No persistent journal or key too large for a journal page.
+    Memory(Box<Record>),
     // Keep service and accounting available on a full disk. Report the
     // durability failure instead of silently losing the new group's traffic.
-    Volatile(Box<Record>),
+    Volatile(Box<Temporary>),
 }
 
 impl Row {
     fn data(&self) -> &Record {
         match self {
             Self::Mapped(s) => s.page.record(s.offset),
-            Self::Volatile(r) => r,
+            Self::Memory(r) => r,
+            Self::Volatile(r) => &r.record,
         }
     }
 }
@@ -356,6 +415,8 @@ impl Default for Log {
 struct Storage {
     first: Arc<Page>,
     allocator: Mutex<Allocator>,
+    pending: AtomicUsize,
+    retry: Notify,
 }
 
 impl Storage {
@@ -366,6 +427,7 @@ impl Storage {
 
 struct Allocator {
     file: File,
+    end: u64,
     tail: Arc<Page>,
     next: usize,
     free: HashMap<usize, Vec<Space>>,
@@ -392,6 +454,7 @@ impl Log {
         let first = Page::map(&file, 0, size == 0)?;
         let mut storage = Allocator {
             file,
+            end: size.max(PAGE as u64),
             tail: first.clone(),
             next: 8,
             free: HashMap::new(),
@@ -444,13 +507,15 @@ impl Log {
         log.storage = Some(Storage {
             first,
             allocator: Mutex::new(storage),
+            pending: AtomicUsize::new(0),
+            retry: Notify::new(),
         });
         Ok(log)
     }
 }
 
 impl Allocator {
-    fn allocate(&mut self, key: &Key) -> Result<Row> {
+    fn allocate(&mut self, key: &Key, source: Option<&Temporary>) -> Result<Arc<Row>> {
         let key = serde_json::to_vec(key)?;
         ensure!(
             key.len() <= PAGE - size_of::<Record>(),
@@ -461,7 +526,9 @@ impl Allocator {
             slot
         } else {
             if self.next + size > PAGE {
-                self.tail = Page::map(&self.file, self.file.metadata()?.len(), true)?;
+                // Retry the same page if mmap failed after fallocate.
+                self.tail = Page::map(&self.file, self.end, true)?;
+                self.end += PAGE as u64;
                 self.next = 0;
             }
             self.next += size;
@@ -471,8 +538,14 @@ impl Allocator {
                 size,
             }
         };
-        space.init(&key);
-        Ok(Row::Mapped(space))
+        // Only freeze temporary writers for the copy, never during fallocate.
+        let next = source.map(|temp| temp.next.lock().unwrap());
+        space.init(&key, source.map(|temp| &temp.record));
+        let row = Arc::new(Row::Mapped(space));
+        if let Some(mut slot) = next {
+            *slot = Some(row.clone());
+        }
+        Ok(row)
     }
 }
 
@@ -487,15 +560,25 @@ impl Log {
         let row = if let Some(row) = rows.get(&key) {
             row.clone()
         } else {
-            let row = Arc::new(match &self.storage {
-                Some(storage) => storage.allocator().allocate(&key).unwrap_or_else(|err| {
-                    crate::logging::error(format_args!(
-                        "traffic journal unavailable for new counter: {err}"
-                    ));
-                    Row::Volatile(Box::default())
-                }),
-                None => Row::Volatile(Box::default()),
-            });
+            let row = match &self.storage {
+                Some(storage) => storage
+                    .allocator()
+                    .allocate(&key, None)
+                    .unwrap_or_else(|err| {
+                        let retry = err.is::<io::Error>();
+                        if !retry || storage.pending.fetch_add(1, Release) == 0 {
+                            crate::logging::error(format_args!(
+                                "traffic journal unavailable for new counter: {err}"
+                            ));
+                            if !retry {
+                                return Arc::new(Row::Memory(Box::default()));
+                            }
+                            storage.retry.notify_one();
+                        }
+                        Arc::new(Row::Volatile(Box::default()))
+                    }),
+                None => Arc::new(Row::Memory(Box::default())),
+            };
             rows.insert(key, row.clone());
             row
         };
@@ -509,6 +592,30 @@ impl Log {
         self.storage
             .as_ref()
             .map_or(&self.header, |s| s.first.header())
+    }
+
+    fn persist(&self) -> Result<()> {
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
+        if storage.pending.load(Acquire) == 0 {
+            return Ok(());
+        }
+        // Polls and new writers share the shard lock. Live writers issued
+        // before the swap follow Temporary::next to the same mapped row.
+        for shard in &self.shards {
+            let mut rows = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, row) in rows.iter_mut() {
+                if let Row::Volatile(temp) = &**row {
+                    *row = storage.allocator().allocate(key, Some(temp))?;
+                    if storage.pending.fetch_sub(1, Release) == 1 {
+                        crate::logging::warn(format_args!("traffic journal recovered"));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect(&self, stats: &mut Stats, reset: bool, group: &Group) -> Option<u64> {
@@ -550,7 +657,13 @@ impl Log {
             let [up, down] = delta;
             if !unread {
                 if idle {
-                    if let (Row::Mapped(space), Some(storage)) = (&**row, &self.storage) {
+                    if let Some(storage) = &self.storage {
+                        let Row::Mapped(space) = &**row else {
+                            if matches!(&**row, Row::Volatile(_)) {
+                                storage.pending.fetch_sub(1, Release);
+                            }
+                            return false;
+                        };
                         data.layout.store((space.size as u64) << 32, Release);
                         let mut allocator = storage.allocator();
                         allocator

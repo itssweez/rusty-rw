@@ -79,6 +79,7 @@ fn run() -> Result<()> {
         let (control, shutdown, owner) = config::channel(disable_hash_check);
         // Keep profile work on the calling thread, outside the I/O workers.
         let network = tokio::spawn(network::poll());
+        tokio::spawn(core_runtime::clash_state::recover_traffic());
         let mut server = tokio::spawn(api::serve(port, auth, control));
         tokio::pin!(owner);
         let result = tokio::select! {
@@ -94,6 +95,7 @@ fn run() -> Result<()> {
         result
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
+    core_runtime::clash_state::persist_traffic();
     result
 }
 
