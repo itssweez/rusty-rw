@@ -1007,7 +1007,7 @@ impl UdpHub {
         };
         let socket = matches!(dial, Some(UdpDial::Socket(_) | UdpDial::Tunnel(..)));
         let cleanup = (!socket && !vmess_mux).then(|| Arc::clone(&self.flow_cleanup));
-        let blocked = matches!(dial, Some(UdpDial::Blocked(_)));
+        let blocked = matches!(dial, Some(UdpDial::Blocked(_) | UdpDial::Blackhole));
         let tracker = ConnHandle::open_with_cleanup(meta, cleanup, blocked);
         self.router.check_route(&inner)?;
         if tracker.limits.idle == 0 && (!vmess_mux || socket) {
@@ -1015,7 +1015,7 @@ impl UdpHub {
         }
         if !vmess_mux {
             timeout = timeout.min(Duration::from_secs(tracker.limits.idle.into()));
-        } else if matches!(dial, Some(UdpDial::Blocked(_) | UdpDial::Blackhole)) {
+        } else if blocked {
             // Both discard handlers run before Xray starts any outbound policy timer.
             timeout = transport_timeout;
         }

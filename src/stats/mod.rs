@@ -20,7 +20,6 @@ impl Tags {
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|o| o["protocol"] != "blackhole" && o["protocol"] != "block")
             .chain(
                 profile["reverse"]["portals"]
                     .as_array()
