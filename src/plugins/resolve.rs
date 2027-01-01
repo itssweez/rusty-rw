@@ -128,7 +128,7 @@ pub fn resolve(mut plugin: Value) -> Result<(Value, Vec<IpAddr>)> {
             _ => {
                 ensure!(
                     module["enabled"] != true,
-                    "plugin.config.{key}: unsupported plugin"
+                    "plugin.config: unsupported plugin"
                 );
                 continue;
             }

@@ -58,6 +58,7 @@ pub fn message(error: &anyhow::Error) -> String {
                     | "stats"
                     | "log"
                     | "node"
+                    | "plugin"
                     | "torrent"
             ) && path.len() <= 256
                 && path

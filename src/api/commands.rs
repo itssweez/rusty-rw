@@ -21,6 +21,13 @@ pub(super) fn changes_access(path: &str) -> bool {
     )
 }
 
+pub(super) fn body_optional(path: &str) -> bool {
+    matches!(
+        path,
+        "/node/plugin/torrent-blocker/collect" | "/node/plugin/nftables/recreate-tables"
+    )
+}
+
 pub(super) fn known(method: &Method, path: &str) -> bool {
     match path {
         "/node/xray/healthcheck"
@@ -102,13 +109,7 @@ pub(super) async fn dispatch(
     control: &Control,
     delivery: Delivery,
 ) -> Reply {
-    if !get
-        && !data.is_object()
-        && !matches!(
-            path,
-            "/node/plugin/torrent-blocker/collect" | "/node/plugin/nftables/recreate-tables"
-        )
-    {
+    if !get && !data.is_object() && !body_optional(path) {
         if changes_access(path) {
             let _ = control.suspend().await;
         }
@@ -163,7 +164,11 @@ pub(super) async fn dispatch(
             let Some(plugin) = data.get_mut("plugin") else {
                 return invalid(&["plugin"]);
             };
-            let accepted = control.sync(plugin.take()).await.unwrap_or(false);
+            let accepted = control.sync(plugin.take()).await.unwrap_or_else(|error| {
+                let message = core_runtime::panel::message(&error.context("plugin"));
+                eprintln!("[PLUGIN] plugin/sync: {message}");
+                false
+            });
             json!({"accepted":accepted})
         }
         "/node/plugin/torrent-blocker/collect" => {

@@ -2,7 +2,7 @@ mod commands;
 mod delivery;
 use delivery::Delivery;
 
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,7 +146,7 @@ async fn handle(
     let handle_body = async move {
         let _guard = guard;
         let path = parts.uri.path();
-        match read_body(parts.headers, body).await {
+        match read_body(parts.headers, body, commands::body_optional(path)).await {
             Ok(data) => commands::dispatch(path, false, data, &control, delivery).await,
             Err(status) => {
                 if access {
@@ -164,7 +164,11 @@ async fn handle(
     }
 }
 
-async fn read_body(headers: hyper::HeaderMap, body: Incoming) -> Result<Value, StatusCode> {
+async fn read_body(
+    headers: hyper::HeaderMap,
+    body: Incoming,
+    allow_empty: bool,
+) -> Result<Value, StatusCode> {
     let encoding = headers.get(header::CONTENT_ENCODING).cloned();
     if headers
         .get(header::CONTENT_LENGTH)
@@ -183,13 +187,23 @@ async fn read_body(headers: hyper::HeaderMap, body: Incoming) -> Result<Value, S
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     tokio::task::spawn_blocking(move || {
         let encoding = encoding.as_ref().map_or(&b"identity"[..], |v| v.as_bytes());
-        decode(collected.aggregate().reader(), encoding, BODY_LIMIT)
+        decode(
+            collected.aggregate().reader(),
+            encoding,
+            BODY_LIMIT,
+            allow_empty,
+        )
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
-fn decode(input: impl Read, encoding: &[u8], limit: usize) -> Result<Value, StatusCode> {
+fn decode(
+    input: impl Read,
+    encoding: &[u8],
+    limit: usize,
+    allow_empty: bool,
+) -> Result<Value, StatusCode> {
     let reader: Box<dyn Read + '_> = match encoding {
         b"identity" => Box::new(input),
         b"gzip" => Box::new(flate2::read::MultiGzDecoder::new(input)),
@@ -201,7 +215,16 @@ fn decode(input: impl Read, encoding: &[u8], limit: usize) -> Result<Value, Stat
         _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
     };
     let mut limited = reader.take(limit as u64 + 1);
-    let value = serde_json::from_reader(BufReader::new(&mut limited));
+    let mut buffered = BufReader::new(&mut limited);
+    if allow_empty
+        && buffered
+            .fill_buf()
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+            .is_empty()
+    {
+        return Ok(Value::Null);
+    }
+    let value = serde_json::from_reader(buffered);
     if limited.limit() == 0 {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }

@@ -10,6 +10,11 @@ services:
     environment:
       NODE_PORT: ${NODE_PORT:-2222}
       SECRET_KEY: ${SECRET_KEY:?required}
+      SNI_VERIFICATION: ${SNI_VERIFICATION:-false}
+      DISABLE_HASHED_SET_CHECK: ${DISABLE_HASHED_SET_CHECK:-false}
+      NFTABLES_TABLE_NAME: ${NFTABLES_TABLE_NAME:-remnanode}
+      NFTABLES_LOGGING: ${NFTABLES_LOGGING:-true}
+      NFTABLES_ACCEPT_REPLY_TRAFFIC: ${NFTABLES_ACCEPT_REPLY_TRAFFIC:-false}
     ulimits:
       nofile:
         soft: 1048576
