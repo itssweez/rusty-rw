@@ -1,6 +1,7 @@
 use std::{env, fmt::Write, net::IpAddr, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 
@@ -267,7 +268,134 @@ pub async fn sync(config: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn update(recreate: bool, entries: &[(IpAddr, Option<f64>)]) -> Result<()> {
+// Only retain the range of each element, not all the per-address counters.
+#[derive(Deserialize)]
+#[serde(try_from = "Value")]
+struct Interval(IpAddr, IpAddr);
+
+impl TryFrom<Value> for Interval {
+    type Error = anyhow::Error;
+
+    fn try_from(value: Value) -> Result<Self> {
+        let key = value.get("elem").map_or(&value, |elem| &elem["val"]);
+        let address = |v: &Value| -> Result<IpAddr> {
+            Ok(v.as_str().context("missing nft address")?.parse()?)
+        };
+        if let Some(range) = key.get("range") {
+            let first = address(&range[0])?;
+            let last = address(&range[1])?;
+            ensure!(
+                first.is_ipv4() == last.is_ipv4() && first <= last,
+                "invalid nft range"
+            );
+            return Ok(Self(first, last));
+        }
+        if let Some(prefix) = key.get("prefix") {
+            let first = address(&prefix["addr"])?;
+            let len = prefix["len"]
+                .as_u64()
+                .context("missing nft prefix length")?;
+            ensure!(
+                len <= if first.is_ipv4() { 32 } else { 128 },
+                "invalid nft prefix"
+            );
+            let last = match first {
+                IpAddr::V4(v) => {
+                    let host = u32::MAX.checked_shr(len as u32).unwrap_or(0);
+                    IpAddr::V4((v.to_bits() | host).into())
+                }
+                IpAddr::V6(v) => {
+                    let host = u128::MAX.checked_shr(len as u32).unwrap_or(0);
+                    IpAddr::V6((v.to_bits() | host).into())
+                }
+            };
+            return Ok(Self(first, last));
+        }
+        let ip = address(key)?;
+        Ok(Self(ip, ip))
+    }
+}
+
+fn present(output: &[u8], ips: &[IpAddr]) -> Result<Vec<IpAddr>> {
+    #[derive(Deserialize)]
+    struct Listing {
+        nftables: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Item {
+        Metainfo(serde::de::IgnoredAny),
+        Set {
+            #[serde(default)]
+            elem: Vec<Interval>,
+        },
+    }
+
+    let listing: Listing = serde_json::from_slice(output)?;
+    let Some(Item::Set { elem }) = listing.nftables.last() else {
+        anyhow::bail!("missing nft set")
+    };
+    let mut matched = Vec::new();
+    for &Interval(first, last) in elem {
+        let start = ips.partition_point(|ip| *ip < first);
+        matched.extend(ips[start..].iter().take_while(|ip| **ip <= last).copied());
+    }
+    Ok(matched)
+}
+
+fn destroy(batch: &mut String, set: &str, ips: &[IpAddr]) -> Result<()> {
+    if let Some((first, rest)) = ips.split_first() {
+        write!(batch, "destroy element {set} {{ {first}")?;
+        for ip in rest {
+            write!(batch, ", {ip}")?;
+        }
+        batch.push_str(" }\n");
+    }
+    Ok(())
+}
+
+async fn unblock(batch: &mut String, name: &str, active: bool, ips: &[IpAddr]) -> Result<()> {
+    let (v4, v6) = ips.split_at(ips.partition_point(IpAddr::is_ipv4));
+    for (family, suffix, ips) in [("ip", "", v4), ("ip6", "6", v6)] {
+        if ips.is_empty() {
+            continue;
+        }
+        let table = format!("{family} {name}{suffix}");
+        destroy(batch, &format!("{table} torrent-blocker{suffix}"), ips)?;
+        if !active {
+            continue;
+        }
+        // Missing interval members abort the whole transaction on nft 1.0.9.
+        // A multi-address get also fails if even one address is absent.
+        let set = format!("{table} ingress-filter-ip{suffix}");
+        if let [ip] = ips {
+            let output = nft()
+                .arg(format!("get element {set} {{ {ip} }}"))
+                .output()
+                .await?;
+            if output.status.success() {
+                destroy(batch, &set, ips)?;
+            } else {
+                ensure!(
+                    String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
+                    "nft: cannot inspect {set}"
+                );
+            }
+        } else {
+            let output = nft()
+                .arg("-j")
+                .arg(format!("list set {set}"))
+                .stdout(Stdio::piped())
+                .output()
+                .await?;
+            ensure!(output.status.success(), "nft: cannot inspect {set}");
+            destroy(batch, &set, &present(&output.stdout, ips)?)?;
+        }
+    }
+    Ok(())
+}
+
+async fn update(recreate: bool, entries: &[(IpAddr, f64)], remove: &[IpAddr]) -> Result<()> {
     let mut active = ACTIVE.lock().await;
     let name = table_name()?;
     let mut batch = if recreate || !*active {
@@ -282,36 +410,17 @@ async fn update(recreate: bool, entries: &[(IpAddr, Option<f64>)]) -> Result<()>
             ("ip6", "6")
         };
         let table = format!("{family} {name}{suffix}");
-        if let Some(seconds) = seconds {
-            ensure!(
-                (0.0..=u32::MAX as f64).contains(&seconds),
-                "invalid timeout"
-            );
-            write!(batch, "add element {table} torrent-blocker{suffix} {{ {ip}")?;
-            if seconds > 0.0 {
-                write!(batch, " timeout {}ms", (seconds * 1000.0) as u64)?;
-            }
-            batch.push_str(" }\n");
-        } else {
-            writeln!(
-                batch,
-                "destroy element {table} torrent-blocker{suffix} {{ {ip} }}"
-            )?;
-            // nft 1.0.9 rejects destroy on a missing interval member, aborting
-            // the entire transaction including the timed block removal.
-            let element = format!("element {table} ingress-filter-ip{suffix} {{ {ip} }}");
-            if *active
-                && nft()
-                    .arg(format!("get {element}"))
-                    .stderr(Stdio::null())
-                    .status()
-                    .await?
-                    .success()
-            {
-                writeln!(batch, "destroy {element}")?;
-            }
+        ensure!(
+            (0.0..=u32::MAX as f64).contains(&seconds),
+            "invalid timeout"
+        );
+        write!(batch, "add element {table} torrent-blocker{suffix} {{ {ip}")?;
+        if seconds > 0.0 {
+            write!(batch, " timeout {}ms", (seconds * 1000.0) as u64)?;
         }
+        batch.push_str(" }\n");
     }
+    unblock(&mut batch, &name, *active, remove).await?;
     if !batch.is_empty() {
         apply(&batch, false).await?;
         *active = true;
@@ -322,34 +431,37 @@ async fn update(recreate: bool, entries: &[(IpAddr, Option<f64>)]) -> Result<()>
 pub async fn block(ips: &std::collections::HashSet<IpAddr>, seconds: u64) -> Result<()> {
     let entries = ips
         .iter()
-        .map(|ip| (*ip, Some(seconds as f64)))
+        .map(|ip| (*ip, seconds as f64))
         .collect::<Vec<_>>();
-    update(false, &entries).await
+    update(false, &entries, &[]).await
 }
 
 pub async fn command(path: &str, data: &Value) -> Option<bool> {
     let mut entries = Vec::new();
+    let mut remove = Vec::new();
     let recreate = match path {
         "/node/plugin/nftables/recreate-tables" => true,
         "/node/plugin/nftables/block-ips" => {
             for item in data["ips"].as_array()? {
                 entries.push((
                     item["ip"].as_str()?.parse().ok()?,
-                    Some(item["timeout"].as_f64()?),
+                    item["timeout"].as_f64()?,
                 ));
             }
             false
         }
         "/node/plugin/nftables/unblock-ips" => {
             for item in data["ips"].as_array()? {
-                entries.push((item.as_str()?.parse().ok()?, None));
+                remove.push(item.as_str()?.parse().ok()?);
             }
+            remove.sort_unstable();
+            remove.dedup();
             false
         }
         _ => return None,
     };
     Some(matches!(
-        timeout(Duration::from_secs(10), update(recreate, &entries)).await,
+        timeout(Duration::from_secs(10), update(recreate, &entries, &remove)).await,
         Ok(Ok(()))
     ))
 }
