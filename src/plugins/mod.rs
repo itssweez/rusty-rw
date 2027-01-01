@@ -103,13 +103,31 @@ impl Plugins {
         }
     }
 
+    fn set_config(&mut self, config: Value) {
+        if self.config["postStart"] != config["postStart"]
+            && let Some(post) = self.post.take()
+        {
+            post.abort();
+        }
+        self.config = config;
+    }
+
     pub async fn sync(&mut self, plugin: Value, active: &mut Option<BoxInstance>) -> Result<bool> {
         if plugin.is_null() && self.config.is_null() {
             return Ok(false);
         }
         let (config, whitelist) =
             tokio::task::spawn_blocking(move || resolve::resolve(plugin)).await??;
-        if !self.recreated && self.config == config {
+        // Hook changes must preserve queued events, deduplication and timed nft blocks.
+        if !self.recreated
+            && !self.config.is_null()
+            && !config.is_null()
+            && self.whitelist == whitelist
+            && ["torrentBlocker", "ingressFilter", "egressFilter"]
+                .into_iter()
+                .all(|key| self.config[key] == config[key])
+        {
+            self.set_config(config);
             return Ok(true);
         }
         self.pause().await;
@@ -133,10 +151,7 @@ impl Plugins {
                 }
                 return Err(error);
             }
-            if let Some(post) = self.post.take() {
-                post.abort();
-            }
-            self.config = config;
+            self.set_config(config);
             self.whitelist = whitelist;
             self.recreated = false;
             drop(clash_state::take_flights());

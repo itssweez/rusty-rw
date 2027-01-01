@@ -126,13 +126,17 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
     let mut recent = HashMap::new();
     let mut timer = tokio::time::interval(POLL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _=&mut stop=>break,
-            _=clash_state::wait_for_flight_batch()=>{}
-            _=timer.tick()=>{}
+    'batches: loop {
+        if !stop.is_terminated() {
+            tokio::select! {
+                biased;
+                _ = &mut stop => {}
+                _ = clash_state::wait_for_flight_batch() => {}
+                _ = timer.tick() => {}
+            }
         }
+        // Finish the current batch, then take one last snapshot even if traffic continues.
+        let final_batch = stop.is_terminated();
         let entries = clash_state::take_flights();
         if let Some(first) = entries.front()
             && first.seq > 1
@@ -146,12 +150,7 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
         recent.retain(|_, until| *until > received);
         let mut blocked = HashSet::new();
         let mut selected = Vec::new();
-        let mut stopping = false;
         for entry in entries {
-            if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                stopping = true;
-                break;
-            }
             let ip = entry.source.ip();
             if (entry.outbound != TORRENT && !(watched && entry.outbound.starts_with(WATCH)))
                 || ips.contains(&ip)
@@ -169,7 +168,7 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
             selected.push(entry);
         }
         if selected.is_empty() {
-            if stopping {
+            if final_batch {
                 break;
             }
             continue;
@@ -201,16 +200,17 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
                 tokio::task::spawn_blocking(move || (reports::append(&page), page)).await
             else {
                 eprintln!("Torrent Blocker storage task failed");
-                return;
+                break 'batches;
             };
             if let Err(e) = saved {
                 eprintln!("Failed to store Torrent Blocker reports: {e}");
-                if stopping {
-                    return;
+                if stop.is_terminated() {
+                    break 'batches;
                 }
+                // Retry a pending write once on stop, without waiting for another tick.
                 tokio::select! {
-                    _=&mut stop=>return,
-                    _=tokio::time::sleep(POLL)=>{}
+                    _ = &mut stop => {}
+                    _ = tokio::time::sleep(POLL) => {}
                 }
                 page = items;
                 continue;
@@ -225,9 +225,17 @@ pub async fn run(config: Value, whitelist: Vec<IpAddr>, mut stop: oneshot::Recei
             }
             page = next_page();
         }
-        if stopping {
+        if final_batch {
             break;
         }
     }
-    workers.shutdown().await;
+    drop(hook);
+    // Share one webhook timeout across the entire queue during shutdown.
+    if tokio::time::timeout(Duration::from_secs(5), workers.join_next())
+        .await
+        .is_err()
+    {
+        eprintln!("Torrent Blocker webhook queue timed out during shutdown");
+        workers.shutdown().await;
+    }
 }

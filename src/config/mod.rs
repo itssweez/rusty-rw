@@ -390,8 +390,8 @@ pub fn channel(
             }
             let _ = request.reply.send(result);
         }
-        plugins.shutdown().await;
         stop(&mut active).await;
+        plugins.shutdown().await;
     };
     (
         Control {
