@@ -14,10 +14,12 @@ COPY .cargo .cargo
 COPY vendor vendor
 COPY crates crates
 COPY src src
+COPY docker/rust-notices.sh /tmp/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     target=$(cat /rust-target) \
     && cargo build --locked --release -p rusty-rw --target "$target" \
-    && cp "target/$target/release/rusty" /rusty
+    && cp "target/$target/release/rusty" /rusty \
+    && sh /tmp/rust-notices.sh "$target"
 
 # Upstream replaces the only ASN release. Keep the snapshot shipped with the reference node.
 FROM --platform=$BUILDPLATFORM remnawave/node:3.4.6@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69 AS asn-input
@@ -63,6 +65,12 @@ RUN --network=none GOARCH="$TARGETARCH" CGO_ENABLED=0 go build -mod=readonly -tr
         -X github.com/remnawave/geocheck/internal/version.Date=2026-08-18T16:02:40Z" \
     -o /usr/local/bin/geocheck ./cmd/geocheck
 
+RUN cd /go/pkg/mod \
+    && cp /usr/local/go/LICENSE ./LICENSE-go \
+    && cp /src/internal/render/fonts/OFL.txt ./LICENSE-jetbrains-mono \
+    && find . -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) > /tmp/notices \
+    && tar -czf /go-notices.tar.gz -T /tmp/notices
+
 FROM ${ALPINE}
 RUN apk upgrade --no-cache \
     && apk add --no-cache ca-certificates coreutils iproute2 nftables tzdata \
@@ -75,5 +83,8 @@ ADD --chmod=0644 --checksum=sha256:799f86272a7d1671c19d4b377e6ff991d29a19afc5db4
     https://github.com/v2fly/domain-list-community/releases/download/20270101043415/dlc.dat /usr/local/share/tachyon/defaults/geosite.dat
 COPY --from=geocheck --chmod=0755 /usr/local/bin/geocheck /usr/local/bin/
 COPY --from=build /rusty /usr/local/bin/
+COPY LICENSE /usr/share/doc/rusty/
+COPY --from=geocheck /go-notices.tar.gz /usr/share/doc/rusty/
+COPY --from=build /rust-notices.tar.gz /usr/share/doc/rusty/
 ENV TACHYON_DATA_DIR=/var/lib/rusty
 ENTRYPOINT ["/usr/local/bin/rusty"]

@@ -13,6 +13,8 @@
 !tools/data/Cargo.toml
 !tools/data/Cargo.lock
 !tools/data/src/**/*.rs
+!docker/rust-notices.sh
+!LICENSE
 **/node_modules/**
 **/test/**
 **/tests/**

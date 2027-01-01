@@ -31,6 +31,17 @@ docker run --rm --network none --entrypoint sh "$image" -ec '
 abfb82e23d03573848fd58c2504813a95ad409abec6e2b234f287a69bae54579  /usr/local/share/tachyon/defaults/geoip.dat
 799f86272a7d1671c19d4b377e6ff991d29a19afc5db40ab2a1992fc503027e5  /usr/local/share/tachyon/defaults/geosite.dat
 EOF
+    cd /usr/share/doc/rusty
+    for terms in "GNU AFFERO GENERAL PUBLIC LICENSE" "GNU GENERAL PUBLIC LICENSE" \
+        "Copyright (c) 2026 Remnawave" "Copyright (c) 2018-2019 V2Ray" \
+        "Copyright (c) 2016 Dropbox" "Rich Felker" "IP Geolocation by DB-IP"; do
+        grep -Fq "$terms" LICENSE
+    done
+    tar -tzf rust-notices.tar.gz | grep -Fx ./vendor/h2/LICENSE
+    tar -tzf rust-notices.tar.gz | grep -E "^\./crates/tokio-[0-9.]+/LICENSE$"
+    tar -tzf go-notices.tar.gz | grep -E "^\./golang.org/x/net@v[0-9.]+/LICENSE$"
+    tar -xOzf go-notices.tar.gz ./LICENSE-go | grep -F "The Go Authors"
+    tar -xOzf go-notices.tar.gz ./LICENSE-jetbrains-mono | grep -F "JetBrains Mono Project Authors"
     for tool in node npm s6-svscan tachyon-core; do
         if command -v "$tool"; then exit 1; fi
     done
