@@ -31,6 +31,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use super::AnyStream;
 use crate::outbound::transport::WsStream;
@@ -370,8 +371,7 @@ fn path_matches(target: &str, configured: &str) -> bool {
 /// What [`Transport::accept`] hands to the protocol: one session, or a
 /// connection that hands out a session per stream.
 pub(crate) enum Accepted {
-    /// The single session this connection carries -- every transport except
-    /// gRPC. When the session ends, so does the connection.
+    /// A single session. When it ends, so does the connection.
     Once(AnyStream, Option<SocketAddr>),
     /// A gRPC connection: one session per stream, the connection outliving
     /// them. Clients pool these -- sing-box reuses the TCP a finished session
@@ -608,52 +608,46 @@ impl AsyncWrite for PrefixStream {
     }
 }
 
-/// Run the sessions [`Transport::accept`] gave out. Everything but gRPC
-/// carries one session and awaits it right here; a gRPC connection is driven
-/// by `accept` itself -- flow control, window updates and everything already
-/// queued go out under it -- so its sessions run as tasks while the loop keeps
-/// taking the next stream off the connection.
-pub(crate) async fn serve_sessions<F, Fut>(accepted: Accepted, make: F) -> io::Result<()>
+impl Accepted {
+    async fn next_h2(
+        &mut self,
+        sessions: &mut JoinSet<()>,
+    ) -> io::Result<Option<(AnyStream, Option<SocketAddr>)>> {
+        let next = async {
+            let stream = match self {
+                Self::Grpc(grpc) => grpc.next().await?,
+                Self::HttpH2(http) => http.next().await?,
+                Self::XhttpH2(xhttp) => return xhttp.next().await,
+                Self::Once(..) => unreachable!(),
+            };
+            Ok(stream.map(|stream| (stream, None)))
+        };
+        // Keep driving h2 flow control and reap finished sessions even between requests.
+        tokio::pin!(next);
+        loop {
+            tokio::select! {
+                _ = sessions.join_next(), if !sessions.is_empty() => {}
+                result = &mut next => return result.map_err(io::Error::other),
+            }
+        }
+    }
+}
+
+pub(crate) async fn serve_sessions<F, Fut>(mut accepted: Accepted, make: F) -> io::Result<()>
 where
     F: Fn(AnyStream, Option<SocketAddr>) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    match accepted {
-        Accepted::Once(stream, forwarded) => {
-            make(stream, forwarded).await;
-            Ok(())
-        }
-        Accepted::Grpc(mut grpc) => {
-            let mut sessions = Vec::new();
-            while let Some(stream) = grpc.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream, None)));
-            }
-            for session in sessions {
-                let _ = session.await;
-            }
-            Ok(())
-        }
-        Accepted::HttpH2(mut http) => {
-            let mut sessions = Vec::new();
-            while let Some(stream) = http.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream, None)));
-            }
-            for session in sessions {
-                let _ = session.await;
-            }
-            Ok(())
-        }
-        Accepted::XhttpH2(mut xhttp) => {
-            let mut sessions = Vec::new();
-            while let Some((stream, forwarded)) = xhttp.next().await.map_err(io::Error::other)? {
-                sessions.push(tokio::spawn(make(stream, forwarded)));
-            }
-            for session in sessions {
-                let _ = session.await;
-            }
-            Ok(())
-        }
+    if let Accepted::Once(stream, forwarded) = accepted {
+        make(stream, forwarded).await;
+        return Ok(());
     }
+    let mut sessions = JoinSet::new();
+    while let Some((stream, forwarded)) = accepted.next_h2(&mut sessions).await? {
+        sessions.spawn(make(stream, forwarded));
+    }
+    while sessions.join_next().await.is_some() {}
+    Ok(())
 }
 
 pub(crate) struct XhttpH2Accept {
