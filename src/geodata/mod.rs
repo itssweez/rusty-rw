@@ -395,6 +395,17 @@ fn cache_extension(name: &std::ffi::OsStr) -> Option<&str> {
     (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(ext)
 }
 
+fn remove_archive(path: &Path) -> std::io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(stat) if stat.is_file() => fs::remove_file(path)?,
+        Ok(_) => return Ok(()),
+        // A crash between unlinks may have left only the validator.
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::remove_file(path.with_added_extension("meta"))
+}
+
 // Renaming the directory commits all archives and validators together. Finish
 // an interrupted publication before reading any cache entry after a restart.
 fn publish(directory: &Path) -> std::io::Result<()> {
@@ -521,6 +532,7 @@ pub struct Prepared {
     paths: Value,
     created: Vec<PathBuf>,
     staged: Option<PathBuf>,
+    retired: Vec<PathBuf>,
 }
 
 impl Prepared {
@@ -531,6 +543,7 @@ impl Prepared {
             paths,
             created: Vec::new(),
             staged: None,
+            retired: Vec::new(),
         }
     }
 
@@ -575,6 +588,7 @@ impl Prepared {
     }
 
     pub fn commit(mut self) -> Value {
+        self.created.clear();
         if let Some(staged) = &self.staged {
             let directory = staged.parent().unwrap();
             if let Err(e) = fs::rename(staged, directory.join("archives.ready"))
@@ -582,32 +596,46 @@ impl Prepared {
             {
                 // The live router already accepted these rules.
                 eprintln!("geodata: failed to publish archive cache: {e:#}");
+                return self.paths.take();
             }
         }
-        self.created.clear();
+        for path in &self.retired {
+            if let Err(e) = remove_archive(path) {
+                eprintln!("geodata: failed to remove obsolete archive: {e}");
+            }
+        }
         self.paths.take()
     }
 
-    fn prune(&self, directory: &Path) -> Result<()> {
-        if !self.created.is_empty() {
-            // A rejected candidate must leave the current generation readable.
-            let keep: HashSet<_> = self
-                .paths
-                .as_object()
-                .unwrap()
-                .values()
-                .filter_map(Value::as_str)
-                .map(Path::new)
-                .collect();
-            for file in fs::read_dir(directory)? {
-                let file = file?;
-                let path = file.path();
-                if cache_extension(&file.file_name()) == Some("json")
-                    && !keep.contains(path.as_path())
-                    && !self.active.contains(&path)
+    fn prune(&mut self, directory: &Path, sources: &HashSet<PathBuf>) -> std::io::Result<()> {
+        let keep: HashSet<_> = self
+            .paths
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_str)
+            .map(Path::new)
+            .collect();
+        for file in fs::read_dir(directory)? {
+            let file = file?;
+            let path = file.path();
+            match cache_extension(&file.file_name()) {
+                // A rejected candidate must leave the current generation readable.
+                Some("json")
+                    if !self.created.is_empty()
+                        && !keep.contains(path.as_path())
+                        && !self.active.contains(&path) =>
                 {
                     fs::remove_file(path)?;
                 }
+                // A standalone .dat may belong to the operator. Require a cache marker.
+                Some("dat.meta") if file.file_type()?.is_file() => {
+                    let source = path.with_extension("");
+                    if !sources.contains(&source) {
+                        self.retired.push(source);
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -635,7 +663,19 @@ impl Plan {
 
     pub async fn prepare(&self, router: Option<Arc<Router>>, active: &Value) -> Result<Prepared> {
         if self.archives.is_empty() {
-            return Ok(Prepared::reuse(json!({})));
+            if active.as_object().is_some_and(|paths| paths.is_empty())
+                || private_dir(&self.directory).is_err()
+            {
+                return Ok(Prepared::reuse(json!({})));
+            }
+            // Removing the last archive must work even if its cache is unusable.
+            let mut prepared = Prepared::new(active).await;
+            if let Err(e) = publish(&self.directory)
+                .and_then(|_| prepared.prune(&self.directory, &HashSet::new()))
+            {
+                eprintln!("geodata: failed to clean archive cache: {e:#}");
+            }
+            return Ok(prepared);
         }
         let mut prepared = Prepared::new(active).await;
         fs::DirBuilder::new()
@@ -660,6 +700,7 @@ impl Plan {
             };
             groups.entry(key).or_default().push(file.clone());
         }
+        let mut sources = HashSet::new();
         for group in groups.into_values() {
             let url = self.archives[&group[0]].url.as_deref();
             let (source, cached) = archive_cache(&self.directory, url);
@@ -680,7 +721,7 @@ impl Plan {
                 .await?;
             }
             let plan = self.clone();
-            prepared = tokio::task::spawn_blocking(move || {
+            let (next, source) = tokio::task::spawn_blocking(move || {
                 plan.extract(
                     &group,
                     source.as_deref(),
@@ -689,11 +730,13 @@ impl Plan {
                     bootstrap,
                     &mut prepared,
                 )?;
-                Ok::<_, anyhow::Error>(prepared)
+                Ok::<_, anyhow::Error>((prepared, source))
             })
             .await??;
+            prepared = next;
+            sources.extend(source);
         }
-        prepared.prune(&self.directory)?;
+        prepared.prune(&self.directory, &sources)?;
         Ok(prepared)
     }
 
