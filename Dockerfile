@@ -1,3 +1,5 @@
+ARG ALPINE=alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+
 FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
 WORKDIR /src
 ARG TARGETARCH
@@ -28,7 +30,7 @@ ARG ASN_LMDB_URL=https://github.com/remnawave/asn-index/releases/latest/download
 ADD ${ASN_LMDB_URL} asn-prefixes.lmdb.zst
 RUN zstd -d asn-prefixes.lmdb.zst && ./target/release/prepare-asn asn-prefixes.lmdb asn-prefixes.idx
 
-FROM --platform=$BUILDPLATFORM alpine:3.21 AS downloads
+FROM --platform=$BUILDPLATFORM ${ALPINE} AS downloads
 RUN apk add --no-cache curl
 
 FROM downloads AS geodata
@@ -51,8 +53,9 @@ RUN cd /tmp \
     && install -m 0755 geocheck /usr/local/bin/geocheck \
     && rm -rf /tmp/*
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates coreutils iproute2 nftables tzdata \
+FROM ${ALPINE}
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates coreutils iproute2 nftables tzdata \
     && ln -s rusty /usr/local/bin/xlogs \
     && ln -s rusty /usr/local/bin/xerrors
 COPY --from=asn /tools/asn-prefixes.idx /usr/local/share/asn/
