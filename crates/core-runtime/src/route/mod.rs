@@ -1358,7 +1358,12 @@ impl RouterInner {
                 } => {
                     ctx.watched = *watched;
                     let index = self.outbound_index(outbound)?;
-                    if recheck.is_none() && matches!(self.outbounds[index], Outbound::Block(_)) {
+                    // UDP tracks even silent drops when the flow opens. A split
+                    // QUIC hello can still change this preliminary route.
+                    if datagrams.is_none()
+                        && recheck.is_none()
+                        && matches!(self.outbounds[index], Outbound::Block(_))
+                    {
                         crate::clash_state::record_blocked(ctx, outbound);
                     }
                     return Ok(self.decision(ctx, index));
