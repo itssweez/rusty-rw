@@ -1310,18 +1310,14 @@ impl SplitConn {
         let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(4);
         self.dl = rx;
         self.dl_task = Some(tokio::spawn(async move {
-            match task.await {
-                Ok(Ok(body)) => pump(body, tx).await,
-                Ok(Err(e)) => {
-                    failure.set(e);
-                    let _ = tx.send(Err(failure.take().expect("just set"))).await;
-                }
-                Err(e) => {
-                    let e = io::Error::other(format!("xhttp: upload: {e}"));
-                    failure.set(io::Error::other(e.to_string()));
-                    let _ = tx.send(Err(e)).await;
-                }
-            }
+            let error = match task.await {
+                Ok(Ok(body)) => return pump(body, tx).await,
+                Ok(Err(e)) => e,
+                Err(e) => io::Error::other(format!("xhttp: upload: {e}")),
+            };
+            // The writer can take its error as soon as it is published.
+            failure.set(io::Error::new(error.kind(), error.to_string()));
+            let _ = tx.send(Err(error)).await;
         }));
     }
 
