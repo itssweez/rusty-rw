@@ -40,7 +40,7 @@ getrandom.workspace = true
 h2.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true
-quinn-proto = { version = "0.11.18", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
 hickory-proto.workspace = true
 if-addrs.workspace = true
 hkdf.workspace = true
