@@ -43,6 +43,7 @@ token
 /.vscode/
 .DS_Store
 *.[mM][dD]
+!/README.md
 __pycache__/
 proto-result.json
 proto-result.html
