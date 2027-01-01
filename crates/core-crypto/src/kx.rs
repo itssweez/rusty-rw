@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crypto::{SharedSecret, SupportedKxGroup};
 use ml_kem::EncodedSizeUser;
 use ml_kem::kem::Decapsulate;
-use paste::paste;
+use pastey::paste;
 use rustls::crypto;
 
 /// ML-KEM-768 encapsulation key length (FIPS 203).

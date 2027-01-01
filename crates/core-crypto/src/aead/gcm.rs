@@ -5,7 +5,7 @@ use crate::fastgcm::Gcm;
 
 use aead::AeadInPlace;
 use crypto_common::{KeyInit, KeySizeUser};
-use paste::paste;
+use pastey::paste;
 use rustls::crypto::cipher::{
     self, AeadKey, InboundOpaqueMessage, InboundPlainMessage, MessageDecrypter, MessageEncrypter,
     OutboundOpaqueMessage, OutboundPlainMessage, PrefixedPayload, Tls13AeadAlgorithm,
