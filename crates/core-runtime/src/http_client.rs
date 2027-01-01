@@ -303,8 +303,15 @@ impl HttpClient {
                         .await?
                 }
                 None => {
-                    Box::new(tokio::net::TcpStream::connect((url.host.as_str(), url.port)).await?)
-                        as AnyStream
+                    // Resolver failures may not have a portable ErrorKind. Distinguish
+                    // a failed dial from verification errors on the TLS stream.
+                    let stream = tokio::net::TcpStream::connect((url.host.as_str(), url.port))
+                        .await
+                        .map_err(|e| match e.kind() {
+                            io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied => e,
+                            _ => io::Error::new(io::ErrorKind::NotConnected, e),
+                        })?;
+                    Box::new(stream) as AnyStream
                 }
             };
             if !url.secure {
@@ -318,7 +325,12 @@ impl HttpClient {
             }
         })
         .await
-        .map_err(|_| io::Error::other(format!("connect to {} timed out", url.authority())))??;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("connect to {} timed out", url.authority()),
+            )
+        })??;
 
         let mut head = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sing-box {}\r\nAccept: */*\r\n",
@@ -337,7 +349,12 @@ impl HttpClient {
             read_http(&mut stream, limit, true).await
         })
         .await
-        .map_err(|_| io::Error::other(format!("fetching {} timed out", url.path)))?
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("fetching {} timed out", url.path),
+            )
+        })?
     }
 
     async fn dial(

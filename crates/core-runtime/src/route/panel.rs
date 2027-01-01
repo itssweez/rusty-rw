@@ -316,6 +316,7 @@ pub(super) fn build(
     let mut fields = Vec::with_capacity(raw_rules.len() + 1);
     let known: HashSet<_> = listeners.iter().map(|l| l.tag.as_str()).collect();
     let dns_tags = crate::dns::panel::tags(root);
+    let mut dns_fields = Vec::new();
     for (i, raw) in raw_rules.iter().enumerate() {
         let at = format!("routing.rules[{i}]");
         ensure!(raw.get("webhook").is_none(), "{at}.webhook: unsupported");
@@ -356,7 +357,9 @@ pub(super) fn build(
             "{at}: unknown outbound or balancer"
         );
         if let Some(scope) = &mut rule.inbound_tag {
+            let mut dns = false;
             for name in scope.iter().filter(|name| dns_tags.contains(name.as_str())) {
+                dns = true;
                 ensure!(
                     !known.contains(name.as_str())
                         && rule.protocol.is_none()
@@ -375,10 +378,13 @@ pub(super) fn build(
                 );
             }
             scope.retain(|name| known.contains(name.as_str()));
-        }
-        // Shared panel profiles can contain rules for another node.
-        if rule.inbound_tag.as_ref().is_some_and(Vec::is_empty) {
-            continue;
+            if scope.is_empty() {
+                // DNS detours share our GeoIP registry. Ignore rules for other nodes.
+                if dns {
+                    dns_fields.push(rule);
+                }
+                continue;
+            }
         }
         fields.push((i, rule, target));
     }
@@ -406,7 +412,10 @@ pub(super) fn build(
     }
     http_keys.sort_unstable();
     http_keys.dedup();
-    let registry = geo_registry(root, fields.iter().map(|(_, rule, _)| rule))?;
+    let registry = geo_registry(
+        root,
+        fields.iter().map(|(_, rule, _)| rule).chain(&dns_fields),
+    )?;
     let reverse_tags = bridges
         .iter()
         .filter(|bridge| matches!(bridge.link, super::reverse::Link::Vless { .. }))

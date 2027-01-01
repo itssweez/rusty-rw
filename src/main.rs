@@ -39,8 +39,7 @@ fn run() -> Result<()> {
         [cmd, flag, path] if cmd == "check" && flag == "-c" => {
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let _guard = runtime.enter();
-            return panel::load(Path::new(path))
-                .and_then(|root| panel::check(&root))
+            return geodata::check(Path::new(path))
                 .map_err(|error| anyhow::anyhow!(panel::message(&error)));
         }
         [cmd] if cmd == "import-traffic" => {

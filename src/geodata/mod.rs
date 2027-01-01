@@ -3,7 +3,7 @@ pub mod schedule;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -68,6 +68,57 @@ pub fn plan(profile: &Value) -> Result<Plan> {
         std::path::absolute(root)?.join("geodata"),
         Path::new("/usr/local/share/tachyon"),
     )
+}
+
+fn scratch_dir() -> Result<PathBuf> {
+    let temp = std::process::Command::new("mktemp")
+        .args(["-d", "/tmp/rusty-geo.XXXXXXXX"])
+        .output()?;
+    ensure!(temp.status.success(), "geodata: mktemp failed");
+    let path = std::str::from_utf8(&temp.stdout)?.trim();
+    ensure!(
+        path.strip_prefix("/tmp/rusty-geo.")
+            .is_some_and(|s| s.len() == 8 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
+        "geodata: invalid temporary directory"
+    );
+    Ok(path.into())
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    let info = path.symlink_metadata()?;
+    ensure!(
+        info.is_dir() && info.mode() & 0o077 == 0,
+        "geodata: expected private directory"
+    );
+    Ok(())
+}
+
+// CLI checks never download assets or publish changes to the node's cache.
+pub fn check(path: &Path) -> Result<()> {
+    let mut prepared = Prepared::reuse(json!({}));
+    let root = core_runtime::panel::load_with_geodata(path, |profile| {
+        let mut plan = plan(profile)?;
+        if !plan.archives.is_empty() {
+            if plan.archives.values().any(|a| a.url.is_some()) && plan.directory.try_exists()? {
+                private_dir(&plan.directory)?;
+            }
+            let cache = std::mem::replace(&mut plan.directory, scratch_dir()?);
+            prepared.staged = Some(plan.directory.clone());
+            for (file, archive) in plan.archives.iter() {
+                let (source, cached) = archive_cache(&cache, archive.url.as_deref());
+                plan.extract(
+                    std::slice::from_ref(file),
+                    source.as_deref(),
+                    &cached,
+                    None,
+                    plan.outbound.is_some(),
+                    &mut prepared,
+                )?;
+            }
+        }
+        Ok(prepared.paths.take())
+    })?;
+    core_runtime::panel::check(&root)
 }
 
 fn plan_in(profile: &Value, directory: PathBuf, share: &Path) -> Result<Plan> {
@@ -261,6 +312,13 @@ fn plan_in(profile: &Value, directory: PathBuf, share: &Path) -> Result<Plan> {
             }
         }
     }
+    let dns = &profile["dns"];
+    tags.extend(dns["tag"].as_str());
+    tags.extend(
+        entries(&dns["servers"])
+            .iter()
+            .filter_map(|s| s["tag"].as_str()),
+    );
     for rule in entries(&profile["routing"]["rules"]) {
         let scope = &rule["inboundTag"];
         if (scope.is_string() || scope.is_array()) && !strings(scope).any(|s| tags.contains(s)) {
@@ -276,7 +334,7 @@ fn plan_in(profile: &Value, directory: PathBuf, share: &Path) -> Result<Plan> {
             scan("geoip", v, false)?;
         }
     }
-    for server in entries(&profile["dns"]["servers"]) {
+    for server in entries(&dns["servers"]) {
         scan("geosite", &server["domains"], false)?;
         let expected = server
             .get("expectedIPs")
@@ -364,6 +422,21 @@ fn etag(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty() && v.len() <= 4096 && v.bytes().all(|b| (32..=126).contains(&b)))
 }
 
+fn archive_cache(directory: &Path, url: Option<&str>) -> (Option<PathBuf>, Value) {
+    let source = url.map(|u| directory.join(format!("{}.dat", digest(u))));
+    // A surviving validator alone must not trigger a 304.
+    let cached = source
+        .as_ref()
+        .filter(|path| {
+            path.metadata()
+                .is_ok_and(|info| info.is_file() && info.len() <= dat::MAX_ARCHIVE as u64)
+        })
+        .and_then(|path| read_limited(&path.with_added_extension("meta"), 16 * 1024).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    (source, cached)
+}
+
 struct Download {
     bytes: Vec<u8>,
     etag: Option<String>,
@@ -374,6 +447,7 @@ async fn download(
     router: Option<&Router>,
     outbound: Option<&str>,
     validator: Option<&str>,
+    cold_cache: bool,
 ) -> Result<Option<Download>> {
     let client = HttpClient {
         detour: outbound.map(str::to_owned),
@@ -385,12 +459,30 @@ async fn download(
     };
     let url = archive_url(url.to_owned());
     let timeout = Duration::from_secs(if outbound.is_some() { 60 } else { 15 });
-    let response = tokio::time::timeout(timeout, client.archive(router, &url, dat::MAX_ARCHIVE))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .context("geodata: archive download failed")?;
-    if response.status == 304 && validator.is_some() {
+    let response =
+        match tokio::time::timeout(timeout, client.archive(router, &url, dat::MAX_ARCHIVE)).await {
+            Ok(Ok(response)) => response,
+            Err(_) if cold_cache => return Ok(None),
+            Ok(Err(e))
+                if cold_cache
+                    && matches!(
+                        e.kind(),
+                        ErrorKind::NotConnected
+                            | ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::NetworkDown
+                            | ErrorKind::NetworkUnreachable
+                            | ErrorKind::HostUnreachable
+                            | ErrorKind::TimedOut
+                    ) =>
+            {
+                return Ok(None);
+            }
+            _ => anyhow::bail!("geodata: archive download failed"),
+        };
+    if (response.status == 304 && validator.is_some())
+        || (cold_cache && (500..600).contains(&response.status))
+    {
         return Ok(None);
     }
     ensure!(
@@ -536,11 +628,7 @@ impl Plan {
             .recursive(true)
             .mode(0o700)
             .create(&self.directory)?;
-        let info = self.directory.symlink_metadata()?;
-        ensure!(
-            info.is_dir() && info.mode() & 0o077 == 0,
-            "geodata: expected private directory"
-        );
+        private_dir(&self.directory)?;
         publish(&self.directory)?;
         // An unconfirmed download left by a killed process cannot be used.
         let stale = self.directory.join("archives.next");
@@ -560,33 +648,22 @@ impl Plan {
         }
         for group in groups.into_values() {
             let url = self.archives[&group[0]].url.as_deref();
-            let source = url.map(|u| self.directory.join(format!("{}.dat", digest(u))));
-            let mut cached = Value::Null;
+            let (source, cached) = archive_cache(&self.directory, url);
             let mut incoming = None;
-            if let (Some(url), Some(source)) = (url, &source) {
-                // A missing archive must trigger an unconditional download even
-                // when its validator survived a transient filesystem error.
-                if source
-                    .metadata()
-                    .is_ok_and(|info| info.is_file() && info.len() <= dat::MAX_ARCHIVE as u64)
-                {
-                    cached = read_limited(&source.with_added_extension("meta"), 16 * 1024)
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                        .unwrap_or_default();
-                }
-                if !bootstrap {
-                    let router = router.as_deref().filter(|_| self.outbound.is_some());
-                    incoming = download(
-                        url,
-                        router,
-                        self.outbound.as_deref(),
-                        cached["sha256"]
-                            .as_str()
-                            .and_then(|_| etag(cached["etag"].as_str())),
-                    )
-                    .await?;
-                }
+            if let Some(url) = url
+                && !bootstrap
+            {
+                let router = router.as_deref().filter(|_| self.outbound.is_some());
+                incoming = download(
+                    url,
+                    router,
+                    self.outbound.as_deref(),
+                    cached["sha256"]
+                        .as_str()
+                        .and_then(|_| etag(cached["etag"].as_str())),
+                    active.is_null() && self.outbound.is_none() && cached["sha256"].is_string(),
+                )
+                .await?;
             }
             let plan = self.clone();
             prepared = tokio::task::spawn_blocking(move || {
@@ -631,7 +708,7 @@ impl Plan {
                 if digest(&data) == hash {
                     identity = Some(hash.to_owned());
                     bytes = Some(data);
-                } else {
+                } else if source.parent() == Some(&self.directory) {
                     let _ = fs::remove_file(source.with_added_extension("meta"));
                 }
             }

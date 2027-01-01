@@ -105,8 +105,19 @@ pub(crate) fn for_check(profile: Value) -> Result<Value> {
 }
 
 pub fn load(path: &Path) -> Result<Value> {
+    load_with_geodata(path, |_| Ok(json!({})))
+}
+
+pub fn load_with_geodata(
+    path: &Path,
+    geodata: impl FnOnce(&Value) -> Result<Value>,
+) -> Result<Value> {
     let file = std::fs::File::open(path).context("profile: cannot open file")?;
-    for_check(serde_json::from_reader(BufReader::new(file)).context("profile: invalid JSON")?)
+    let profile = serde_json::from_reader(BufReader::new(file)).context("profile: invalid JSON")?;
+    let paths = geodata(&profile)?;
+    let mut root = for_check(profile)?;
+    root["_node"]["geodata"] = paths;
+    Ok(root)
 }
 
 fn policy(policy: &Value) -> Result<()> {
