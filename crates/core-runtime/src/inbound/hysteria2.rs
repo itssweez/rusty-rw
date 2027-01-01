@@ -90,7 +90,7 @@ pub struct Hysteria2 {
     socket: Weak<dyn quinn::AsyncUdpSocket>,
     users: watch::Sender<HashMap<String, String>>, // password -> username
     local_addr: SocketAddr,
-    udp_timeout: Duration,
+    udp_timeout: Arc<AtomicU64>,
 }
 
 pub(crate) fn hy2_users(obj: &Value, at: &str) -> anyhow::Result<HashMap<String, String>> {
@@ -125,6 +125,10 @@ pub(crate) fn hy2_users(obj: &Value, at: &str) -> anyhow::Result<HashMap<String,
 }
 
 impl Hysteria2 {
+    pub(crate) fn udp_timeout_secs(obj: &Value) -> u64 {
+        obj["udp_idle_timeout_secs"].as_u64().unwrap_or(60)
+    }
+
     pub(crate) fn users(&self) -> UserTable {
         UserTable::new(&self.users, hy2_users, |t| t, |t| t)
     }
@@ -216,7 +220,11 @@ impl Hysteria2 {
             socket,
             users,
             local_addr,
-            udp_timeout: Duration::from_secs(obj["udp_idle_timeout_secs"].as_u64().unwrap_or(60)),
+            udp_timeout: sockets
+                .sessions
+                .hy2_timeout
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(Self::udp_timeout_secs(obj))))
+                .clone(),
         })
     }
 
@@ -242,7 +250,7 @@ impl Hysteria2 {
             let users = self.users.subscribe();
             let tag = self.tag.clone();
             let local_addr = self.local_addr;
-            let udp_timeout = self.udp_timeout;
+            let udp_timeout = self.udp_timeout.clone();
 
             connections.spawn(async move {
                 let conn = match incoming.await {
@@ -265,7 +273,7 @@ async fn handle_hy2_connection(
     mut users: watch::Receiver<HashMap<String, String>>,
     tag: String,
     local_addr: SocketAddr,
-    udp_timeout: Duration,
+    udp_timeout: Arc<AtomicU64>,
 ) {
     let peer = conn.remote_address();
 
@@ -289,6 +297,8 @@ async fn handle_hy2_connection(
         "hysteria2[{tag}] {peer} authenticated as {user_name}"
     ));
 
+    // A reload affects new authenticated connections, including on sibling ports.
+    let udp_timeout = Duration::from_secs(udp_timeout.load(Ordering::Relaxed));
     let mut tasks = tokio::task::JoinSet::new();
 
     // Accept bidirectional streams (TCP requests)

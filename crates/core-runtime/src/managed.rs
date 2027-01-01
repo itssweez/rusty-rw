@@ -277,7 +277,6 @@ pub(super) fn plan(old: &Value, new: &Value, bound: &[(String, SocketAddr)]) -> 
                         || (proxy::uses_h3(entry) && proxy::uses_h3(before)))
                     && same_socket_options(before, entry)
                     && before["obfs"] == entry["obfs"]
-                    && before["udp_idle_timeout_secs"] == entry["udp_idle_timeout_secs"]
                 {
                     slots.push(Slot::QuicPorts(index, addr));
                     continue;
@@ -1246,7 +1245,14 @@ impl BoxInstance {
         }
         for mut listener in std::mem::take(&mut self.listeners) {
             if let Some(index) = next[listener.index] {
-                if let Some(uot) = &listener.running.sockets.sessions.uot {
+                let sessions = &listener.running.sockets.sessions;
+                if let Some(timeout) = &sessions.hy2_timeout {
+                    timeout.store(
+                        Hysteria2::udp_timeout_secs(&root["inbounds"][index]),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if let Some(uot) = &sessions.uot {
                     let enabled = root["inbounds"][index]["uot"] == true;
                     if *uot.borrow() != enabled {
                         uot.send_replace(enabled);
