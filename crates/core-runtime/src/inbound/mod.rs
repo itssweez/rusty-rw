@@ -97,6 +97,7 @@ pub(crate) type Connections = Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>;
 pub(crate) struct Sessions {
     pub tcp: Weak<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
     replay: Option<Arc<vmess::Replay>>,
+    pub uot: Option<tokio::sync::watch::Sender<bool>>,
     users: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 

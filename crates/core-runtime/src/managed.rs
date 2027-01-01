@@ -29,6 +29,16 @@ pub(super) fn supports_user_patches(entry: &Value) -> bool {
     )
 }
 
+fn same_listener(a: &Value, b: &Value) -> bool {
+    if a["type"] == "shadowsocks" {
+        crate::same_except_keys(a, b, &["users", "uot"])
+    } else if supports_user_patches(a) {
+        same_except(a, b, "users")
+    } else {
+        a == b
+    }
+}
+
 // A local REALITY target can serve the panel itself even with no proxy users.
 pub(super) fn serves_local_reality(entry: &Value) -> bool {
     entry["type"] == "vless"
@@ -156,15 +166,7 @@ pub(super) fn plan(old: &Value, new: &Value, bound: &[(String, SocketAddr)]) -> 
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if old.len() == new.len()
-        && old.iter().zip(new).all(|(a, b)| {
-            if supports_user_patches(a) {
-                same_except(a, b, "users")
-            } else {
-                a == b
-            }
-        })
-    {
+    if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| same_listener(a, b)) {
         return Some((0..old.len()).map(Slot::Keep).collect());
     }
 
@@ -290,7 +292,7 @@ pub(super) fn plan(old: &Value, new: &Value, bound: &[(String, SocketAddr)]) -> 
                     && (matches!(
                         entry["type"].as_str(),
                         Some("vless" | "vmess" | "trojan" | "hysteria2")
-                    ) || (supports_user_patches(before) && same_except(before, entry, "users"))
+                    ) || same_listener(before, entry)
                         || same_except(before, entry, "listen_port"))
                 {
                     slots.push(Slot::Keep(index));
@@ -1049,7 +1051,7 @@ impl BoxInstance {
                         {
                             let old = previous.swap_remove(j);
                             let resume = next[listener.index] == Some(i)
-                                && same_except(&old.settings, entry, "users");
+                                && same_listener(&old.settings, entry);
                             // A new handler may borrow a raw socket while its predecessor
                             // keeps serving the old flows until the entire update succeeds.
                             if old.addr != addr
@@ -1244,6 +1246,12 @@ impl BoxInstance {
         }
         for mut listener in std::mem::take(&mut self.listeners) {
             if let Some(index) = next[listener.index] {
+                if let Some(uot) = &listener.running.sockets.sessions.uot {
+                    let enabled = root["inbounds"][index]["uot"] == true;
+                    if *uot.borrow() != enabled {
+                        uot.send_replace(enabled);
+                    }
+                }
                 let Some((slots, retired)) = replacements.get_mut(&index) else {
                     listener.index = index;
                     self.listeners.push(listener);

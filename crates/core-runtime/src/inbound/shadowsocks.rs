@@ -45,7 +45,6 @@ struct Account {
 }
 
 struct Accounts {
-    uot: bool,
     method: Method,
     server: Option<Vec<u8>>,
     users: HashMap<[u8; 16], Account>,
@@ -78,7 +77,6 @@ fn accounts(obj: &Value, at: &str) -> anyhow::Result<Accounts> {
     };
     let Some(list) = obj.get("users") else {
         return Ok(Accounts {
-            uot: false,
             method,
             server: None,
             users: HashMap::from([(
@@ -124,7 +122,6 @@ fn accounts(obj: &Value, at: &str) -> anyhow::Result<Accounts> {
         );
     }
     Ok(Accounts {
-        uot: obj["uot"] == true,
         method,
         server,
         users,
@@ -195,7 +192,7 @@ pub struct Shadowsocks {
     udp_state: Option<Arc<tokio::sync::Mutex<UdpState>>>,
     tag: String,
     router: Arc<Router>,
-    method: Method,
+    uot: watch::Sender<bool>,
     users: watch::Sender<Accounts>,
     tls: Option<Arc<ServerTls>>,
     transport: Option<Arc<Transport>>,
@@ -269,7 +266,11 @@ impl Shadowsocks {
             udp_socket,
             tag,
             router,
-            method,
+            uot: sockets
+                .sessions
+                .uot
+                .get_or_insert_with(|| watch::Sender::new(obj["uot"] == true))
+                .clone(),
             users,
             tls: ServerTls::from_inbound(obj, &at)?,
             transport: Transport::from_inbound(obj, &at)?.map(Arc::new),
@@ -294,7 +295,7 @@ impl Shadowsocks {
             udp_state,
             tag,
             router,
-            method,
+            uot,
             users,
             tls,
             transport,
@@ -340,6 +341,7 @@ impl Shadowsocks {
                     Ok((mut stream, peer)) => {
                         let _ = stream.set_nodelay(true);
                         let users = users.subscribe();
+                        let uot = uot.subscribe();
                         let tag = tag.clone();
                         let router = Arc::clone(&router);
                         let tls = tls.clone();
@@ -372,7 +374,7 @@ impl Shadowsocks {
                                         stream,
                                         forwarded.unwrap_or(peer),
                                         local,
-                                        method,
+                                        uot,
                                         users,
                                         tag,
                                         router,
@@ -381,9 +383,9 @@ impl Shadowsocks {
                                 } else if let Some(tls) = tls {
                                     let stream =
                                         tls.accept_from(stream, Some((peer, local))).await?;
-                                    handle(stream, peer, local, method, users, tag, router).await
+                                    handle(stream, peer, local, uot, users, tag, router).await
                                 } else {
-                                    handle(stream, peer, local, method, users, tag, router).await
+                                    handle(stream, peer, local, uot, users, tag, router).await
                                 }
                             }
                             .await;
@@ -559,7 +561,7 @@ async fn handle<S>(
     mut stream: S,
     peer: SocketAddr,
     local: SocketAddr,
-    method: Method,
+    mut uot: watch::Receiver<bool>,
     mut users: watch::Receiver<Accounts>,
     tag: String,
     router: Arc<Router>,
@@ -567,6 +569,7 @@ async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let method = users.borrow().method;
     let (salt, id, user, cipher, head) = super::before(super::handshake_deadline(), async {
         let mut salt = vec![0u8; method.salt_len()];
         stream.read_exact(&mut salt).await?;
@@ -630,12 +633,14 @@ where
     use crate::outbound::uot::{UOT_LEGACY_MAGIC, UOT_MAGIC};
     if let Target::Domain(host, _) = &head.destination
         && matches!(host.as_str(), UOT_MAGIC | UOT_LEGACY_MAGIC)
-        && users.borrow().uot
+        && *uot.borrow_and_update()
         && let Some(name) = &user.name
     {
         tokio::select! {
             biased;
-            _ = users.wait_for(|table| !table.uot || table.users.get(&id) != Some(&user)) => return Ok(()),
+            // Even a quick off/on invalidates the old carrier.
+            _ = uot.changed() => return Ok(()),
+            _ = users.wait_for(|table| table.users.get(&id) != Some(&user)) => return Ok(()),
             _ = crate::clash_state::carrier_kicked(name, peer.ip()) => return Ok(()),
             result = super::proxy::relay_uot(framed, peer, local, &tag, router, name, host == UOT_MAGIC) => return result,
         }

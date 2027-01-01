@@ -457,9 +457,15 @@ pub fn can_reload_in_place(old_root: &Value, new_root: &Value) -> bool {
 }
 
 fn same_except(a: &Value, b: &Value, key: &str) -> bool {
+    same_except_keys(a, b, &[key])
+}
+
+fn same_except_keys(a: &Value, b: &Value, keys: &[&str]) -> bool {
     let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
         return false;
     };
-    a.iter().all(|(k, v)| k == key || b.get(k) == Some(v))
-        && b.keys().all(|k| k == key || a.contains_key(k))
+    a.iter()
+        .all(|(k, v)| keys.contains(&k.as_str()) || b.get(k) == Some(v))
+        && b.keys()
+            .all(|k| keys.contains(&k.as_str()) || a.contains_key(k))
 }
