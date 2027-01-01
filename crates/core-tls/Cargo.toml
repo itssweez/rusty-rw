@@ -32,7 +32,6 @@ rustls-webpki = { version = "0.103.14", default-features = false, features = ["a
 
 [dev-dependencies]
 webpki-roots = "0.26"
-rustls-pemfile = "2"
 bytes.workspace = true
 aes-gcm.workspace = true
 # the server is judged by rustls' client, which needs its async wrapper

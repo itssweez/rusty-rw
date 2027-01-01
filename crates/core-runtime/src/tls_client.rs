@@ -6,8 +6,7 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use core_tls::rustls;
-use rustls_pemfile::certs;
-use rustls_pemfile::private_key;
+use rustls::pki_types::{CertificateDer, pem::ReadIter};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -949,20 +948,10 @@ pub(crate) async fn wrap_probe(
     Ok(Box::new(connector.connect(name, stream).await?))
 }
 
-fn load_pem_certs(
-    mut pem: &[u8],
-    out: &mut Vec<rustls::pki_types::CertificateDer<'static>>,
-) -> io::Result<()> {
-    for cert in certs(&mut pem) {
+fn load_pem_certs(pem: &[u8], out: &mut Vec<CertificateDer<'static>>) -> io::Result<()> {
+    for cert in ReadIter::<_, CertificateDer>::new(pem) {
         out.push(cert.map_err(|e| io::Error::other(format!("bad PEM: {e}")))?);
     }
-    Ok(())
-}
-
-/// Load a PEM private key (unused yet; inbound TLS server lands in F5).
-#[allow(dead_code)]
-fn load_pem_key(mut pem: &[u8]) -> io::Result<()> {
-    private_key(&mut pem)?;
     Ok(())
 }
 

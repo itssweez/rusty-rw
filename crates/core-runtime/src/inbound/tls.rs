@@ -23,6 +23,7 @@ use core_config::validate::{
 };
 use core_tls::quic::rustls_backend::SharedServerConfig;
 use core_tls::record::{ContentType, Opener, Sealer};
+use core_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::ReadIter};
 use core_tls::rustls::{server, sign::CertifiedKey};
 use core_tls::server::{CertificateResolver, Config, Handshake};
 
@@ -85,13 +86,17 @@ impl PemPair {
     }
 
     fn parse(&self, match_sni: bool) -> anyhow::Result<Arc<Identity>> {
-        let certs = rustls_pemfile::certs(&mut self.certificate.as_bytes())
+        let certs = ReadIter::<_, CertificateDer>::new(self.certificate.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .context("parse certificate")?;
         let leaf = certs
             .first()
             .context("the certificate holds no certificate")?;
-        let key = rustls_pemfile::private_key(&mut self.key.as_bytes())?
+        let key = ReadIter::<_, PrivateKeyDer>::new(self.key.as_bytes())
+            .next()
+            .transpose()
+            // Malformed PEM diagnostics can include the offending line.
+            .map_err(|_| anyhow::anyhow!("parse private key"))?
             .context("the key file holds no key")?;
         let key = core_crypto::sign::any_supported_type(&key).context("parse private key")?;
 

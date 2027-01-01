@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_tls::rustls;
 use core_tls::verify::{PinVerifier, WebpkiVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime, pem::ReadIter,
+};
 
 use super::p256;
 use super::profile::{MasqueKeys, Profile};
@@ -252,8 +254,8 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     }
 }
 
-fn load_pem_certs(mut pem: &[u8], out: &mut Vec<CertificateDer<'static>>) -> Result<(), String> {
-    for cert in rustls_pemfile::certs(&mut pem) {
+fn load_pem_certs(pem: &[u8], out: &mut Vec<CertificateDer<'static>>) -> Result<(), String> {
+    for cert in ReadIter::<_, CertificateDer>::new(pem) {
         out.push(cert.map_err(|e| e.to_string())?);
     }
     Ok(())
