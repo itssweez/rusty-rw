@@ -16,4 +16,5 @@ while read -r package; do
         -o -iname '*notice*' -o -iname '*copyright*' \) -exec cp --parents -t /notices/crates/ {} +
     test -d "/notices/crates/$package"
 done < /tmp/packages
-tar -C /notices -czf /rust-notices.tar.gz .
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode='u=rwX,go=rX' \
+    -C /notices -czf /rust-notices.tar.gz .

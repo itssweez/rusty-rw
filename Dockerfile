@@ -1,7 +1,8 @@
 ARG ALPINE=alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+ARG RUST=rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e
 ARG ASN_LMDB_URL
 
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
+FROM --platform=$BUILDPLATFORM ${RUST} AS build
 WORKDIR /src
 ARG TARGETARCH
 RUN case "$TARGETARCH" in \
@@ -34,7 +35,7 @@ RUN curl -fsSL --retry 3 -o asn-prefixes.lmdb.zst -- "$ASN_LMDB_URL" \
 
 FROM asn-input${ASN_LMDB_URL:+-mirror} AS asn-source
 
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS asn
+FROM --platform=$BUILDPLATFORM ${RUST} AS asn
 WORKDIR /tools
 COPY tools/data/Cargo.toml tools/data/Cargo.lock ./
 COPY tools/data/src src
@@ -56,6 +57,7 @@ RUN tar -xzf /geocheck.tar.gz --strip-components=1 \
     && test "$(cat VERSION)" = "$GEOCHECK_VERSION" \
     && go get golang.org/x/net@v0.65.0 \
     && go mod download \
+    && echo "87ce6d2bb57d2524a7432ca625d0b2111928d618d11033b86eddf8da8677629f  go.mod" | sha256sum -c - \
     && echo "be94a3d6bd74a2890ed2022a0cc00ef77d0013d5b7293a622acaaabbab24e6fe  go.sum" | sha256sum -c - \
     && go mod verify
 ARG TARGETARCH
@@ -65,15 +67,20 @@ RUN --network=none GOARCH="$TARGETARCH" CGO_ENABLED=0 go build -mod=readonly -tr
         -X github.com/remnawave/geocheck/internal/version.Date=2026-08-18T16:02:40Z" \
     -o /usr/local/bin/geocheck ./cmd/geocheck
 
+# BusyBox tar keeps the module cache timestamps and reads files in list order.
 RUN cd /go/pkg/mod \
     && cp /usr/local/go/LICENSE ./LICENSE-go \
     && cp /src/internal/render/fonts/OFL.txt ./LICENSE-jetbrains-mono \
-    && find . -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) > /tmp/notices \
+    && find . -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) \
+        -exec touch -d @0 {} + -print > /tmp/notices \
+    && LC_ALL=C sort -o /tmp/notices /tmp/notices \
     && tar -czf /go-notices.tar.gz -T /tmp/notices
 
 FROM ${ALPINE}
-RUN apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates coreutils iproute2 nftables tzdata \
+# apk.log embeds the wall clock in the file contents.
+RUN apk upgrade --no-cache --no-logfile \
+    && apk add --no-cache --no-logfile ca-certificates coreutils iproute2 nftables tzdata \
+    && mkdir -p /usr/local/share/tachyon/defaults /usr/share/doc/rusty \
     && ln -s rusty /usr/local/bin/xlogs \
     && ln -s rusty /usr/local/bin/xerrors
 COPY --from=asn /tools/asn-prefixes.idx /usr/local/share/asn/
@@ -83,7 +90,7 @@ ADD --chmod=0644 --checksum=sha256:799f86272a7d1671c19d4b377e6ff991d29a19afc5db4
     https://github.com/v2fly/domain-list-community/releases/download/20270101043415/dlc.dat /usr/local/share/tachyon/defaults/geosite.dat
 COPY --from=geocheck --chmod=0755 /usr/local/bin/geocheck /usr/local/bin/
 COPY --from=build /rusty /usr/local/bin/
-COPY LICENSE /usr/share/doc/rusty/
+COPY --chmod=0644 LICENSE /usr/share/doc/rusty/
 COPY --from=geocheck /go-notices.tar.gz /usr/share/doc/rusty/
 COPY --from=build /rust-notices.tar.gz /usr/share/doc/rusty/
 ENV TACHYON_DATA_DIR=/var/lib/rusty
