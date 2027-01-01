@@ -9,7 +9,8 @@ if [ -n "${1:-}" ] && [ "$1" != "v$version" ]; then
 fi
 
 image="rusty-rw:check-$(cat /proc/sys/kernel/random/uuid)"
-SECRET_KEY=check RUSTY_IMAGE="$image" docker compose -f compose.yaml config --quiet
+selected=$(SECRET_KEY=check RUSTY_IMAGE="$image" docker compose -f compose.yaml config --images)
+test "$selected" = "$image"
 tmp=$(mktemp -d /tmp/rusty-image.XXXXXXXX)
 trap 'docker image rm "$image" "$image-archive" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 scripts/build-image.sh --metadata-file "$tmp/tree.json" -t "$image" .
