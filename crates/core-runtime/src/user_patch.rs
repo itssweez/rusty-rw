@@ -160,7 +160,7 @@ async fn apply_batch(instance: &mut BoxInstance, inbounds: Vec<Change>) -> anyho
             );
             crate::panel::clients(&entry, &change.clients, &format!("inbounds[{index}]"))?;
             entry["users"] = Value::Array(change.clients);
-            opens.push(entry);
+            opens.push((index, entry));
             continue;
         };
         let table = listener
@@ -205,10 +205,13 @@ async fn apply_batch(instance: &mut BoxInstance, inbounds: Vec<Change>) -> anyho
 
     // Reserve all new sockets before publishing any change to existing users.
     let mut pending = Vec::new();
-    for entry in opens {
+    for (index, entry) in opens {
         let bound =
             crate::managed::Bound::bind(&entry, instance.router.clone(), Default::default())
-                .await?;
+                .await
+                .map_err(|error| {
+                    crate::managed::listener_bind_error(&instance.root, &entry, index, error)
+                })?;
         pending.push((entry, bound));
     }
 

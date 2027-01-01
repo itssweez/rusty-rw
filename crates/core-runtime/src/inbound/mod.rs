@@ -257,12 +257,8 @@ fn listen_socket(
     };
     let socket = Socket::new(Domain::for_address(addr), kind, Some(protocol))?;
     #[cfg(unix)]
-    if !udp
-        || !matches!(
-            options.get("type").and_then(Value::as_str),
-            Some("hysteria2" | "trojan" | "vless")
-        )
-    {
+    // Two UDP listeners with SO_REUSEADDR can silently steal each other's traffic.
+    if !udp {
         socket.set_reuse_address(true)?;
     }
     if let Some(only) = options.get("ipv6_only").and_then(Value::as_bool) {

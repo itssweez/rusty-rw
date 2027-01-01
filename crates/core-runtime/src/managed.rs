@@ -74,7 +74,11 @@ fn networks(entry: &Value) -> (bool, bool) {
 
 // Empty inbounds are kept separately. Recover the original index for diagnostics.
 fn inbound_path(root: &Value, index: usize) -> String {
-    let tag = &root["inbounds"][index]["tag"];
+    listener_path(root, &root["inbounds"][index], index)
+}
+
+fn listener_path(root: &Value, entry: &Value, index: usize) -> String {
+    let tag = &entry["tag"];
     let position = root["_node"]["listeners"]
         .as_array()
         .filter(|list| list.get(index).is_none_or(|info| &info["tag"] != tag))
@@ -84,11 +88,20 @@ fn inbound_path(root: &Value, index: usize) -> String {
 }
 
 pub(super) fn bind_error(root: &Value, index: usize, error: anyhow::Error) -> anyhow::Error {
-    let mut path = inbound_path(root, index);
+    listener_bind_error(root, &root["inbounds"][index], index, error)
+}
+
+pub(super) fn listener_bind_error(
+    root: &Value,
+    entry: &Value,
+    index: usize,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let mut path = listener_path(root, entry, index);
     if let Some(io) = error.downcast_ref::<std::io::Error>() {
         use std::io::ErrorKind;
         match io.kind() {
-            ErrorKind::AddrInUse if root["inbounds"][index]["listen_unix"].is_null() => {
+            ErrorKind::AddrInUse if entry["listen_unix"].is_null() => {
                 path.push_str(".port");
             }
             ErrorKind::AddrInUse | ErrorKind::AddrNotAvailable => path.push_str(".listen"),
@@ -823,13 +836,13 @@ impl BoxInstance {
         for (i, listener) in self.listeners.iter().enumerate() {
             sources[listener.index] = Some(i);
         }
-        let mut release = HashSet::new();
-        for slot in &plan {
+        let mut release = HashMap::new();
+        for (i, slot) in plan.iter().enumerate() {
             match *slot {
                 Slot::Bind {
                     release: ref conflicts,
                     ..
-                } => release.extend(conflicts.iter().copied()),
+                } => release.extend(conflicts.iter().map(|&old| (old, i))),
                 Slot::Keep(old) | Slot::QuicPorts(old, _) => {
                     let running = &mut self.listeners[sources[old].unwrap()].running;
                     running
@@ -851,20 +864,16 @@ impl BoxInstance {
             let entry = &root["inbounds"][i];
             let addr = match *slot {
                 Slot::Keep(old) => {
-                    anyhow::ensure!(
-                        !release.contains(&old),
-                        "{}.port: conflicting listener",
-                        inbound_path(&root, i)
-                    );
+                    if let Some(&other) = release.get(&old) {
+                        anyhow::bail!("{}.port: conflicting listener", inbound_path(&root, other));
+                    }
                     next[old] = Some(i);
                     self.inbounds[old].1
                 }
                 Slot::QuicPorts(old, addr) => {
-                    anyhow::ensure!(
-                        !release.contains(&old),
-                        "{}.port: conflicting listener",
-                        inbound_path(&root, i)
-                    );
+                    if let Some(&other) = release.get(&old) {
+                        anyhow::bail!("{}.port: conflicting listener", inbound_path(&root, other));
+                    }
                     next[old] = Some(i);
                     let position = sources[old].unwrap();
                     let running = &self.listeners[position].running;
@@ -902,7 +911,7 @@ impl BoxInstance {
                         ..Default::default()
                     };
                     if !conflicts.is_empty()
-                        || tcp.into_iter().chain(udp).any(|j| release.contains(&j))
+                        || tcp.into_iter().chain(udp).any(|j| release.contains_key(&j))
                         || (networks(entry).1 && addr.is_some_and(|a| retired.contains(&a.port())))
                     {
                         exclusive.push((i, sockets, None));
@@ -1021,7 +1030,7 @@ impl BoxInstance {
         // A wildcard bind, new socket options or a TUN device can require
         // exclusive access. Interrupt only the conflicting accept loops, last.
         let mut paused = Vec::new();
-        for old in release {
+        for old in release.into_keys() {
             let position = sources[old].unwrap();
             let running = &mut self.listeners[position].running;
             paused.push((position, running.sockets.sessions.tcp.upgrade()));
