@@ -11,7 +11,8 @@ fi
 image="rusty-rw:check-$(cat /proc/sys/kernel/random/uuid)"
 SECRET_KEY=check RUSTY_IMAGE="$image" docker compose -f compose.yaml config --quiet
 docker build --load -t "$image" .
-trap 'docker image rm "$image" >/dev/null' EXIT
+tmp=$(mktemp -d /tmp/rusty-image.XXXXXXXX)
+trap 'docker image rm "$image" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 actual=$(docker run --rm --network none "$image" version)
 echo "$actual"
 test "$actual" = "rusty $version"
@@ -46,3 +47,7 @@ EOF
         if command -v "$tool"; then exit 1; fi
     done
 '
+if [ "${2:-}" = --release ]; then
+    docker image save -o "$tmp/image.tar" "$image"
+    trivy image --input "$tmp/image.tar" --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+fi
