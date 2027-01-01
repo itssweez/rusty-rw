@@ -502,10 +502,21 @@ async fn download(
     }))
 }
 
+// Only reuse categories written by this process and unchanged since then.
+// On restart the checked archive is the source of truth, even for valid JSON.
+type CategoryStamp = (u64, u64, i64, i64);
+type Categories = BTreeMap<PathBuf, CategoryStamp>;
+
+fn category_stamp(path: &Path) -> Option<CategoryStamp> {
+    let stat = path.symlink_metadata().ok()?;
+    stat.is_file()
+        .then(|| (stat.ino(), stat.len(), stat.ctime(), stat.ctime_nsec()))
+}
+
 // A cancelled async caller cannot stop spawn_blocking. Move the guard with
 // the worker so the next refresh only starts after its files are settled.
 pub struct Prepared {
-    _guard: Option<tokio::sync::MutexGuard<'static, ()>>,
+    categories: Option<tokio::sync::MutexGuard<'static, Categories>>,
     active: HashSet<PathBuf>,
     paths: Value,
     created: Vec<PathBuf>,
@@ -515,7 +526,7 @@ pub struct Prepared {
 impl Prepared {
     pub fn reuse(paths: Value) -> Self {
         Self {
-            _guard: None,
+            categories: None,
             active: HashSet::new(),
             paths,
             created: Vec::new(),
@@ -524,9 +535,9 @@ impl Prepared {
     }
 
     async fn new(active: &Value) -> Self {
-        static CACHE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        static CACHE: tokio::sync::Mutex<Categories> =
+            tokio::sync::Mutex::const_new(BTreeMap::new());
         let mut prepared = Self::reuse(json!({}));
-        prepared._guard = Some(CACHE.lock().await);
         prepared.active = active
             .as_object()
             .into_iter()
@@ -534,6 +545,9 @@ impl Prepared {
             .filter_map(Value::as_str)
             .map(PathBuf::from)
             .collect();
+        let mut categories = CACHE.lock().await;
+        categories.retain(|path, _| prepared.active.contains(path));
+        prepared.categories = Some(categories);
         prepared
     }
 
@@ -750,7 +764,9 @@ impl Plan {
                 let path = self.directory.join(format!("{hash}.json"));
                 prepared.paths[name.as_str()] =
                     Value::String(path.to_str().context("geodata: invalid path")?.to_owned());
-                if path.is_file() {
+                if let Some(stamp) = prepared.categories.as_ref().and_then(|c| c.get(&path))
+                    && category_stamp(&path) == Some(*stamp)
+                {
                     continue;
                 }
                 if decoded.is_none() {
@@ -770,6 +786,11 @@ impl Plan {
                 {
                     let _ = fs::remove_file(next);
                     return Err(e.into());
+                }
+                if let Some(categories) = &mut prepared.categories
+                    && let Some(stamp) = category_stamp(&path)
+                {
+                    categories.insert(path.clone(), stamp);
                 }
                 prepared.created.push(path);
             }
