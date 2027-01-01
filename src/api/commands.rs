@@ -110,7 +110,7 @@ pub(super) async fn dispatch(
         )
     {
         if changes_access(path) {
-            let _ = control.stop().await;
+            let _ = control.suspend().await;
         }
         return invalid(&[]);
     }
@@ -221,7 +221,7 @@ pub(super) async fn dispatch(
             let route = path.to_owned();
             let update = spawn_blocking(move || users::update(&route, data)).await;
             let Ok(Ok(command)) = update else {
-                let _ = control.stop().await;
+                let _ = control.suspend().await;
                 return match update {
                     Ok(Err(field)) => invalid(&[field]),
                     _ => failure(path, "A001"),

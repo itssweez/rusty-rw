@@ -6,6 +6,8 @@ use tokio::{io::AsyncWriteExt, process::Command, sync::Mutex, time::timeout};
 
 // Serialize plugin sync, manual commands and torrent events through the kernel commit.
 static ACTIVE: Mutex<bool> = Mutex::const_new(false);
+// An empty, unhooked chain distinguishes Rusty tables from a host table with the same name.
+const OWNER: &str = "rusty_rw_managed";
 
 fn table_name() -> Result<String> {
     let name = env::var("NFTABLES_TABLE_NAME").unwrap_or_default();
@@ -63,11 +65,19 @@ fn addresses(filter: &Value) -> Result<[String; 2]> {
     Ok(groups)
 }
 
-fn tables(name: &str, config: Option<&Value>) -> Result<String> {
-    let mut batch = format!("destroy table ip {name}\ndestroy table ip6 {name}6\n");
-    let Some(config) = config else {
-        return Ok(batch);
-    };
+fn remove_table(batch: &mut String, table: &str) -> Result<()> {
+    // Missing marker aborts the whole transaction, even if the table was
+    // replaced between the kernel lookup and the deletion.
+    writeln!(batch, "delete chain {table} {OWNER}\ndelete table {table}")?;
+    Ok(())
+}
+
+fn tables(name: &str, config: &Value, active: bool) -> Result<String> {
+    let mut batch = String::new();
+    if active {
+        remove_table(&mut batch, &format!("ip {name}"))?;
+        remove_table(&mut batch, &format!("ip6 {name}6"))?;
+    }
     let logging = flag("NFTABLES_LOGGING", true)?;
     let replies = flag("NFTABLES_ACCEPT_REPLY_TRAFFIC", false)?;
     let ingress = addresses(&config["ingressFilter"]).context("ingressFilter.blockedIps")?;
@@ -91,7 +101,10 @@ fn tables(name: &str, config: Option<&Value>) -> Result<String> {
         .enumerate()
     {
         let table = format!("{family} {name}{suffix}");
-        writeln!(batch, "add table {table}\nadd counter {table} processed")?;
+        writeln!(
+            batch,
+            "create table {table}\nadd chain {table} {OWNER}\nadd counter {table} processed"
+        )?;
         for (set, kind, elements) in [
             (
                 "ingress-filter-ip",
@@ -185,8 +198,58 @@ async fn apply(batch: &str, check: bool) -> Result<()> {
     .context("nft timeout")?
 }
 
+pub async fn recover() -> Result<()> {
+    // SIGKILL leaves host-network tables behind. Running without nft is supported.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let admin = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        .is_some_and(|caps| caps & (1 << 12) != 0); // CAP_NET_ADMIN
+    if admin {
+        cleanup(true).await?;
+    }
+    Ok(())
+}
+
+async fn cleanup(startup: bool) -> Result<()> {
+    // An administrator may have removed or replaced just one family.
+    // Inspect only our empty chains, never the host rules or address sets.
+    timeout(Duration::from_secs(10), async {
+        let name = table_name()?;
+        let mut batch = String::new();
+        for table in [format!("ip {name}"), format!("ip6 {name}6")] {
+            let probe = nft()
+                .arg(format!("list chain {table} {OWNER}"))
+                .output()
+                .await;
+            let output = match probe {
+                Err(e) if startup && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                result => result?,
+            };
+            if output.status.success() {
+                remove_table(&mut batch, &table)?;
+            } else {
+                // nft uses the same exit code for ENOENT and netlink failures.
+                // env_clear() keeps these diagnostics in the C locale.
+                ensure!(
+                    String::from_utf8_lossy(&output.stderr).contains("No such file or directory"),
+                    "nft: cannot inspect {table}"
+                );
+            }
+        }
+        if !batch.is_empty() {
+            apply(&batch, false).await?;
+        }
+        Ok(())
+    })
+    .await
+    .context("nft cleanup timeout")?
+}
+
 pub async fn check(config: &Value) -> Result<()> {
-    apply(&tables(&table_name()?, Some(config))?, true).await
+    let active = ACTIVE.lock().await;
+    apply(&tables(&table_name()?, config, *active)?, true).await
 }
 
 pub async fn sync(config: &Value) -> Result<()> {
@@ -194,10 +257,13 @@ pub async fn sync(config: &Value) -> Result<()> {
         .iter()
         .any(|key| config[*key]["enabled"] == true);
     let mut active = ACTIVE.lock().await;
-    if enabled || *active {
-        apply(&tables(&table_name()?, enabled.then_some(config))?, false).await?;
-        *active = enabled;
+    if enabled {
+        let batch = tables(&table_name()?, config, *active)?;
+        apply(&batch, false).await?;
+    } else if *active {
+        cleanup(false).await?;
     }
+    *active = enabled;
     Ok(())
 }
 
@@ -205,9 +271,9 @@ async fn update(recreate: bool, entries: &[(IpAddr, Option<f64>)]) -> Result<()>
     let mut active = ACTIVE.lock().await;
     let name = table_name()?;
     let mut batch = if recreate || !*active {
-        tables(&name, Some(&Value::Null))?
+        tables(&name, &Value::Null, *active)?
     } else {
-        String::new()
+        format!("flush chain ip {name} {OWNER}\nflush chain ip6 {name}6 {OWNER}\n")
     };
     for &(ip, seconds) in entries {
         let (family, suffix) = if ip.is_ipv4() {

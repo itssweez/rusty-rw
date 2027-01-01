@@ -3,6 +3,8 @@ mod nft;
 mod resolve;
 mod torrent;
 
+pub use nft::recover;
+
 use crate::users::IGNORED_IPS;
 use anyhow::{Context, Result};
 use core_runtime::{BoxInstance, clash_state};
@@ -87,9 +89,16 @@ impl Plugins {
         drop(clash_state::take_flights());
     }
 
-    pub async fn shutdown(&mut self) {
+    // Explicit panel stop discards the plugin configuration. An internal
+    // stop awaiting a fresh profile keeps the last confirmed settings.
+    pub async fn reset(&mut self) -> Result<()> {
         self.stop().await;
-        if let Err(e) = nft::sync(&Value::Null).await {
+        *self = Self::new();
+        nft::sync(&Value::Null).await
+    }
+
+    pub async fn shutdown(&mut self) {
+        if let Err(e) = self.reset().await {
             eprintln!("nft cleanup: {e:#}");
         }
     }

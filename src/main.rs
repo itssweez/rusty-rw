@@ -76,6 +76,7 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
+        plugins::recover().await.context("recovering nft tables")?;
         let (control, shutdown, owner) = config::channel(disable_hash_check);
         // Keep profile work on the calling thread, outside the I/O workers.
         let network = tokio::spawn(network::poll());

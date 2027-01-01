@@ -65,7 +65,9 @@ enum Action {
     ),
     Sync(Value),
     Nft(String, Value),
-    Stop,
+    Stop {
+        reset_plugins: bool,
+    },
     Users(Command, watch::Receiver<()>),
 }
 
@@ -156,7 +158,19 @@ impl Control {
     }
 
     pub async fn stop(&self) -> Result<()> {
-        self.submit(Action::Stop).await.map(drop)
+        self.submit(Action::Stop {
+            reset_plugins: true,
+        })
+        .await
+        .map(drop)
+    }
+
+    pub async fn suspend(&self) -> Result<()> {
+        self.submit(Action::Stop {
+            reset_plugins: false,
+        })
+        .await
+        .map(drop)
     }
 
     pub async fn users(&self, command: Command) -> Result<bool> {
@@ -319,11 +333,15 @@ pub fn channel(
                     }
                     result.map(|_| true)
                 }
-                Action::Stop => {
+                Action::Stop { reset_plugins } => {
                     status.send_replace(None);
                     accepted = Value::Null;
                     stop(&mut active).await;
-                    Ok(true)
+                    if reset_plugins {
+                        plugins.reset().await.map(|()| true)
+                    } else {
+                        Ok(true)
+                    }
                 }
                 Action::Users(Command::Update(changes), revision) => {
                     let result = match active.as_mut() {

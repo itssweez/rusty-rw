@@ -150,7 +150,7 @@ async fn handle(
             Ok(data) => commands::dispatch(path, false, data, &control, delivery).await,
             Err(status) => {
                 if access {
-                    let _ = control.stop().await;
+                    let _ = control.suspend().await;
                 }
                 bad_request(status)
             }
