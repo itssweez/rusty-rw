@@ -283,12 +283,12 @@ impl H2Stream {
         match recv.poll_data(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(chunk))) => {
-                let len = chunk.len();
-                // pushed as it arrived: no join, no copy of either side.
-                // Capacity is repaid when the bytes leave `pending`, not
-                // while we are still holding them.
-                self.pending.push_back(chunk);
-                self.pending_len += len;
+                // An empty END_STREAM carries no bytes. Let the next poll
+                // report EOF so gRPC can check for an unfinished message.
+                if !chunk.is_empty() {
+                    self.pending_len += chunk.len();
+                    self.pending.push_back(chunk);
+                }
                 Poll::Ready(Ok(true))
             }
             Poll::Ready(Some(Err(e))) => {
