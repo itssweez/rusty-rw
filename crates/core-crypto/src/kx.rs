@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use crypto::{SharedSecret, SupportedKxGroup};
 use ml_kem::EncodedSizeUser;
 use ml_kem::kem::Decapsulate;
+use p256::elliptic_curve::Generate;
 use pastey::paste;
 use rustls::crypto;
 
@@ -71,7 +72,7 @@ macro_rules! impl_kx {
                 }
 
                 fn start(&self) -> Result<Box<dyn crypto::ActiveKeyExchange>, rustls::Error> {
-                    let priv_key = $secret::random(&mut rand_core::OsRng);
+                    let priv_key = $secret::try_generate().map_err(|_| rustls::Error::FailedToGetRandomBytes)?;
                     let pub_key: $public_key = (&priv_key).into();
                     Ok(Box::new([<$name KeyExchange>] {
                         priv_key,

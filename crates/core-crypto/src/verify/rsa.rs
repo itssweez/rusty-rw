@@ -2,9 +2,9 @@ use pastey::paste;
 use pki_types::alg_id;
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
 use rsa::pkcs1::DecodeRsaPublicKey;
-use rsa::{RsaPublicKey, pkcs1v15, pss};
-use sha2::{Sha256, Sha384, Sha512};
-use signature::Verifier;
+use rsa::sha2::{Sha256, Sha384, Sha512};
+use rsa::signature::Verifier;
+use rsa::{PublicKey, pkcs1v15, pss};
 
 macro_rules! impl_generic_rsa_verifer {
     (
@@ -34,7 +34,7 @@ macro_rules! impl_generic_rsa_verifer {
                     message: &[u8],
                     signature: &[u8],
                 ) -> Result<(), InvalidSignature> {
-                        let public_key = RsaPublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
+                        let public_key = PublicKey::from_pkcs1_der(public_key).map_err(|_| InvalidSignature)?;
                         let signature = <$signature>::try_from(signature).map_err(|_| InvalidSignature)?;
                         <$verifying_key>::new(public_key)
                             .verify(message, &signature)

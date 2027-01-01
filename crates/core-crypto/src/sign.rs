@@ -6,15 +6,16 @@ use self::ecdsa::{EcdsaSigningKeyP256, EcdsaSigningKeyP384};
 pub use self::eddsa::Ed25519SigningKey;
 use self::rsa::RsaSigningKey;
 
+use ::rsa::signature::{RandomizedSigner, SignatureEncoding as SignatureEncodingV3};
 use pki_types::PrivateKeyDer;
 use rustls::sign::{Signer, SigningKey};
 use rustls::{Error, SignatureScheme};
-use signature::{RandomizedSigner, SignatureEncoding};
+use signature::SignatureEncoding;
 
 #[derive(Debug)]
 pub struct GenericRandomizedSigner<S, T>
 where
-    S: SignatureEncoding,
+    S: SignatureEncodingV3,
     T: RandomizedSigner<S>,
 {
     _marker: PhantomData<S>,
@@ -24,12 +25,12 @@ where
 
 impl<T, S> Signer for GenericRandomizedSigner<S, T>
 where
-    S: SignatureEncoding + Send + Sync + core::fmt::Debug,
+    S: SignatureEncodingV3 + Send + Sync + core::fmt::Debug,
     T: RandomizedSigner<S> + Send + Sync + core::fmt::Debug,
 {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Error> {
         self.key
-            .try_sign_with_rng(&mut rand_core::OsRng, message)
+            .try_sign_with_rng(&mut getrandom::SysRng, message)
             .map_err(|_| rustls::Error::General("signing failed".into()))
             .map(|sig: S| sig.to_vec())
     }

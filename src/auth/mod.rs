@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hkdf::Hkdf;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::pkcs8::DecodePublicKey;
 use rsa::signature::Verifier;
@@ -36,7 +36,7 @@ struct Secret {
 
 pub struct Auth {
     pub acceptor: TlsAcceptor,
-    jwt: VerifyingKey<Sha256>,
+    jwt: VerifyingKey<rsa::sha2::Sha256>,
     sni: Option<String>,
 }
 
@@ -65,7 +65,7 @@ impl Auth {
         let key: PrivateKeyDer<'static> = pem(&secret.node_key_pem)?;
         let public: SubjectPublicKeyInfoDer<'static> = pem(&secret.jwt_public_key)?;
         let jwt = VerifyingKey::new(
-            RsaPublicKey::from_public_key_der(public.as_ref())
+            PublicKey::from_public_key_der(public.as_ref())
                 .ok()
                 .context("JWT public key")?,
         );

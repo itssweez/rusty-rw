@@ -1,9 +1,8 @@
-use der::Decode;
 use digest::Digest;
+use p256::ecdsa::signature::hazmat::PrehashVerifier;
 use pastey::paste;
 use pki_types::alg_id;
 use pki_types::{AlgorithmIdentifier, InvalidSignature, SignatureVerificationAlgorithm};
-use signature::hazmat::PrehashVerifier;
 
 macro_rules! impl_generic_ecdsa_verifer {
     (
@@ -34,7 +33,7 @@ macro_rules! impl_generic_ecdsa_verifer {
                     message: &[u8],
                     signature: &[u8],
                 ) -> Result<(), InvalidSignature> {
-                    let signature = <$signature>::from_der(signature).map_err(|_| InvalidSignature)?;
+                    let signature = <$signature>::try_from(signature).map_err(|_| InvalidSignature)?;
                     let verifying_key = <$verifying_key>::from_sec1_bytes(public_key).map_err(|_| InvalidSignature)?;
                     let digest = &<$hash>::digest(&message);
                     verifying_key

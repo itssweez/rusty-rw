@@ -21,7 +21,7 @@ use std::io;
 
 use ml_kem::kem::{Decapsulate, DecapsulationKey, EncapsulationKey};
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 
 pub const X25519MLKEM768: u16 = 0x11ec;
@@ -164,12 +164,9 @@ impl Shares {
                     share.to_vec()
                 }
                 SECP256R1 => {
-                    let secret = p256::ecdh::EphemeralSecret::random(&mut OsRng);
-                    let share = secret
-                        .public_key()
-                        .to_encoded_point(false)
-                        .as_bytes()
-                        .to_vec();
+                    let secret = p256::ecdh::EphemeralSecret::try_generate()
+                        .map_err(|_| err("no randomness for secp256r1"))?;
+                    let share = secret.public_key().to_sec1_bytes().into_vec();
                     shares.p256 = Some(secret);
                     share
                 }

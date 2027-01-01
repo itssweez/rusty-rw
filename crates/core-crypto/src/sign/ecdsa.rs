@@ -2,15 +2,14 @@
 use alloc::{boxed::Box, format, sync::Arc};
 use core::marker::PhantomData;
 
+use p256::pkcs8::DecodePrivateKey;
 use pastey::paste;
-use pkcs8::DecodePrivateKey;
 use pki_types::PrivateKeyDer;
 use rustls::sign::SigningKey;
 use rustls::{SignatureAlgorithm, SignatureScheme};
-use sec1::DecodeEcPrivateKey;
 
 macro_rules! impl_ecdsa {
-    ($name: ident, $scheme: expr, $signing_key: ty, $signature: ty) => {
+    ($name: ident, $scheme: expr, $secret: ty, $signing_key: ty, $signature: ty) => {
         paste! {
             #[derive(Debug)]
             pub struct [<EcdsaSigningKey $name>] {
@@ -27,7 +26,7 @@ macro_rules! impl_ecdsa {
                             $signing_key::from_pkcs8_der(der.secret_pkcs8_der()).map_err(|e| format!("failed to decrypt private key: {e}"))
                         },
                         PrivateKeyDer::Sec1(sec1) => {
-                            $signing_key::from_sec1_der(sec1.secret_sec1_der()).map_err(|e| format!("failed to decrypt private key: {e}"))
+                            <$secret>::from_sec1_der(sec1.secret_sec1_der()).map(<$signing_key>::from).map_err(|e| format!("failed to decrypt private key: {e}"))
                         },
                         PrivateKeyDer::Pkcs1(_) => Err(format!("ECDSA does not support PKCS#1 key")),
                         _ => Err("not supported".into()),
@@ -62,5 +61,5 @@ macro_rules! impl_ecdsa {
     };
 }
 
-impl_ecdsa! {P256, SignatureScheme::ECDSA_NISTP256_SHA256, p256::ecdsa::SigningKey, p256::ecdsa::DerSignature}
-impl_ecdsa! {P384, SignatureScheme::ECDSA_NISTP384_SHA384, p384::ecdsa::SigningKey, p384::ecdsa::DerSignature}
+impl_ecdsa! {P256, SignatureScheme::ECDSA_NISTP256_SHA256, p256::SecretKey, p256::ecdsa::SigningKey, p256::ecdsa::DerSignature}
+impl_ecdsa! {P384, SignatureScheme::ECDSA_NISTP384_SHA384, p384::SecretKey, p384::ecdsa::SigningKey, p384::ecdsa::DerSignature}
