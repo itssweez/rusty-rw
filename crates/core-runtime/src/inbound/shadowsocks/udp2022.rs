@@ -23,6 +23,7 @@ pub(crate) const MIN_LIFETIME: Duration = Duration::from_secs(2 * TIMESTAMP_WIND
 
 pub(crate) type SessionId = [u8; 8];
 type UserId = [u8; 16];
+type SessionKey = (UserId, SessionId);
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Window {
@@ -163,9 +164,9 @@ pub(super) struct Server {
     router: Arc<Router>,
     timeout: Duration,
     header: HeaderKey,
-    sessions: HashMap<(UserId, SessionId), Session>,
+    sessions: HashMap<SessionKey, Session>,
     // Keep only the replay state across a rapid removal and re-addition.
-    retired: HashMap<(UserId, SessionId), (Window, Instant)>,
+    retired: HashMap<SessionKey, (Window, Instant)>,
 }
 
 impl Server {
@@ -213,7 +214,7 @@ impl Server {
         users: &Accounts,
         peer: SocketAddr,
         packet: &'a mut [u8],
-    ) -> Option<(&Session, Target, &'a [u8])> {
+    ) -> Option<(SessionKey, &Session, Target, &'a [u8])> {
         let (encrypted, rest) = packet.split_first_chunk_mut::<16>()?;
         let header = self.header.decrypt(*encrypted);
         let client: SessionId = header[..8].try_into().unwrap();
@@ -318,7 +319,7 @@ impl Server {
         }
         session.last = Instant::now();
         session.response.state.lock().expect("ss2022 response").0 = peer;
-        Some((session, target, &data[consumed..]))
+        Some(((id, client), session, target, &data[consumed..]))
     }
 }
 
@@ -355,26 +356,26 @@ pub(super) async fn serve(
             received = socket.recv_from(&mut buf) => received,
         };
         let Ok((n, peer)) = received else { continue };
-        let Some((session, target, payload)) = server.open(&users.borrow(), peer, &mut buf[..n])
+        let Some((key, session, target, payload)) =
+            server.open(&users.borrow(), peer, &mut buf[..n])
         else {
             continue;
         };
-        let dispatch = async {
-            let reply = Reply::Shadowsocks2022(session.response.clone());
-            let _ = session
-                .hub
-                .0
-                .handle_target(reply, session.source, &target, payload, &tag)
-                .await;
-        };
-        // A slow resolver or outbound must not hold revoked flows open.
-        tokio::select! {
-            biased;
-            changed = users.changed() => {
-                if changed.is_err() { return; }
-                server.update(&users.borrow_and_update());
+        let hub = session.hub.0.clone();
+        let reply = Reply::Shadowsocks2022(session.response.clone());
+        let dispatch = hub.handle_target(reply, session.source, &target, payload, &tag);
+        tokio::pin!(dispatch);
+        // Revoke other sessions promptly without restarting this lookup or dial.
+        loop {
+            tokio::select! {
+                biased;
+                changed = users.changed() => {
+                    if changed.is_err() { return; }
+                    server.update(&users.borrow_and_update());
+                    if !server.sessions.contains_key(&key) { break; }
+                }
+                _ = &mut dispatch => break,
             }
-            _ = dispatch => {}
         }
     }
 }
