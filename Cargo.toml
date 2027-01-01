@@ -136,6 +136,7 @@ opt-level = 3
 [package]
 name = "rusty-rw"
 version = "0.1.0"
+license = "AGPL-3.0-only"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
