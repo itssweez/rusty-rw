@@ -21,8 +21,9 @@ The core derives from Dushnilin's Tachyon Core v0.1.2, including work based
 on sing-box and sing-box-lx.
 https://github.com/Dushnilin/tachyon-core/commit/cb70f11aa9a3a614f9672326314b5963afb38f79
 
-Rusty contributors, 2026-12-30. Rewrote the node in Rust and integrated
-Tachyon Core into the same process.
+Rusty contributors, 2027-01-01. Changes include the Rust node, integration
+of the core in a single process, live profile updates, accounting, plugins
+and packaging. The original projects do not maintain this distribution.
 This software comes without any warranty, to the extent permitted by law.
 
 Third-party materials retain their own terms. See also the license files
@@ -31,17 +32,25 @@ in vendor/ and crates/core-crypto/.
 Data and tools
 --------------
 
-The image downloads GeoIP from https://github.com/v2fly/geoip
-(CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/).
+GeoIP 202612300344 from https://github.com/v2fly/geoip is licensed under
+CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/).
 IP Geolocation by DB-IP (https://db-ip.com), licensed under CC BY 4.0
 (https://creativecommons.org/licenses/by/4.0/). V2Fly converts Country Lite
-to DAT. The image uses the downloaded file unchanged.
+to DAT. Rusty includes geoip.dat unchanged.
 
-GeoSite comes from https://github.com/v2fly/domain-list-community.
-GeoCheck and ASN Index are provided by Remnawave. See the MIT terms below.
 The ASN prefix data from https://github.com/ipverse/as-ip-blocks is
 dedicated to the public domain under CC0 1.0
 (https://creativecommons.org/publicdomain/zero/1.0/).
+Remnawave ASN Index converted the data to LMDB. Rusty converts the snapshot
+from Remnawave Node 3.4.6 to an indexed list of prefixes.
+
+GeoSite 20270101043415 from https://github.com/v2fly/domain-list-community
+is distributed as geosite.dat, unchanged, under the V2Ray MIT terms below.
+
+GeoCheck 0.3.0 (https://github.com/remnawave/geocheck) and ASN Index
+(https://github.com/remnawave/asn-index) are covered by the Remnawave
+MIT terms below. Rusty rebuilds GeoCheck with updated Go modules. It
+embeds subsets of JetBrains Mono under the SIL Open Font License 1.1.
 
 Rusty and data tools (AGPL-3.0-only)
 ====================================
