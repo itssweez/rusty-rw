@@ -32,7 +32,7 @@ struct Geo {
 
 struct Candidate {
     plan: Plan,
-    paths: Value,
+    prepared: geodata::Prepared,
     // Keep the cache generation pinned until the owner commits or rejects it.
     _guard: OwnedMutexGuard<()>,
 }
@@ -46,13 +46,13 @@ async fn refresh(current: Option<Arc<Geo>>, gate: Arc<Mutex<()>>) -> Result<Cand
     };
     tokio::time::sleep(delay).await;
     let guard = gate.lock_owned().await;
-    let paths = geo
+    let prepared = geo
         .plan
         .prepare(Some(geo.router.clone()), &geo.paths)
         .await?;
     Ok(Candidate {
         plan: geo.plan.clone(),
-        paths,
+        prepared,
         _guard: guard,
     })
 }
@@ -127,7 +127,7 @@ impl Control {
             .as_ref()
             .filter(|geo| geo.plan.can_fetch(&plan))
             .map(|geo| geo.router.clone());
-        let paths = plan
+        let prepared = plan
             .prepare(
                 router,
                 current.as_ref().map_or(&Value::Null, |geo| &geo.paths),
@@ -139,7 +139,7 @@ impl Control {
             self.ready.clone(),
             Some(Box::new(Candidate {
                 plan,
-                paths,
+                prepared,
                 _guard: guard,
             })),
         ))
@@ -223,10 +223,10 @@ pub fn channel(
                     let result = async {
                         let next = result?;
                         let instance = active.as_mut().context("core stopped")?;
-                        instance.set_geodata(next.paths.clone()).await?;
+                        instance.set_geodata(next.prepared.paths().clone()).await?;
                         geo_tx.send_replace(Some(Arc::new(Geo {
                             plan: next.plan,
-                            paths: next.paths,
+                            paths: next.prepared.commit(),
                             router: instance.router(),
                         })));
                         Ok::<_, anyhow::Error>(())
@@ -249,14 +249,18 @@ pub fn channel(
                     }
                     drop(revision);
                     // A refresh may have completed while this request was queued.
-                    let (plan, paths, _pin) = match candidate {
-                        Some(next) => (next.plan, next.paths, Some(next._guard)),
+                    let (plan, prepared, _pin) = match candidate {
+                        Some(next) => (next.plan, next.prepared, Some(next._guard)),
                         None => {
                             let geo = geo_tx.borrow();
                             let current = geo
                                 .as_ref()
                                 .expect("confirmed profile at the same revision");
-                            (current.plan.clone(), current.paths.clone(), None)
+                            (
+                                current.plan.clone(),
+                                geodata::Prepared::reuse(current.paths.clone()),
+                                None,
+                            )
                         }
                     };
                     let profile = data["xrayConfig"].take();
@@ -276,7 +280,7 @@ pub fn channel(
                         biased;
                         _ = &mut closing => break,
                         result = async {
-                            let root = plugins.prepare(profile, paths.clone(), active.is_none())?;
+                            let root = plugins.prepare(profile, prepared.paths().clone(), active.is_none())?;
                             core_runtime::apply_prepared(&mut active, root, mode).await
                         } => result,
                     };
@@ -293,7 +297,7 @@ pub fn channel(
                         }
                         let current = Arc::new(Geo {
                             plan,
-                            paths,
+                            paths: prepared.commit(),
                             router: active.as_ref().unwrap().router(),
                         });
                         let previous = geo_tx.send_replace(Some(current.clone()));

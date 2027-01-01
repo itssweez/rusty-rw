@@ -323,21 +323,41 @@ fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let next = path.with_added_extension("next");
-    if next.try_exists()? {
-        fs::remove_file(&next)?;
-    }
-    let mut file = File::options()
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&next)?;
-    if let Err(e) = file.write_all(bytes) {
-        let _ = fs::remove_file(&next);
-        return Err(e.into());
+        .open(path)?
+        .write_all(bytes)
+}
+
+fn cache_extension(name: &std::ffi::OsStr) -> Option<&str> {
+    let (hash, ext) = name.to_str()?.split_once('.')?;
+    (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(ext)
+}
+
+// Renaming the directory commits all archives and validators together. Finish
+// an interrupted publication before reading any cache entry after a restart.
+fn publish(directory: &Path) -> std::io::Result<()> {
+    let ready = directory.join("archives.ready");
+    if !ready.try_exists()? {
+        return Ok(());
     }
-    Ok(next)
+    if !ready.symlink_metadata()?.is_dir() {
+        return Err(std::io::Error::other("expected pending archive directory"));
+    }
+    for entry in fs::read_dir(&ready)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file()
+            || !matches!(cache_extension(&name), Some("dat" | "dat.meta"))
+        {
+            return Err(std::io::Error::other("invalid pending archive"));
+        }
+        fs::rename(entry.path(), directory.join(name))?;
+    }
+    fs::remove_dir(ready)
 }
 
 fn etag(value: Option<&str>) -> Option<&str> {
@@ -392,31 +412,77 @@ async fn download(
 
 // A cancelled async caller cannot stop spawn_blocking. Move the guard with
 // the worker so the next refresh only starts after its files are settled.
-struct Prepared {
-    _guard: tokio::sync::MutexGuard<'static, ()>,
+pub struct Prepared {
+    _guard: Option<tokio::sync::MutexGuard<'static, ()>>,
     active: HashSet<PathBuf>,
     paths: Value,
     created: Vec<PathBuf>,
+    staged: Option<PathBuf>,
 }
 
 impl Prepared {
-    async fn new(active: &Value) -> Self {
-        static CACHE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub fn reuse(paths: Value) -> Self {
         Self {
-            _guard: CACHE.lock().await,
-            active: active
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.values())
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect(),
-            paths: json!({}),
+            _guard: None,
+            active: HashSet::new(),
+            paths,
             created: Vec::new(),
+            staged: None,
         }
     }
 
-    fn finish(mut self, directory: &Path) -> Result<Value> {
+    async fn new(active: &Value) -> Self {
+        static CACHE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let mut prepared = Self::reuse(json!({}));
+        prepared._guard = Some(CACHE.lock().await);
+        prepared.active = active
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect();
+        prepared
+    }
+
+    pub fn paths(&self) -> &Value {
+        &self.paths
+    }
+
+    fn stage(&mut self, source: &Path, data: &[u8], meta: &Value) -> Result<()> {
+        if self.staged.is_none() {
+            let dir = source.parent().unwrap().join("archives.next");
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            self.staged = Some(dir);
+        }
+        let path = self
+            .staged
+            .as_ref()
+            .unwrap()
+            .join(source.file_name().unwrap());
+        write_new(&path, data)?;
+        write_new(
+            &path.with_added_extension("meta"),
+            &serde_json::to_vec(meta)?,
+        )?;
+        Ok(())
+    }
+
+    pub fn commit(mut self) -> Value {
+        if let Some(staged) = &self.staged {
+            let directory = staged.parent().unwrap();
+            if let Err(e) = fs::rename(staged, directory.join("archives.ready"))
+                .and_then(|_| publish(directory))
+            {
+                // The live router already accepted these rules.
+                eprintln!("geodata: failed to publish archive cache: {e:#}");
+            }
+        }
+        self.created.clear();
+        self.paths.take()
+    }
+
+    fn prune(&self, directory: &Path) -> Result<()> {
         if !self.created.is_empty() {
             // A rejected candidate must leave the current generation readable.
             let keep: HashSet<_> = self
@@ -428,12 +494,9 @@ impl Prepared {
                 .map(Path::new)
                 .collect();
             for file in fs::read_dir(directory)? {
-                let path = file?.path();
-                if path.extension().is_some_and(|s| s == "json")
-                    && path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                let file = file?;
+                let path = file.path();
+                if cache_extension(&file.file_name()) == Some("json")
                     && !keep.contains(path.as_path())
                     && !self.active.contains(&path)
                 {
@@ -441,13 +504,15 @@ impl Prepared {
                 }
             }
         }
-        self.created.clear();
-        Ok(self.paths.take())
+        Ok(())
     }
 }
 
 impl Drop for Prepared {
     fn drop(&mut self) {
+        if let Some(staged) = &self.staged {
+            let _ = fs::remove_dir_all(staged);
+        }
         for file in &self.created {
             if !self.active.contains(file) {
                 let _ = fs::remove_file(file);
@@ -462,9 +527,9 @@ impl Plan {
         self.proxy.is_some() && self.proxy == next.proxy
     }
 
-    pub async fn prepare(&self, router: Option<Arc<Router>>, active: &Value) -> Result<Value> {
+    pub async fn prepare(&self, router: Option<Arc<Router>>, active: &Value) -> Result<Prepared> {
         if self.archives.is_empty() {
-            return Ok(json!({}));
+            return Ok(Prepared::reuse(json!({})));
         }
         let mut prepared = Prepared::new(active).await;
         fs::DirBuilder::new()
@@ -476,6 +541,12 @@ impl Plan {
             info.is_dir() && info.mode() & 0o077 == 0,
             "geodata: expected private directory"
         );
+        publish(&self.directory)?;
+        // An unconfirmed download left by a killed process cannot be used.
+        let stale = self.directory.join("archives.next");
+        if stale.try_exists()? {
+            fs::remove_dir_all(stale)?;
+        }
         let bootstrap = self.outbound.is_some() && router.is_none();
         let mut groups = BTreeMap::<&str, Vec<String>>::new();
         for (file, archive) in self.archives.iter() {
@@ -493,7 +564,12 @@ impl Plan {
             let mut cached = Value::Null;
             let mut incoming = None;
             if let (Some(url), Some(source)) = (url, &source) {
-                if source.is_file() {
+                // A missing archive must trigger an unconditional download even
+                // when its validator survived a transient filesystem error.
+                if source
+                    .metadata()
+                    .is_ok_and(|info| info.is_file() && info.len() <= dat::MAX_ARCHIVE as u64)
+                {
                     cached = read_limited(&source.with_added_extension("meta"), 16 * 1024)
                         .ok()
                         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -505,7 +581,9 @@ impl Plan {
                         url,
                         router,
                         self.outbound.as_deref(),
-                        etag(cached["etag"].as_str()),
+                        cached["sha256"]
+                            .as_str()
+                            .and_then(|_| etag(cached["etag"].as_str())),
                     )
                     .await?;
                 }
@@ -524,7 +602,8 @@ impl Plan {
             })
             .await??;
         }
-        prepared.finish(&self.directory)
+        prepared.prune(&self.directory)?;
+        Ok(prepared)
     }
 
     fn extract(
@@ -537,27 +616,29 @@ impl Plan {
         prepared: &mut Prepared,
     ) -> Result<()> {
         let local = &self.archives[&group[0]].local;
-        let mut pending = None;
         let mut bytes = None;
         let mut identity = None;
         if let Some(source) = source {
-            let metadata = source.with_added_extension("meta");
             if let Some(incoming) = incoming {
                 let hash = digest(&incoming.bytes);
                 let meta = json!({"etag":incoming.etag,"sha256":hash,"size":incoming.bytes.len()});
-                pending = Some((stage(source, &incoming.bytes)?, source, metadata, meta));
+                prepared.stage(source, &incoming.bytes, &meta)?;
                 bytes = Some(incoming.bytes);
                 identity = Some(hash);
             } else if let Some(hash) = cached["sha256"].as_str()
                 && let Ok(data) = read_limited(source, dat::MAX_ARCHIVE)
-                && digest(&data) == hash
             {
-                identity = Some(hash.to_owned());
-                bytes = Some(data);
-            } else {
-                let _ = fs::remove_file(metadata);
-                ensure!(bootstrap, "geodata: invalid cached archive");
+                if digest(&data) == hash {
+                    identity = Some(hash.to_owned());
+                    bytes = Some(data);
+                } else {
+                    let _ = fs::remove_file(source.with_added_extension("meta"));
+                }
             }
+            ensure!(
+                bootstrap || bytes.is_some(),
+                "geodata: invalid cached archive"
+            );
         }
         let identity = match identity {
             Some(hash) => hash,
@@ -580,49 +661,42 @@ impl Plan {
                 )
             }
         };
-        let result = (|| {
-            let mut decoded = None;
-            for file in group {
-                for (name, (kind, category)) in &self.archives[file].categories {
-                    let key = if category.contains('@') {
-                        json!(category.split('@').collect::<Vec<_>>())
-                    } else {
-                        json!(category.to_uppercase())
+        let mut decoded = None;
+        for file in group {
+            for (name, (kind, category)) in &self.archives[file].categories {
+                let key = if category.contains('@') {
+                    json!(category.split('@').collect::<Vec<_>>())
+                } else {
+                    json!(category.to_uppercase())
+                };
+                let hash = digest(serde_json::to_vec(&(kind, key, &identity))?);
+                let path = self.directory.join(format!("{hash}.json"));
+                prepared.paths[name.as_str()] =
+                    Value::String(path.to_str().context("geodata: invalid path")?.to_owned());
+                if path.is_file() {
+                    continue;
+                }
+                if decoded.is_none() {
+                    let data = match bytes.take() {
+                        Some(data) => data,
+                        None => read_limited(local, dat::MAX_ARCHIVE)?,
                     };
-                    let hash = digest(serde_json::to_vec(&(kind, key, &identity))?);
-                    let path = self.directory.join(format!("{hash}.json"));
-                    prepared.paths[name.as_str()] =
-                        Value::String(path.to_str().context("geodata: invalid path")?.to_owned());
-                    if path.is_file() {
-                        continue;
-                    }
-                    if decoded.is_none() {
-                        let data = match bytes.take() {
-                            Some(data) => data,
-                            None => read_limited(local, dat::MAX_ARCHIVE)?,
-                        };
-                        decoded = Some(dat::decode(data)?);
-                    }
-                    let rules = dat::extract(decoded.as_deref().unwrap(), kind, category)?;
-                    let next = stage(&path, &serde_json::to_vec(&rules)?)?;
-                    fs::rename(next, &path)?;
-                    prepared.created.push(path);
+                    decoded = Some(dat::decode(data)?);
                 }
-            }
-            if let Some((next, source, metadata, meta)) = &pending {
-                if metadata.try_exists()? {
-                    fs::remove_file(metadata)?;
+                let rules = dat::extract(decoded.as_deref().unwrap(), kind, category)?;
+                let next = path.with_added_extension("next");
+                if next.try_exists()? {
+                    fs::remove_file(&next)?;
                 }
-                fs::rename(next, source)?;
-                fs::rename(stage(metadata, &serde_json::to_vec(meta)?)?, metadata)?;
+                if let Err(e) = write_new(&next, &serde_json::to_vec(&rules)?)
+                    .and_then(|_| fs::rename(&next, &path))
+                {
+                    let _ = fs::remove_file(next);
+                    return Err(e.into());
+                }
+                prepared.created.push(path);
             }
-            Ok(())
-        })();
-        if result.is_err()
-            && let Some((next, ..)) = pending
-        {
-            let _ = fs::remove_file(next);
         }
-        result
+        Ok(())
     }
 }
