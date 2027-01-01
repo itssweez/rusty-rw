@@ -1192,7 +1192,7 @@ impl RouterInner {
         ctx: &mut ConnContext,
         datagrams: &[&[u8]],
     ) -> io::Result<Decision> {
-        self.walk::<tokio::net::TcpStream>(None, Some(datagrams), ctx)
+        self.walk::<tokio::net::TcpStream>(None, Some(datagrams), ctx, None)
             .await
     }
 
@@ -1204,7 +1204,7 @@ impl RouterInner {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        self.walk(client, None, ctx).await
+        self.walk(client, None, ctx, None).await
     }
 
     /// One walk of the rules. A `sniff` action reads the stream when there is
@@ -1214,12 +1214,15 @@ impl RouterInner {
         mut client: Option<&mut S>,
         datagrams: Option<&[&[u8]]>,
         ctx: &mut ConnContext,
+        recheck: Option<tokio::time::Instant>,
     ) -> io::Result<Decision>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         prepare(ctx, self.find_process, self.panel)?;
-        let mut result = self.walk_once(client.as_deref_mut(), datagrams, ctx).await;
+        let mut result = self
+            .walk_once(client.as_deref_mut(), datagrams, ctx, recheck)
+            .await;
         let mut original = None;
         let mut depth = 0;
         while let Ok(Decision::Outbound(index)) = result
@@ -1232,7 +1235,9 @@ impl RouterInner {
             original.get_or_insert_with(|| ctx.inbound.take());
             ctx.inbound = Some(tag.clone());
             depth += 1;
-            result = self.walk_once(client.as_deref_mut(), datagrams, ctx).await;
+            result = self
+                .walk_once(client.as_deref_mut(), datagrams, ctx, recheck)
+                .await;
         }
         // Statistics and later route rechecks belong to the physical listener.
         if let Some(inbound) = original {
@@ -1246,6 +1251,7 @@ impl RouterInner {
         mut client: Option<&mut S>,
         datagrams: Option<&[&[u8]]>,
         ctx: &mut ConnContext,
+        recheck: Option<tokio::time::Instant>,
     ) -> io::Result<Decision>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -1324,7 +1330,19 @@ impl RouterInner {
                     }
                 }
                 Action::Resolve(res) => {
-                    if let Err(err) = action_resolve(ctx, res).await {
+                    // An expired recheck follows the same fallback rules as a DNS timeout.
+                    let resolve = action_resolve(ctx, res);
+                    let result = if let Some(deadline) = recheck {
+                        if tokio::time::Instant::now() >= deadline {
+                            continue;
+                        }
+                        tokio::time::timeout_at(deadline, resolve)
+                            .await
+                            .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+                    } else {
+                        resolve.await
+                    };
+                    if let Err(err) = result {
                         logging::debug(format_args!(
                             "route: resolve failed for {}: {err}",
                             ctx.destination
@@ -1340,7 +1358,7 @@ impl RouterInner {
                 } => {
                     ctx.watched = *watched;
                     let index = self.outbound_index(outbound)?;
-                    if matches!(self.outbounds[index], Outbound::Block(_)) {
+                    if recheck.is_none() && matches!(self.outbounds[index], Outbound::Block(_)) {
                         crate::clash_state::record_blocked(ctx, outbound);
                     }
                     return Ok(self.decision(ctx, index));

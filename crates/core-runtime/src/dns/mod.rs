@@ -35,7 +35,7 @@ const DEFAULT_OPTIMISTIC_TIMEOUT: Duration = Duration::from_secs(3 * 24 * 3600);
 /// `dns.reverse_mapping` cache, same size as the reference's LRU.
 const REVERSE_CAPACITY: usize = 1024;
 /// Address resolution probes both families unless the strategy says otherwise.
-const RESOLVE_TIMEOUT_GUARD: Duration = Duration::from_secs(10);
+pub(crate) const RESOLVE_TIMEOUT_GUARD: Duration = Duration::from_secs(10);
 /// The reference's `mdnsTimeout`: an mDNS answer is either already on the LAN
 /// or it is not coming.
 const MDNS_TIMEOUT: Duration = Duration::from_secs(1);

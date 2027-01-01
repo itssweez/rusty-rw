@@ -1,15 +1,23 @@
 use std::sync::Arc;
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, task::JoinSet, time::Instant};
 
-use super::{Decision, Outbound, Router};
+use super::{Decision, Outbound, Router, RouterInner};
 use crate::clash_state;
 
 impl Router {
-    pub(crate) async fn recheck_routes(&self) -> (bool, usize) {
-        let inner = self.inner();
+    pub(crate) fn recheck_routes(self: &Arc<Self>) -> impl Future<Output = ()> + Send + 'static {
+        // Connections admitted after this snapshot already use the new rules.
+        self.clone()
+            .recheck_sessions(self.inner(), clash_state::sessions())
+    }
 
+    async fn recheck_sessions(
+        self: Arc<Self>,
+        inner: Arc<RouterInner>,
+        sessions: Vec<Arc<clash_state::Shared>>,
+    ) {
         // Release the registry entries and journal writers before any asynchronous lookups.
-        let checks: Vec<_> = clash_state::sessions()
+        let checks: Vec<_> = sessions
             .into_iter()
             .filter_map(|entry| {
                 let ctx = entry.meta.context.as_ref()?;
@@ -59,25 +67,39 @@ impl Router {
                 Some((entry.id, Arc::clone(ctx), expected))
             })
             .collect();
-        let mut closed = 0;
-        for (id, context, expected) in checks {
-            let mut ctx = (*context).clone();
-            ctx.dns_outbound = None;
-            if let Ok(decision) = inner.route_walk::<TcpStream>(None, &mut ctx).await
-                && Some(decision) == expected
-                && ctx.dns_outbound == context.dns_outbound
-            {
-                continue;
-            }
-            // A later reload must not let an obsolete check close a valid session.
-            let Ok(_current) = self.guard_route(&inner) else {
-                break;
-            };
-            if clash_state::close(id) {
-                closed += 1;
-            }
+        // A single DNS timeout budget for the generation. With both IP families,
+        // 32 walkers can have up to 64 primary queries in flight, even for 50k users.
+        let deadline = Instant::now() + crate::dns::RESOLVE_TIMEOUT_GUARD;
+        let checks = Arc::new(checks);
+        let mut workers = JoinSet::new();
+        let stride = checks.len().min(32);
+        for start in 0..stride {
+            let checks = checks.clone();
+            let inner = inner.clone();
+            let router = self.clone();
+            workers.spawn(async move {
+                for (id, context, expected) in checks.iter().skip(start).step_by(stride) {
+                    if router.check_route(&inner).is_err() {
+                        return;
+                    }
+                    let mut ctx = (**context).clone();
+                    ctx.dns_outbound = None;
+                    if let Ok(decision) = inner
+                        .walk::<TcpStream>(None, None, &mut ctx, Some(deadline))
+                        .await
+                        && Some(decision) == *expected
+                        && ctx.dns_outbound == context.dns_outbound
+                    {
+                        continue;
+                    }
+                    // A later reload must not let an obsolete check close a valid session.
+                    let Ok(_current) = router.guard_route(&inner) else {
+                        return;
+                    };
+                    clash_state::close(*id);
+                }
+            });
         }
-        let stale = self.check_route(&inner).is_err();
-        (stale, closed)
+        workers.join_all().await;
     }
 }

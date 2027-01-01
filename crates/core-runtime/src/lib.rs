@@ -51,6 +51,7 @@ pub struct BoxInstance {
     root: Value,
     router: Arc<Router>,
     tasks: Vec<JoinHandle<()>>,
+    recheck: Option<JoinHandle<()>>,
     inbounds: Vec<(String, SocketAddr)>,
     dns: Option<Arc<dns::DnsService>>,
 }
@@ -146,9 +147,17 @@ impl BoxInstance {
         }
         self.root = root;
         if result.is_ok() {
-            self.router.recheck_routes().await;
+            self.recheck_routes();
         }
         result
+    }
+
+    // DNS for established flows must never delay a revoke in the control queue.
+    fn recheck_routes(&mut self) {
+        if let Some(task) = self.recheck.take() {
+            task.abort();
+        }
+        self.recheck = Some(tokio::spawn(self.router.recheck_routes()));
     }
 
     async fn prepare_router(&self, root: &Value) -> anyhow::Result<PreparedRouter> {
@@ -192,6 +201,9 @@ impl BoxInstance {
 
     /// Abort all listeners and connection tasks.
     pub fn shutdown(&self) {
+        if let Some(task) = &self.recheck {
+            task.abort();
+        }
         self.abort_listeners();
         for task in self.router.take_probe_tasks() {
             task.abort();
@@ -214,6 +226,9 @@ impl BoxInstance {
     /// the reload failure reported in issue #5.
     pub async fn shutdown_wait(&mut self) {
         self.shutdown();
+        if let Some(task) = self.recheck.take() {
+            let _ = task.await;
+        }
         for mut listener in self.listeners.drain(..) {
             listener.running.wait().await;
         }
@@ -313,10 +328,15 @@ pub async fn apply_prepared(
     }
     let recheck = !same_routes(&instance.root, &root);
     let previous = instance.router.inner();
+    // A forced reload can replace the router even when the rules compare equal.
+    let pending = instance
+        .recheck
+        .as_ref()
+        .is_some_and(|task| !task.is_finished());
     let result = instance.apply_config(root, mode == ApplyMode::Force).await;
     if result.is_ok() {
-        if recheck {
-            instance.router.recheck_routes().await;
+        if recheck || (pending && !Arc::ptr_eq(&previous, &instance.router.inner())) {
+            instance.recheck_routes();
         }
     } else if !Arc::ptr_eq(&previous, &instance.router.inner())
         || instance
@@ -345,6 +365,7 @@ async fn start_owned(root: Value) -> anyhow::Result<BoxInstance> {
         router: Router::new(&root)?,
         root,
         tasks: Vec::new(),
+        recheck: None,
         inbounds: Vec::new(),
         dns: None,
     };
