@@ -47,6 +47,13 @@ use crate::route::Router;
 #[cfg(target_os = "linux")]
 pub(crate) type TunFd = tokio::io::unix::AsyncFd<std::fs::File>;
 
+#[cfg(target_os = "linux")]
+fn register_tun(device: std::fs::File) -> io::Result<TunFd> {
+    // SAFETY: AsyncFd owns this File. We never replace it or close its
+    // descriptor separately while the reactor has it registered.
+    unsafe { TunFd::register(device) }.map_err(io::Error::from)
+}
+
 // Look up the current name through the active fd, not a possibly stale profile.
 #[cfg(target_os = "linux")]
 pub(crate) fn rename(fd: &TunFd, name: &str) -> io::Result<()> {
@@ -272,7 +279,7 @@ impl Tun {
             let (device, vnet_hdr) =
                 linux::open_tun(interface_name, mtu, &ipv4_addrs, &ipv6_addrs, gso)
                     .map_err(|err| anyhow::anyhow!("{at}: open tun {interface_name}: {err}"))?;
-            let async_fd = TunFd::new(device)?;
+            let async_fd = register_tun(device)?;
 
             logging::info(format_args!(
                 "inbound tun[{tag}] opened interface {interface_name} (mtu={mtu}, gso={vnet_hdr}, v4={ipv4_addrs:?}, v6={ipv6_addrs:?})"

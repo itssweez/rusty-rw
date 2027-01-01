@@ -8,7 +8,9 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+# 0.23.49 requests another ClientHello even with a usable first share.
+# Recheck handshake_e2e and randomized fingerprints before moving the lock past 0.23.48.
+rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12", "logging"] }
 core-crypto = { path = "../core-crypto" }
 quinn-proto = { version = "0.11.19", default-features = false }
 bytes.workspace = true
@@ -27,7 +29,7 @@ tokio = { version = "1", default-features = false, features = ["io-util", "rt", 
 webpki-roots = "0.26"
 brotli = "9"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 rustls-webpki = { version = "0.103.14", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]

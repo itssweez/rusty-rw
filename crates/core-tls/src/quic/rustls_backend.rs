@@ -189,7 +189,22 @@ impl crypto::Session for TlsSession {
     }
 
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+        // Unlabelled input is a single stream. Quinn supplies the actual space below.
+        self.read_handshake_in_space(buf, crypto::SpaceId::Initial)
+    }
+
+    fn read_handshake_in_space(
+        &mut self,
+        buf: &[u8],
+        space: crypto::SpaceId,
+    ) -> Result<bool, TransportError> {
+        use rustls::quic::Space;
+        let space = match space {
+            crypto::SpaceId::Initial => Space::Initial,
+            crypto::SpaceId::Handshake => Space::Handshake,
+            crypto::SpaceId::Data => Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),

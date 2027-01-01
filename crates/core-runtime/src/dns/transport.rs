@@ -413,7 +413,7 @@ impl FakeIpStore {
                     match ip {
                         IpAddr::V4(_) => state.domain_to_v4.promote(&domain),
                         IpAddr::V6(_) => state.domain_to_v6.promote(&domain),
-                    }
+                    };
                 }
                 return Some(domain);
             }
